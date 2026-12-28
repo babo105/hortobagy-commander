@@ -1,4 +1,4 @@
-//! NC2 for the terminal: shows the core's character screen and passes keys on.
+//! Hortobágy Commander for the terminal: shows the core's character screen and passes keys on.
 use crossterm::event::{
     self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste, EnableFocusChange,
     EnableMouseCapture, KeyCode, KeyEventKind, KeyEventState, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
@@ -6,9 +6,10 @@ use crossterm::event::{
 };
 use crossterm::terminal::{self, BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{cursor, execute, queue, style};
-use nc2_core::app::{App, Request};
-use nc2_core::cell::{Buf, Cell, Color};
-use nc2_core::key::{Event, Key, Mouse, K};
+use hc_core::app::{App, Request};
+use hc_core::{NAME, VERSION};
+use hc_core::cell::{Buf, Cell, Color};
+use hc_core::key::{Event, Key, Mouse, K};
 use std::io::{self, Write};
 use std::time::Duration;
 
@@ -243,8 +244,8 @@ fn run(app: &mut App) -> io::Result<()> {
 fn main() {
     let arg = std::env::args_os().nth(1);
     match arg.as_ref().and_then(|a| a.to_str()) {
-        Some("--version" | "-V") => return println!("nc2 {}", env!("CARGO_PKG_VERSION")),
-        Some("--help" | "-h") => return println!("nc2 [directory]\n\nA two panel file manager. Press F1 inside for the keys."),
+        Some("--version" | "-V") => return println!("{NAME} {VERSION}\nCopyright (C) 2026 babo105 and contributors. License GPLv3+; no warranty."),
+        Some("--help" | "-h") => return println!("hc [directory]\n\nA two panel file manager. Press F1 inside for the keys."),
         _ => {}
     }
     let hook = std::panic::take_hook();
@@ -254,7 +255,7 @@ fn main() {
     }));
     let mut app = App::new(arg.map(Into::into));
     if let Err(e) = run(&mut app) {
-        eprintln!("nc2: {e}");
+        eprintln!("hc: {e}");
         std::process::exit(1);
     }
 }

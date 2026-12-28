@@ -591,7 +591,7 @@ fn tar_steps(rd: Box<dyn Read>, edits: &Edits) -> io::Result<Vec<TarStep>> {
         let e = e?;
         let kind = e.header().entry_type();
         if kind == tar::EntryType::GNUSparse {
-            return Err(io::Error::other("It holds sparse files, which NC2 cannot copy"));
+            return Err(io::Error::other("It holds sparse files, which cannot be copied"));
         }
         let start = end;
         let (data, size) = (e.raw_file_position(), e.size());

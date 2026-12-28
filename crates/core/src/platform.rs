@@ -30,18 +30,18 @@ pub fn home() -> PathBuf {
 }
 
 pub fn config_dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("NC2_CONFIG") {
+    if let Some(d) = std::env::var_os("HC_CONFIG") {
         return d.into();
     }
     if cfg!(windows) {
-        std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(home).join("NC2")
+        std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(home).join("Hortobagy Commander")
     } else if cfg!(target_os = "macos") {
-        home().join("Library/Application Support/NC2")
+        home().join("Library/Application Support/Hortobagy Commander")
     } else {
         std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| home().join(".config"))
-            .join("nc2")
+            .join("hortobagy-commander")
     }
 }
 
@@ -82,7 +82,7 @@ pub fn temp_beside(dst: &Path) -> PathBuf {
     use std::sync::atomic::{AtomicU32, Ordering};
     static N: AtomicU32 = AtomicU32::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
-    dst.with_file_name(format!(".nc2-{}-{}.tmp", std::process::id(), n))
+    dst.with_file_name(format!(".hc-{}-{}.tmp", std::process::id(), n))
 }
 
 /// Result of the callback of a copy: `false` asks for a stop.

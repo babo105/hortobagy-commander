@@ -9,7 +9,7 @@ struct T {
 /// A commander with `l` on the left and `r` on the right.
 fn start() -> T {
     let d = tempfile::tempdir().unwrap();
-    std::env::set_var("NC2_CONFIG", std::env::temp_dir().join("nc2-test-config-none"));
+    std::env::set_var("HC_CONFIG", std::env::temp_dir().join("hc-test-config-none"));
     for p in ["l/docs", "l/src", "r"] {
         fs::create_dir_all(d.path().join(p)).unwrap();
     }
@@ -428,7 +428,7 @@ fn new_file_and_blocked_commands_in_archives() {
     let s = t.screen();
     assert!(s.contains("edited file is here"), "{s}");
     let dir = fs::read_dir(std::env::temp_dir()).unwrap().flatten().find(|e| {
-        e.file_name().to_string_lossy().starts_with(&format!(".nc2-{}-", std::process::id())) && e.path().join("jegyzet.txt").exists()
+        e.file_name().to_string_lossy().starts_with(&format!(".hc-{}-", std::process::id())) && e.path().join("jegyzet.txt").exists()
     });
     let dir = dir.unwrap().path();
     assert_eq!(fs::read_to_string(dir.join("jegyzet.txt")).unwrap(), "!szia");

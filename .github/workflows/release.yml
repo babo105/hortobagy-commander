@@ -1,0 +1,69 @@
+# Push a tag such as v1.0a to publish a release with the Windows and Mac programs.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  draft:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: The tag must be the version of the program
+        run: grep -qF "VERSION: &str = \"${TAG#v}\"" crates/core/src/lib.rs
+      - run: gh release view "$TAG" || gh release create "$TAG" --verify-tag --draft --generate-notes --title "Hortobágy Commander ${TAG#v}"
+
+  windows:
+    needs: draft
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      # The programs run without the Visual C++ runtime installed.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --locked --release
+      - run: cargo build --locked --release
+      - name: Pack
+        run: |
+          name="hortobagy-commander-${TAG#v}-windows-x64"
+          mkdir "$name"
+          cp target/release/hc.exe target/release/hc-gui.exe LICENSE README.md README.hu.md "$name"
+          python scripts/third-party.py x86_64-pc-windows-msvc > "$name/THIRD-PARTY.txt"
+          7z a "$name.zip" "$name"
+          sha256sum "$name.zip" > "$name.zip.sha256"
+          gh release upload "$TAG" "$name.zip" "$name.zip.sha256" --clobber
+
+  mac:
+    needs: draft
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --locked --release
+      - run: sh scripts/build-mac.sh
+      - name: Pack
+        run: |
+          name="hortobagy-commander-${TAG#v}-macos-universal"
+          mv dist/mac "$name"
+          cp LICENSE README.md README.hu.md "$name"
+          python3 scripts/third-party.py aarch64-apple-darwin > "$name/THIRD-PARTY.txt"
+          ditto -c -k --keepParent "$name" "$name.zip"
+          shasum -a 256 "$name.zip" > "$name.zip.sha256"
+          gh release upload "$TAG" "$name.zip" "$name.zip.sha256" --clobber
+
+  publish:
+    needs: [windows, mac]
+    runs-on: ubuntu-latest
+    steps:
+      - run: gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"

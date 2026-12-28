@@ -127,8 +127,8 @@ fn expand_env(s: &str, cwd: &Path) -> String {
 fn command(line: &str, cwd: &Path) -> CommandBuilder {
     // The line travels in a variable, because arguments would be quoted by C rules, not by cmd's.
     let mut c = CommandBuilder::new(std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into()));
-    c.args(["/D", "/S", "/C", "%NC2_LINE%"]);
-    c.env("NC2_LINE", expand_env(line, cwd));
+    c.args(["/D", "/S", "/C", "%HC_LINE%"]);
+    c.env("HC_LINE", expand_env(line, cwd));
     c
 }
 
@@ -342,10 +342,10 @@ mod tests {
 
     #[test]
     fn expands_dos_variables() {
-        std::env::set_var("NC2_T", "val");
+        std::env::set_var("HC_T", "val");
         let e = |s: &str| expand_env(s, Path::new("/d"));
-        assert_eq!(e("a %NC2_T% 100% %NOPE_X% %cd%"), "a val 100% %NOPE_X% /d");
-        assert_eq!(e("for %i in (1) do echo %i %NC2_T%"), "for %i in (1) do echo %i val");
+        assert_eq!(e("a %HC_T% 100% %NOPE_X% %cd%"), "a val 100% %NOPE_X% /d");
+        assert_eq!(e("for %i in (1) do echo %i %HC_T%"), "for %i in (1) do echo %i val");
     }
 
     #[cfg(unix)]
@@ -369,8 +369,8 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("a b.txt"), "tartalom").unwrap();
         let mut c = Console::default();
-        std::env::set_var("NC2_Q", "ertek");
-        c.start("type \"a b.txt\" & echo. & echo %NC2_Q%", d.path(), 60, 10).unwrap();
+        std::env::set_var("HC_Q", "ertek");
+        c.start("type \"a b.txt\" & echo. & echo %HC_Q%", d.path(), 60, 10).unwrap();
         let t = Instant::now();
         while !c.poll() {
             assert!(t.elapsed() < Duration::from_secs(20));

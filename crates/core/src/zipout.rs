@@ -36,7 +36,7 @@ fn dos_time(t: Option<SystemTime>) -> u32 {
         return 0xff9f_bf7d;
     }
     let date = (t.year() as u32 - 1980) << 9 | t.month() << 5 | t.day();
-    date << 16 | t.hour() << 11 | t.minute() << 5 | t.second() / 2
+    date << 16 | t.hour() << 11 | t.minute() << 5 | (t.second() / 2)
 }
 
 fn u16s(v: &mut Vec<u8>, n: &[u16]) {

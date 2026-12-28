@@ -36,8 +36,9 @@ FILES
 
 ARCHIVES (zip, 7z, tar, tar.gz, gz)
   Enter on an archive shows its files in the panel, like a directory.
-  F5 copies files and directories out, F3 or Enter views a file.
-  Leave with .. or Ctrl-PgUp. An archive cannot be changed from inside.
+  Copy, move, rename, delete, view, edit and make directory work inside,
+  except in a single gz file. Leave with .. or Ctrl-PgUp.
+  The old archive stays until the new one is complete.
   Commands typed inside an archive run in the directory that holds it.
 
 SORTING

@@ -103,7 +103,7 @@ fn safe_name(name: &str, windows: bool) -> Option<PathBuf> {
     (!out.as_os_str().is_empty()).then_some(out)
 }
 
-pub(super) const UNKNOWN: &str = "This is not an archive that NC2 can open (zip, 7z, tar, tar.gz, gz)";
+pub(super) const UNKNOWN: &str = "This is not an archive that can be opened here (zip, 7z, tar, tar.gz, gz)";
 
 /// Old archives have no mark of the code page; on Hungarian systems it is 852.
 pub(super) fn zip_name(raw: &[u8]) -> String {
@@ -899,7 +899,7 @@ mod tests {
             let o = d.path().join(format!("o-{ext}"));
             let q = run(Kind::Unpack, vec![(z, o.clone())], &[Answer::Skip; 20]);
             assert!(q.iter().any(|a| matches!(a, Ask::Broken { .. })), "{ext}");
-            assert!(list(&o).iter().all(|f| !f.0.contains(".nc2-")), "{ext}");
+            assert!(list(&o).iter().all(|f| !f.0.contains(".hc-")), "{ext}");
         }
         let q = run(Kind::Unpack, vec![(a.join("árvíztűrő.txt"), d.path().join("x"))], &[Answer::Skip]);
         assert!(matches!(q[..], [Ask::Broken { .. }]));

@@ -698,6 +698,46 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
+name = "hc"
+version = "1.0.0"
+dependencies = [
+ "crossterm",
+ "hc-core",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "hc-core"
+version = "1.0.0"
+dependencies = [
+ "arboard",
+ "chrono",
+ "crc32fast",
+ "encoding_rs",
+ "flate2",
+ "libc",
+ "portable-pty",
+ "same-file",
+ "sevenz-rust2",
+ "tar",
+ "tempfile",
+ "unicode-normalization",
+ "unicode-width",
+ "vt100",
+ "windows-sys 0.61.2",
+ "zip",
+]
+
+[[package]]
+name = "hc-gui"
+version = "1.0.0"
+dependencies = [
+ "hc-core",
+ "softbuffer",
+ "winit",
+]
+
+[[package]]
 name = "hermit-abi"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -957,46 +997,6 @@ name = "multiversion_no_op"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
-
-[[package]]
-name = "nc2"
-version = "0.3.0"
-dependencies = [
- "crossterm",
- "nc2-core",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "nc2-core"
-version = "0.3.0"
-dependencies = [
- "arboard",
- "chrono",
- "crc32fast",
- "encoding_rs",
- "flate2",
- "libc",
- "portable-pty",
- "same-file",
- "sevenz-rust2",
- "tar",
- "tempfile",
- "unicode-normalization",
- "unicode-width",
- "vt100",
- "windows-sys 0.61.2",
- "zip",
-]
-
-[[package]]
-name = "nc2-gui"
-version = "0.3.0"
-dependencies = [
- "nc2-core",
- "softbuffer",
- "winit",
-]
 
 [[package]]
 name = "ndk"

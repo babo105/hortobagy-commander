@@ -1,54 +1,57 @@
-# NC2
+# Hortobágy Commander
 
-Kétpaneles fájlkezelő Rustban, amely a Norton Commander kinézetét és billentyűit követi.
-Windowsra és macOS-re készül, két változatban:
+[Magyarul](README.hu.md)
 
-- `nc2`: terminálban fut, teljes képernyős karakteres felülettel;
-- `nc2-gui`: saját ablakban fut, bitképes betűkkel és a VGA színeivel.
+A two panel file manager in Rust that looks and works like the DOS classic: blue panels, F-keys, a command line
+below, and nothing in the way. It runs on Windows and macOS, in two forms that show the same screen:
 
-A két program ugyanazt a képernyőt mutatja és ugyanúgy viselkedik, mert minden a közös magban van.
+- `hc` runs in a terminal;
+- `hc-gui` runs in its own window, with bitmap fonts and the VGA colours.
 
-## Fordítás
+## What it does
+
+- Copy, move, rename, delete, select, compare, find; quick view, tree and info panels.
+- Viewer (F3) and editor (F4) for UTF-8, Windows-1250, DOS 852 and 437 and UTF-16 text; hex view.
+- Commands run in a pseudo terminal; their output stays behind the panels (Ctrl-O).
+- Archives open like directories (zip, 7z, tar, tar.gz; gz to read): copy in and out, view, edit, rename, delete.
+  Changes go to a new file that replaces the old one only when it is complete.
+- Alt-F5 compresses on all processor cores, Alt-F6 decompresses.
+- User menu (`nc.mnu`) and commands by file extension (`nc.ext`).
+
+F1 lists every key. Hold down Alt, Ctrl or Shift to see what F1-F10 do with it.
+Without function keys: `Esc 1` ... `Esc 0` stand for F1 ... F10 and `Esc x` for Alt-x.
+
+Deleting is final; nothing goes to the recycle bin. Archives with passwords and rar files are not supported.
+
+## Install
+
+Take the archive for your system from the Releases page. The programs are not signed: Windows SmartScreen asks once
+(More info, Run anyway); on a Mac, allow the program under System Settings, Privacy & Security after the first try.
+
+Settings are in `%APPDATA%\Hortobagy Commander`, on a Mac in `~/Library/Application Support/Hortobagy Commander`.
+
+## Build
 
     cargo build --release
     cargo test
 
-Windowson az eredmény `target\release\nc2.exe` és `nc2-gui.exe`.
-Macen a `scripts/build-mac.sh` univerzális (Intel és Apple Silicon) programokat és `NC2.app` csomagot készít.
+`scripts/build-mac.sh` makes universal Mac programs and an application bundle.
 
-## Felépítés
-
-| Könyvtár | Feladat |
+| Directory | Content |
 |---|---|
-| `crates/core` | Panelek, fájlműveletek, nézőke, szerkesztő, menük. Minden billentyűt kezel, és egy karaktercellás képernyőt rajzol. |
-| `crates/tui` | A képernyő kirajzolása terminálra (crossterm). |
-| `crates/gui` | A képernyő kirajzolása ablakba (winit, softbuffer). |
+| `crates/core` | Panels, file operations, archives, viewer, editor, menus. Handles all keys and draws a character screen. |
+| `crates/tui` | Shows that screen in a terminal (crossterm). |
+| `crates/gui` | Shows it in a window (winit, softbuffer). |
 
-A parancsok pszeudoterminálban futnak (Windowson ConPTY), a kimenetük a panelek mögötti képernyőn marad: Ctrl-O.
+To release: set the version in `Cargo.toml` (1.0.0) and `VERSION` in `crates/core/src/lib.rs` (1.0a), then push the
+tag `v1.0a`. GitHub Actions builds the Windows and Mac programs and publishes the release.
 
-## Használat
+## Licence
 
-F1 mutatja az összes billentyűt. Amit érdemes tudni:
+GPL, version 3 or any later version; see [LICENSE](LICENSE). You may use, change and share the program, and whoever
+passes it on has to pass on the source under the same terms.
 
-- Ahol nincsenek funkcióbillentyűk: `Esc 1` ... `Esc 0` = F1 ... F10, `Esc betű` = Alt-betű.
-- Macen az ablakos változatban a bal Option az Alt; a jobb Option a kiosztás karaktereit írja.
-- Beállítások, felhasználói menü (`nc.mnu`) és kiterjesztések (`nc.ext`): Windowson `%APPDATA%\NC2`,
-  Macen `~/Library/Application Support/NC2`. Az `nc.mnu` és az `nc.ext` az F9 Commands menüből szerkeszthető.
-- Az `nc2.ini` `editor=` és `viewer=` sorában külső program adható meg, például `editor=code`.
-- Archívumok: Enterre a panel az archívum belsejét mutatja (zip, 7z, tar, tar.gz, gz), F5 kimásol belőle, F3 megnéz.
-  Más nevű archívumba (például docx) Ctrl-PgDn lép be. Belülről az archívum nem módosítható.
-  Az `nc.ext` szabályai elsőbbséget kapnak: ott a zip külső programhoz is köthető.
-- Tömörítés: Alt-F5 (zip, 7z, tar.gz, tar; a típust a név végződése adja). Kibontás: Alt-F6 (ezek és az önálló gz).
-  Jelszóval védett archívumot és rar fájlt nem kezel.
-- Az Alt, a Ctrl és a Shift nyomva tartására az alsó sor az F1-F10 akkori jelentését mutatja
-  (Linuxon csak az ablakos változatban).
-- A törlés végleges, nem a Lomtárba kerül, mint az eredetiben.
+The bitmap fonts were made from Terminus Font (SIL Open Font License 1.1, see
+[FONT-LICENSE.txt](crates/gui/assets/FONT-LICENSE.txt)).
 
-## Ami az eredetiből még hiányzik
-
-Könyvtárak szinkronizálása, fájlattribútumok, darabolás és egyesítés,
-az egész lemez előre beolvasott NCD fája.
-
-## Betűkészlet
-
-A `crates/gui/assets` bitképei a Terminus Font 4.x félkövér változatából készültek (SIL OFL 1.1, lásd `FONT-LICENSE.txt`).
+Inspired by Norton Commander. This project has no connection with the owner of the Norton trademark.

@@ -36,7 +36,7 @@ fn name_of<T: PartialEq>(t: &[(&'static str, T)], v: T) -> &'static str {
 
 impl Config {
     pub fn load() -> Config {
-        Config::parse(&std::fs::read_to_string(platform::config_dir().join("nc2.ini")).unwrap_or_default())
+        Config::parse(&std::fs::read_to_string(platform::config_dir().join("hc.ini")).unwrap_or_default())
     }
     fn parse(s: &str) -> Config {
         let m: BTreeMap<&str, &str> =
@@ -88,7 +88,7 @@ impl Config {
     pub fn save(&self) -> std::io::Result<()> {
         let d = platform::config_dir();
         std::fs::create_dir_all(&d)?;
-        std::fs::write(d.join("nc2.ini"), self.format())
+        std::fs::write(d.join("hc.ini"), self.format())
     }
 }
 
@@ -171,7 +171,7 @@ pub fn macros(cmd: &str, name: &str, dir: &Path, list: &mut dyn FnMut() -> std::
 }
 
 pub const MENU_TEMPLATE: &str = "\
-' NC2 user menu. A menu line starts at the first column: hot key, colon, title.
+' Hortobágy Commander user menu. A menu line starts at the first column: hot key, colon, title.
 ' The indented lines under it are the commands.
 '   !.!  file under the cursor      !   its name without extension
 '   !:   drive      !\\  directory   !@  file with the list of selected files
@@ -202,7 +202,7 @@ G:  Git status
     git status
 ";
 pub const EXT_TEMPLATE: &str = "\
-' NC2 extension file: which command starts for a file when you press Enter.
+' Hortobágy Commander extension file: which command starts for a file when you press Enter.
 ' Without a match, programs run and other files open with the system's own application.
 '   ext,ext2: command        (the macros of the user menu work here too)
 '

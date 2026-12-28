@@ -684,7 +684,7 @@ pub mod tests {
         asked
     }
     pub fn leftovers(d: &Path) -> usize {
-        fs::read_dir(d).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".nc2-")).count()
+        fs::read_dir(d).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".hc-")).count()
     }
 
     #[test]

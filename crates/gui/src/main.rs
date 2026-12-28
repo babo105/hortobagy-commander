@@ -1,11 +1,12 @@
-//! NC2 in its own window: the same character screen as in the terminal, drawn with bitmap fonts.
+//! Hortobágy Commander in its own window: the same character screen as in the terminal, drawn with bitmap fonts.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod font;
 
 use font::{Font, HEIGHTS};
-use nc2_core::app::{App, Request};
-use nc2_core::cell::Buf;
-use nc2_core::key::{Event, Key, Mouse, K};
+use hc_core::app::{App, Request};
+use hc_core::NAME;
+use hc_core::cell::Buf;
+use hc_core::key::{Event, Key, Mouse, K};
 use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -245,7 +246,7 @@ impl ApplicationHandler for Gui {
         self.set_font(i);
         let (w, h) = (self.font.w as u32, self.font.h as u32);
         let attrs = Window::default_attributes()
-            .with_title("NC2")
+            .with_title(NAME)
             .with_inner_size(PhysicalSize::new(w * 80, h * 25))
             .with_min_inner_size(PhysicalSize::new(w * 40, h * 12));
         // The left Option key is Alt; the right one still types the characters of the layout.
@@ -266,7 +267,7 @@ impl ApplicationHandler for Gui {
                 self.view = Some(v);
             }
             Err(e) => {
-                eprintln!("nc2-gui: {e}");
+                eprintln!("hc-gui: {e}");
                 el.exit();
             }
         }
@@ -324,7 +325,7 @@ impl ApplicationHandler for Gui {
                 }
             }
             WindowEvent::DroppedFile(p) => {
-                self.event(Event::Paste(nc2_core::platform::quote(&p.to_string_lossy())));
+                self.event(Event::Paste(hc_core::platform::quote(&p.to_string_lossy())));
             }
             _ => {}
         }
@@ -345,7 +346,7 @@ fn main() {
     let el = match EventLoop::new() {
         Ok(e) => e,
         Err(e) => {
-            eprintln!("nc2-gui: {e}");
+            eprintln!("hc-gui: {e}");
             std::process::exit(1);
         }
     };
@@ -363,7 +364,7 @@ fn main() {
         shown: None,
     };
     if let Err(e) = el.run_app(&mut g) {
-        eprintln!("nc2-gui: {e}");
+        eprintln!("hc-gui: {e}");
         std::process::exit(1);
     }
 }

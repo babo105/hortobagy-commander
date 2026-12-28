@@ -1,5 +1,11 @@
-//! NC2 core: draws the complete character screen and handles every key.
+//! The core of Hortobágy Commander: draws the complete character screen and handles every key.
 //! The terminal and the window version only show the buffer and pass events on.
+
+pub const NAME: &str = "Hortobágy Commander";
+/// Shown to the user and used as the release tag. Cargo needs three numbers, so 1.0a is 1.0.0
+/// there, 1.0b will be 1.0.1.
+pub const VERSION: &str = "1.0a";
+
 pub mod cell;
 pub mod console;
 pub mod edit;
@@ -17,3 +23,14 @@ pub mod config;
 pub mod find;
 pub mod tree;
 mod zipout;
+
+#[cfg(test)]
+mod tests {
+    /// 1.0a, 1.0b ... are 1.0.0, 1.0.1 ... for Cargo.
+    #[test]
+    fn versions_agree() {
+        let (numbers, letter) = super::VERSION.split_at(super::VERSION.len() - 1);
+        let patch = letter.as_bytes()[0] - b'a';
+        assert_eq!(format!("{numbers}.{patch}"), env!("CARGO_PKG_VERSION"));
+    }
+}

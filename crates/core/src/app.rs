@@ -12,6 +12,7 @@ use crate::panel::{self, *};
 use crate::platform::{self, TempDir};
 use crate::tree::Tree;
 use crate::viewer::Viewer;
+use crate::{NAME, VERSION};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -261,16 +262,16 @@ impl App {
     fn reload_all(&mut self) {
         self.reload_panels();
         self.peek_path = None;
-        for i in 0..2 {
-            self.trees[i] = None;
-        }
+        self.trees = [None, None];
     }
     fn reload_panels(&mut self) {
         (0..2).for_each(|i| self.reload_panel(i));
         if let Some(n) = self.land.take() {
             self.cur().goto(&n);
             // An archive may still be on its way.
-            self.land = Some(n).filter(|_| self.modals.iter().any(|m| matches!(m, Modal::Reading(_))));
+            if self.modals.iter().any(|m| matches!(m, Modal::Reading(_))) {
+                self.land = Some(n);
+            }
         }
     }
     fn reload_panel(&mut self, i: usize) {
@@ -1116,7 +1117,7 @@ impl App {
         }
         match c {
             Cmd::Help => {
-                let mut l = ListBox::new("NC2 Help", HELP.lines().map(String::from).collect());
+                let mut l = ListBox::new("Help", HELP.lines().map(String::from).collect());
                 l.plain = true;
                 self.modals.push(Modal::List(l, ListAct::Help));
             }
@@ -1175,7 +1176,7 @@ impl App {
             Cmd::PullDown => self.pull_down(),
             Cmd::Quit => {
                 let items = vec![Item::Text("Do you want to quit the Commander?".into())];
-                self.ask("NC2", items, &["Yes", "No"], Act::Quit);
+                self.ask(NAME, items, &["Yes", "No"], Act::Quit);
             }
             Cmd::Drive(i) => self.drives(i),
             Cmd::OnOff(i) => {
@@ -1316,7 +1317,7 @@ impl App {
             if !matches!(self.modals.last(), Some(Modal::Dialog(_, Act::Quit))) {
                 let text = if unsaved { "A file is being edited and is not saved." } else { "Something is still running." };
                 let items = vec![Item::Text(text.into()), Item::Text("Do you want to quit the Commander?".into())];
-                self.modals.push(Modal::Dialog(Dialog::new("NC2", items, &["Yes", "No"]).red(), Act::Quit));
+                self.modals.push(Modal::Dialog(Dialog::new(NAME, items, &["Yes", "No"]).red(), Act::Quit));
             }
         } else {
             self.quit();
@@ -1501,7 +1502,7 @@ impl App {
             it("Quit", "F10", Cmd::Quit),
         ];
         let commands = vec![
-            it("NCD tree", "Alt-F10", Cmd::Tree),
+            it("directory tRee", "Alt-F10", Cmd::Tree),
             it("Find file", "Alt-F7", Cmd::Find),
             it("History", "Alt-F8", Cmd::History),
             it("Lines 25/50", "Alt-F9", Cmd::Lines),
@@ -2015,11 +2016,7 @@ impl App {
             Modal::Tree(t) => match m {
                 Mouse::WheelUp => drop(t.key(Key::plain(K::Up))),
                 Mouse::WheelDown => drop(t.key(Key::plain(K::Down))),
-                Mouse::Left => {
-                    if t.click(x, y) && self.double(x, y) {
-                        self.modal_key(Key::plain(K::Enter));
-                    }
-                }
+                Mouse::Left if t.click(x, y) && self.double(x, y) => self.modal_key(Key::plain(K::Enter)),
                 _ => {}
             },
             Modal::Find(s) => {
@@ -2154,7 +2151,7 @@ impl App {
             }
             y += 1;
         };
-        put(b, &[(&format!("NC2, Version {}", env!("CARGO_PKG_VERSION")), 0x1B)]);
+        put(b, &[(&format!("{NAME}, Version {VERSION}"), 0x1B)]);
         put(b, &[]);
         let root = platform::root(&p.dir);
         let drive = root.to_string_lossy().trim_end_matches('\\').to_string();
@@ -2237,7 +2234,7 @@ impl App {
                 b.shadow(r);
                 b.fill(r, ' ', 0x30);
                 b.frame(r, true, 0x30);
-                b.text(r.x + r.w / 2 - 5, r.y, r.w, " NCD Tree ", 0x30);
+                b.text(r.x + r.w / 2 - 5, r.y, r.w, " Directory ", 0x30);
                 t.draw(b, Rect::new(r.x + 1, r.y + 1, r.w - 2, r.h - 4), 0x30, false);
                 for x in r.x + 1..r.x + r.w - 1 {
                     b.put(x, r.y + r.h - 3, '─', 0x30);

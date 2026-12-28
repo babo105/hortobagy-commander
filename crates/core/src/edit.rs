@@ -104,6 +104,7 @@ impl LineEdit {
         self.fresh = false;
         true
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(&mut self, b: &mut Buf, x: i32, y: i32, w: i32, attr: u8, fill: char, focus: bool) {
         for i in 0..w {
             b.put(x + i, y, fill, attr);
