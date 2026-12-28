@@ -12,6 +12,7 @@ use crate::panel::{self, *};
 use crate::platform::{self, TempDir};
 use crate::secret;
 use crate::{remote, ssh, vfs};
+use crate::syncview::{SyncOut, SyncView};
 use crate::tree::Tree;
 use crate::viewer::Viewer;
 use crate::{NAME, VERSION};
@@ -60,6 +61,8 @@ pub enum Cmd {
     Verify,
     /// Opens a directory of an SFTP server.
     Connect,
+    /// Makes the two directories the same.
+    Sync,
     PullDown,
     Quit,
     Drive(usize),
@@ -119,6 +122,8 @@ enum Act {
     /// A server asks a job something.
     Prompt(ops::Reply, usize),
     Connect(usize),
+    Compare([PathBuf; 2]),
+    SyncStart,
     /// A job needs the password of an archive.
     Password(PathBuf),
     /// A panel needs it to show the archive, perhaps again.
@@ -209,6 +214,7 @@ enum Modal {
     Edit(Box<Editor>),
     Job(Job, Instant),
     Reading(Reading),
+    Sync(Box<SyncView>),
 }
 
 pub struct App {
@@ -226,6 +232,8 @@ pub struct App {
     modals: Vec<Modal>,
     viewing: Option<Viewing>,
     visiting: Option<Visit>,
+    /// The comparison of two directories, when it is ready.
+    comparing: Option<(ops::Rows, [PathBuf; 2])>,
     editing: Option<Editing>,
     /// The edited file is being written back to its place.
     saving: Option<Editing>,
@@ -280,6 +288,7 @@ impl App {
             modals: vec![],
             viewing: None,
             visiting: None,
+            comparing: None,
             editing: None,
             saving: None,
             land: None,
@@ -655,6 +664,7 @@ impl App {
                 5 => Cmd::SortBy(a, Sort::Time),
                 6 => Cmd::SortBy(a, Sort::Size),
                 7 => Cmd::SortBy(a, Sort::None),
+                8 => Cmd::Sync,
                 9 => Cmd::Connect,
                 _ => return None,
             },
@@ -1178,6 +1188,19 @@ impl App {
         } else if let Some(v) = self.visiting.take_if(|_| reload) {
             self.modals.retain(|m| !matches!(m, Modal::Job(..) | Modal::Dialog(_, Act::Job(_) | Act::Password(_) | Act::Prompt(..))));
             self.arrive(v);
+        } else if let Some((rows, sides)) = self.comparing.take_if(|_| reload) {
+            self.modals.retain(|m| !matches!(m, Modal::Job(..) | Modal::Dialog(_, Act::Job(_) | Act::Password(_) | Act::Prompt(..))));
+            let rows = rows.lock().unwrap().take();
+            match rows {
+                None => {}
+                Some(r) if r.iter().all(|r| r.same) => {
+                    self.ask("Synchronize", vec![Item::Text("The directories are the same.".into())], &["Ok"], Act::None);
+                }
+                Some(r) => {
+                    let title = sides.map(|p| p.to_string_lossy().into_owned());
+                    self.modals.push(Modal::Sync(Box::new(SyncView::new(r, title))));
+                }
+            }
         } else if let Some(v) = self.viewing.take_if(|_| reload) {
             self.modals.retain(|m| !matches!(m, Modal::Job(..) | Modal::Dialog(_, Act::Job(_) | Act::Password(_) | Act::Prompt(..))));
             self.view_ready(v, false);
@@ -1586,6 +1609,7 @@ impl App {
                 self.push_job(Job::verify(p));
             }
             Cmd::Connect => self.connect(self.active),
+            Cmd::Sync => self.ask_sync(),
             Cmd::PullDown => self.pull_down(),
             Cmd::Quit => {
                 let items = vec![Item::Text("Do you want to quit the Commander?".into())];
@@ -1876,6 +1900,56 @@ impl App {
         }
     }
 
+    fn ask_sync(&mut self) {
+        if self.panels.iter().any(|p| p.arc.is_some()) {
+            return self.message("Synchronize", NOT_INSIDE);
+        }
+        let sides = [self.panels[0].base(), self.panels[1].base()];
+        let real = |p: &PathBuf| if remote::is(p) { p.clone() } else { p.canonicalize().unwrap_or(p.clone()) };
+        let (l, r) = (real(&sides[0]), real(&sides[1]));
+        if l.starts_with(&r) || r.starts_with(&l) {
+            return self.message("Synchronize", "The two panels must show different directories, and neither can be inside the other.");
+        }
+        let items = vec![
+            Item::Text("Compare the directories of the two panels".into()),
+            Item::Text("Files".into()),
+            Item::Input(LineEdit::new("*.*")),
+            Item::Text(String::new()),
+            Item::Check("Subdirectories too".into(), true),
+            Item::Check("By content (slower, but time does not matter)".into(), false),
+        ];
+        self.ask("Synchronize", items, &["Compare", "Cancel"], Act::Compare(sides));
+    }
+
+    fn sync_key(&mut self, key: Key) {
+        let Some(Modal::Sync(v)) = self.modals.last_mut() else { return };
+        match v.key(key) {
+            SyncOut::Open => {}
+            SyncOut::Close => drop(self.modals.pop()),
+            SyncOut::Start => {
+                let s = v.sum();
+                let n = |s: (u64, u64)| format!("{} files, {} bytes", commas(s.0), commas(s.1));
+                if s.copy[0].0 + s.copy[1].0 + s.delete == 0 {
+                    return self.message("Synchronize", "There is nothing to do. Give a direction with the left and right arrows.");
+                }
+                let mut items = vec![
+                    Item::Text(format!("To the right: {}", n(s.copy[0]))),
+                    Item::Text(format!("To the left: {}", n(s.copy[1]))),
+                ];
+                if s.delete > 0 {
+                    items.push(Item::Text(format!("{} FILES WILL BE DELETED", commas(s.delete))));
+                }
+                items.push(Item::Text("Do you wish to start?".into()));
+                let mut d = Dialog::new("Synchronize", items, &["Start", "Cancel"]);
+                if s.delete > 0 {
+                    d = d.red();
+                    d.key(Key::plain(K::Right));
+                }
+                self.modals.push(Modal::Dialog(d, Act::SyncStart));
+            }
+        }
+    }
+
     fn pull_down(&mut self) {
         let it = |label, key, cmd| MenuItem { label, key, checked: false, cmd: Some(cmd) };
         let ck = |label, key, cmd, checked| MenuItem { label, key, checked, cmd: Some(cmd) };
@@ -1932,6 +2006,7 @@ impl App {
             it("Swap panels", "Ctrl-U", Cmd::Swap),
             it("Panels on/off", "Ctrl-O", Cmd::BothOnOff),
             it("Compare directories", "", Cmd::Compare),
+            it("sYnchronize directories", "Ctrl-F8", Cmd::Sync),
             it("connecT to SFTP server", "Ctrl-F9", Cmd::Connect),
             sep(),
             it("splIt file", "", Cmd::Split),
@@ -2048,6 +2123,7 @@ impl App {
                     }
                 }
             }
+            Modal::Sync(_) => self.sync_key(key),
             Modal::Job(j, _) => {
                 if matches!(key.k, K::Esc | K::F(10)) {
                     j.stop();
@@ -2270,6 +2346,19 @@ impl App {
         let look = self.look();
         match act {
             Act::None | Act::Job(_) | Act::Password(_) | Act::Prompt(..) => {}
+            Act::Compare(sides) => {
+                let mask = text.trim();
+                let mask = if matches!(mask, "" | "*.*") { "*" } else { mask }.into();
+                let rules = ops::Rules { mask, deep: d.check(0), content: d.check(1) };
+                let rows = ops::Rows::default();
+                self.comparing = Some((rows.clone(), sides.clone()));
+                self.push_job(Job::compare(sides, rules, rows));
+            }
+            Act::SyncStart => {
+                if let Some(Modal::Sync(v)) = self.modals.pop() {
+                    self.push_job(Job::sync(v.rows, self.cfg.trash));
+                }
+            }
             Act::Connect(i) => self.go_server(i, &text),
             Act::Unlock(panel, path, again) => {
                 secret::set(&path, secret::secret(text));
@@ -2465,7 +2554,7 @@ impl App {
         }
         let (w, h) = self.size;
         let bar = self.key_bar_shown() && y == h - 1;
-        let is_text = matches!(self.modals.last(), None | Some(Modal::View(_) | Modal::Edit(_)));
+        let is_text = matches!(self.modals.last(), None | Some(Modal::View(_) | Modal::Edit(_) | Modal::Sync(_)));
         if bar && m == Mouse::Left && is_text {
             let n = (0..10).rev().find(|i| x >= w * i / 10).unwrap_or(0) as u8 + 1;
             let (c, a, s) = self.mods;
@@ -2578,6 +2667,7 @@ impl App {
                 _ => {}
             },
             Modal::Edit(e) => e.mouse(m, x, y),
+            Modal::Sync(v) => v.mouse(m, x, y),
             Modal::Job(..) | Modal::Reading(_) => {}
         }
     }
@@ -2585,7 +2675,7 @@ impl App {
     // ---------------------------------------------------------------- drawing
 
     fn key_bar_shown(&self) -> bool {
-        self.cfg.key_bar || matches!(self.modals.last(), Some(Modal::View(_) | Modal::Edit(_)))
+        self.cfg.key_bar || matches!(self.modals.last(), Some(Modal::View(_) | Modal::Edit(_) | Modal::Sync(_)))
     }
 
     pub fn draw(&mut self, w: i32, h: i32) -> Buf {
@@ -2596,7 +2686,7 @@ impl App {
             self.console.draw_running(&mut b);
             return b;
         }
-        let full = self.modals.iter().rposition(|m| matches!(m, Modal::View(_) | Modal::Edit(_)));
+        let full = self.modals.iter().rposition(|m| matches!(m, Modal::View(_) | Modal::Edit(_) | Modal::Sync(_)));
         if full.is_none() {
             self.draw_main(&mut b);
         }
@@ -2659,7 +2749,7 @@ impl App {
         }
         if bar == 1 {
             let labels = match self.mods {
-                (true, false, _) => ["Left", "Right", "Name", "Extens", "Time", "Size", "Unsort", "", "SFTP", ""],
+                (true, false, _) => ["Left", "Right", "Name", "Extens", "Time", "Size", "Unsort", "Sync", "SFTP", ""],
                 // Windows itself closes the window on Alt-F4.
                 (false, true, _) => [
                     "Left",
@@ -2781,6 +2871,7 @@ impl App {
                 }
             }
             Modal::Menu(m) => m.draw(b),
+            Modal::Sync(v) => v.draw(b),
             Modal::Tree(t) => {
                 let r = Rect::centered((w - 16).clamp(30.min(w), 70), (h - 6).max(8), w, h - 1);
                 b.shadow(r);
@@ -2866,13 +2957,15 @@ impl App {
                     Kind::Change => "Update archive",
                     Kind::Trash => "Delete",
                     Kind::Visit => "SFTP",
+                    Kind::Compare => "Compare",
+                    Kind::Sync => "Synchronize",
                     Kind::Attrs => "Attributes",
                     Kind::Split => "Split",
                     Kind::Join => "Join",
                     Kind::Sums | Kind::Verify => "Checksums",
                 };
                 // These have no target and no bytes to show.
-                let short = matches!(j.kind, Kind::Delete | Kind::Trash | Kind::Attrs | Kind::Visit);
+                let short = matches!(j.kind, Kind::Delete | Kind::Trash | Kind::Attrs | Kind::Visit | Kind::Compare);
                 let r = Rect::centered(60.min(w), if short { 7 } else { 12 }, w, h - 2);
                 b.shadow(r);
                 b.fill(r, ' ', 0x70);
@@ -2897,7 +2990,7 @@ impl App {
                     put("");
                     put(&bar(g.done + if g.file_done < g.file_total { g.file_done } else { 0 }, g.total));
                 }
-                if j.kind != Kind::Visit {
+                if !matches!(j.kind, Kind::Visit | Kind::Compare) {
                     put(&format!("{} of {} files, {} bytes", commas(g.files), commas(g.files_total), commas(g.total)));
                 }
                 put("");
@@ -2932,7 +3025,7 @@ fn title_line(b: &mut Buf, what: &str, path: &str, right: &str) {
     b.text(w - rw - 1, 0, rw, right, 0x30);
 }
 
-fn key_bar(b: &mut Buf, labels: &[&str; 10]) {
+pub fn key_bar(b: &mut Buf, labels: &[&str; 10]) {
     let y = b.h - 1;
     b.fill(Rect::new(0, y, b.w, 1), ' ', 7);
     for (i, l) in labels.iter().enumerate() {

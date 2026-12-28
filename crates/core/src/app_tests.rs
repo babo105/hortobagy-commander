@@ -426,7 +426,7 @@ fn new_file_and_blocked_commands_in_archives() {
     fs::write(t.d.path().join("l/x.zip"), "elromlott").unwrap();
     t.k(K::F(10)).k(K::Enter);
     let s = t.screen();
-    assert!(s.contains("edited file is here"), "{s}");
+    assert!(s.contains("Your edited file"), "{s}");
     let dir = fs::read_dir(std::env::temp_dir()).unwrap().flatten().find(|e| {
         e.file_name().to_string_lossy().starts_with(&format!(".hc-{}-", std::process::id())) && e.path().join("jegyzet.txt").exists()
     });
@@ -747,4 +747,95 @@ fn servers_and_archives() {
     // What cannot work says so.
     t.key(Key::alt(K::F(5)));
     assert!(t.screen().contains("does not work on a server"));
+}
+
+/// Compares left and right, checks the window and starts the work.
+fn sync(t: &mut T, content: bool) {
+    t.key(Key::ctrl(K::F(8)));
+    if content {
+        t.k(K::Tab).k(K::Tab).k(K::Char(' '));
+    }
+    t.k(K::Enter);
+}
+
+#[test]
+fn synchronizes_directories() {
+    let mut t = start();
+    let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+    let put = |t: &T, p: &str, s: &str, time: Option<std::time::SystemTime>| {
+        let p = t.d.path().join(p);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, s).unwrap();
+        if let Some(x) = time {
+            platform::set_time(&p, x).unwrap();
+        }
+    };
+    fs::remove_dir(t.d.path().join("l/src")).unwrap();
+    put(&t, "l/docs/a/új.txt", "új", None);
+    put(&t, "r/alma.txt", "régi piros", Some(old));
+    put(&t, "r/beta.rs", "fn main() {}", None);
+    platform::set_time(&t.d.path().join("l/beta.rs"), old).unwrap();
+    put(&t, "r/csak jobb.txt", "jobb", None);
+    put(&t, "l/egyforma", "x", Some(old));
+    put(&t, "r/egyforma", "x", Some(old));
+    put(&t, "l/ütközik", "x", None);
+    fs::create_dir_all(t.d.path().join("r/ütközik")).unwrap();
+    fs::create_dir_all(t.d.path().join("r/üres")).unwrap();
+    sync(&mut t, false);
+    let s = t.a.draw(110, 25).dump();
+    let line = |n: &str| s.lines().find(|l| l.contains(n)).unwrap_or_else(|| panic!("{n}\n{s}")).to_string();
+    assert!(line("docs/a/új.txt").contains("──»") && line("alma.txt").contains("──»"), "{s}");
+    assert!(line("beta.rs").contains("«──") && line("csak jobb").contains("«──") && line("üres").contains("«──"));
+    assert!(line("ütközik").contains(" ! ") && !s.contains("egyforma"));
+    for (w, h) in [(80, 25), (30, 9), (1, 1)] {
+        t.a.draw(w, h);
+    }
+    t.k(K::F(2));
+    assert!(t.screen().contains("egyforma"));
+    // One file is deleted instead of copied; one stays as it is.
+    let Some(Modal::Sync(v)) = t.a.modals.last() else { panic!() };
+    let at = |n: &str| v.rows.iter().position(|r| r.name == n).unwrap();
+    let (jobb, beta) = (at("csak jobb.txt"), at("beta.rs"));
+    t.k(K::Home);
+    (0..jobb).for_each(|_| { t.k(K::Down); });
+    t.k(K::Right).k(K::Home);
+    (0..beta).for_each(|_| { t.k(K::Down); });
+    t.k(K::Char(' ')).k(K::F(5));
+    assert!(t.screen().contains("1 FILES WILL BE DELETED"), "{}", t.screen());
+    t.a.cfg.trash = false;
+    // The cursor is on Cancel.
+    t.k(K::Enter).k(K::F(5)).k(K::Left).k(K::Enter);
+    assert!(t.a.modals.is_empty(), "{}", t.screen());
+    let read = |p: &str| fs::read_to_string(t.d.path().join(p)).unwrap();
+    assert_eq!((&read("r/docs/a/új.txt")[..], &read("r/alma.txt")[..]), ("új", "piros"));
+    assert_eq!((&read("l/beta.rs")[..], &read("r/beta.rs")[..]), ("fn main", "fn main() {}"));
+    assert!(t.has("l/üres") && !t.has("r/csak jobb.txt") && !t.has("l/csak jobb.txt"));
+    fs::remove_file(t.d.path().join("l/beta.rs")).unwrap();
+    fs::remove_file(t.d.path().join("l/ütközik")).unwrap();
+    fs::remove_dir(t.d.path().join("r/ütközik")).unwrap();
+    fs::remove_file(t.d.path().join("r/beta.rs")).unwrap();
+    sync(&mut t, false);
+    assert!(t.screen().contains("directories are the same"), "{}", t.screen());
+    t.k(K::Enter);
+    // The time can differ if the content does not, and the other way round.
+    platform::set_time(&t.d.path().join("r/alma.txt"), old).unwrap();
+    put(&t, "r/egyforma", "y", Some(old));
+    sync(&mut t, true);
+    let Some(Modal::Sync(v)) = t.a.modals.last() else { panic!("{}", t.screen()) };
+    let v: Vec<_> = v.rows.iter().filter(|r| !r.same).map(|r| (&r.name[..], r.way)).collect();
+    assert_eq!(v, [("egyforma", ops::Way::Stay)]);
+}
+
+#[test]
+fn synchronizes_with_a_server() {
+    let (mut t, _s) = on_server(false);
+    t.typed("titok").k(K::Enter);
+    fs::write(t.d.path().join("r/innen.txt"), "innen").unwrap();
+    sync(&mut t, false);
+    t.k(K::F(5)).k(K::Enter);
+    assert!(t.a.modals.is_empty(), "{}", t.screen());
+    assert_eq!(fs::read_to_string(t.d.path().join("r/kint/mély.txt")).unwrap(), "mélyen");
+    assert_eq!(fs::read_to_string(t.d.path().join("far/home/innen.txt")).unwrap(), "innen");
+    sync(&mut t, false);
+    assert!(t.screen().contains("directories are the same"), "{}", t.screen());
 }

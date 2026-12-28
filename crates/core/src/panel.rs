@@ -253,7 +253,7 @@ fn time_parts(t: Option<SystemTime>) -> (String, String) {
 }
 
 /// Size in at most nine digits, then in K, M, G.
-fn short_size(n: u64) -> String {
+pub fn short_size(n: u64) -> String {
     let mut n = n;
     for unit in ["", "K", "M", "G", "T"] {
         let s = format!("{n}{unit}");

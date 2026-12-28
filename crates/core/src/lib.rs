@@ -21,6 +21,7 @@ mod secret;
 #[cfg(test)]
 mod sftp_server;
 mod ssh;
+mod syncview;
 pub mod text;
 pub mod viewer;
 pub mod app;

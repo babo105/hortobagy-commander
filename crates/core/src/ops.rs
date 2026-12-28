@@ -19,9 +19,12 @@ mod modify;
 mod extra;
 #[path = "login.rs"]
 mod login;
+#[path = "sync.rs"]
+mod sync;
 pub use extra::{joined_name, parse_size, Attrs, Hash};
 pub use archive::{base_name, list, local_name, Fail, Format, Inside, Listing};
 pub use login::{Arrivals, Reply};
+pub use sync::{Row, Rows, Rules, Way};
 pub use modify::{archive_target, Change, Dest};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -45,6 +48,10 @@ pub enum Kind {
     Verify,
     /// Connects to servers and reads directories there.
     Visit,
+    /// Compares directory trees.
+    Compare,
+    /// Makes them the same.
+    Sync,
 }
 
 #[derive(Clone, Default)]
@@ -164,6 +171,15 @@ impl Job {
     /// Writes an edited file back to its server, unless it has changed there.
     pub fn send_back(file: PathBuf, to: PathBuf, old: Option<Info>) -> Job {
         Job::spawn(Kind::Copy, false, move |w| w.send_back(&file, &to, old))
+    }
+
+    pub fn compare(sides: [PathBuf; 2], rules: Rules, out: Rows) -> Job {
+        Job::spawn(Kind::Compare, false, move |w| w.compare(sides, &rules, &out))
+    }
+
+    /// `trash`: deleted local files go to the trash.
+    pub fn sync(rows: Vec<Row>, trash: bool) -> Job {
+        Job::spawn(Kind::Sync, false, move |w| w.sync(rows, trash))
     }
 
     pub fn make_dir(p: PathBuf) -> Job {
