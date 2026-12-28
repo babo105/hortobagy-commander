@@ -1,0 +1,1939 @@
+//! The commander itself: ties panels, command line, dialogs and jobs together.
+use crate::cell::*;
+use crate::config::{self, Config};
+use crate::console::Console;
+use crate::dialog::*;
+use crate::edit::LineEdit;
+use crate::editor::{EdOut, Editor};
+use crate::find::Find;
+use crate::key::*;
+use crate::ops::{self, Answer, Ask, Job, Kind};
+use crate::panel::*;
+use crate::platform;
+use crate::tree::Tree;
+use crate::viewer::Viewer;
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// What the core asks from the terminal or window around it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Request {
+    Quit,
+    /// Alt-F9: switch between 25 and more lines.
+    Lines,
+    /// Alt-Enter
+    FullScreen,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Cmd {
+    Help,
+    UserMenu,
+    View,
+    Edit,
+    EditNew,
+    Copy,
+    CopyHere,
+    Move,
+    MoveHere,
+    Mkdir,
+    Delete,
+    PullDown,
+    Quit,
+    Drive(usize),
+    OnOff(usize),
+    PanelMode(usize, Mode),
+    SortBy(usize, Sort),
+    Reread(usize),
+    Filter(usize),
+    BothOnOff,
+    OtherOnOff,
+    Swap,
+    Find,
+    History,
+    Lines,
+    Tree,
+    Compare,
+    Select(bool),
+    Invert,
+    MenuEdit,
+    ExtEdit,
+    Hidden,
+    AlignExt,
+    KeyBar,
+    Clock,
+    InsDown,
+    AutoSave,
+    SaveSetup,
+}
+
+/// What an open dialog was asking about.
+enum Act {
+    None,
+    Quit,
+    Transfer(Kind, PathBuf, Vec<OsString>),
+    Delete(PathBuf, Vec<OsString>),
+    Mkdir,
+    EditNew,
+    Select(bool),
+    Filter(usize),
+    Find,
+    ViewSearch,
+    EditSearch,
+    EditLeave,
+    EditOverwrite,
+    /// Answers in the order of the buttons.
+    Job(&'static [Answer]),
+    Drive(usize, Vec<PathBuf>),
+}
+
+enum ListAct {
+    Drive(usize, Vec<PathBuf>),
+    History,
+    UserMenu(Vec<config::UserItem>),
+    Help,
+}
+
+struct Search {
+    find: Option<Find>,
+    paths: Vec<PathBuf>,
+    list: ListBox,
+}
+
+enum Modal {
+    Dialog(Dialog, Act),
+    List(ListBox, ListAct),
+    Menu(Menu<Cmd>),
+    Tree(Tree),
+    Find(Search),
+    View(Box<Viewer>),
+    Edit(Box<Editor>),
+    Job(Job, Instant),
+}
+
+pub struct App {
+    pub panels: [Panel; 2],
+    pub active: usize,
+    pub cfg: Config,
+    pub requests: Vec<Request>,
+    line: LineEdit,
+    history: Vec<String>,
+    hist_pos: usize,
+    console: Console,
+    /// Ctrl-O: both panels are away and the output is visible.
+    hidden_both: bool,
+    run_since: Option<Instant>,
+    modals: Vec<Modal>,
+    quick: Option<String>,
+    trees: [Option<Tree>; 2],
+    peek: Option<Result<Viewer, String>>,
+    peek_path: Option<PathBuf>,
+    drive_dirs: HashMap<PathBuf, PathBuf>,
+    esc: bool,
+    mods: (bool, bool, bool),
+    size: (i32, i32),
+    last_click: Option<(Instant, i32, i32)>,
+    drag_select: Option<usize>,
+    clip: String,
+    last_minute: String,
+}
+
+const HELP: &str = include_str!("help.txt");
+
+fn quoted(names: &[OsString]) -> String {
+    match names {
+        [n] => format!("\"{}\"", cut(&n.to_string_lossy(), 44)),
+        n => format!("{} files", n.len()),
+    }
+}
+
+impl App {
+    pub fn new(start: Option<PathBuf>) -> App {
+        let cfg = Config::load();
+        let cwd = std::env::current_dir().unwrap_or_else(|_| platform::home());
+        let mut dirs = cfg.dir.clone().map(|d| d.filter(|d| d.is_dir()).unwrap_or_else(|| cwd.clone()));
+        if let Some(s) = start {
+            dirs[cfg.active] = platform::normalize(&cwd.join(s));
+        }
+        let [l, r] = dirs;
+        let mut a = App {
+            panels: [Panel::new(l, cfg.mode[0], cfg.sort[0]), Panel::new(r, cfg.mode[1], cfg.sort[1])],
+            active: cfg.active,
+            cfg,
+            requests: vec![],
+            line: LineEdit::default(),
+            history: vec![],
+            hist_pos: 0,
+            console: Console::default(),
+            hidden_both: false,
+            run_since: None,
+            modals: vec![],
+            quick: None,
+            trees: [None, None],
+            peek: None,
+            peek_path: None,
+            drive_dirs: HashMap::new(),
+            esc: false,
+            mods: (false, false, false),
+            size: (80, 25),
+            last_click: None,
+            drag_select: None,
+            clip: String::new(),
+            last_minute: String::new(),
+        };
+        if !a.panels[a.active].is_list() {
+            a.active = 1 - a.active;
+        }
+        a.reload_all();
+        a
+    }
+
+    fn look(&self) -> Look {
+        Look { hidden: self.cfg.hidden, align_ext: self.cfg.align_ext }
+    }
+    fn reload_all(&mut self) {
+        let look = self.look();
+        for p in &mut self.panels {
+            p.reload(look);
+        }
+        self.peek_path = None;
+        for i in 0..2 {
+            self.trees[i] = None;
+        }
+    }
+    fn cur(&mut self) -> &mut Panel {
+        &mut self.panels[self.active]
+    }
+    fn cwd(&self) -> PathBuf {
+        self.panels[self.active].dir.clone()
+    }
+
+    /// True while something runs that changes the screen by itself.
+    pub fn busy(&self) -> bool {
+        self.console.running()
+            || self.modals.iter().any(|m| match m {
+                Modal::Job(..) => true,
+                Modal::Find(s) => s.find.is_some(),
+                _ => false,
+            })
+    }
+
+    fn message(&mut self, title: &str, text: &str) {
+        let lines = wrap(text, 60).into_iter().map(Item::Text).collect();
+        self.modals.push(Modal::Dialog(Dialog::new(title, lines, &["Ok"]).red(), Act::None));
+    }
+    fn error(&mut self, e: impl std::fmt::Display) {
+        self.message("Error", &e.to_string());
+    }
+    fn ask(&mut self, title: &str, items: Vec<Item>, buttons: &[&str], act: Act) {
+        self.modals.push(Modal::Dialog(Dialog::new(title, items, buttons), act));
+    }
+
+    // ---------------------------------------------------------------- events
+
+    /// Handles one event. The caller redraws afterwards.
+    pub fn event(&mut self, e: Event) {
+        match e {
+            Event::Resize(w, h) => self.size = (w.max(1), h.max(1)),
+            Event::Mods(c, a, s) => self.mods = (c, a, s),
+            Event::Focus => {
+                if !self.busy() {
+                    let look = self.look();
+                    self.panels.iter_mut().for_each(|p| p.reload(look));
+                }
+            }
+            Event::Paste(s) => self.paste(&s),
+            Event::Key(k) => self.key(k),
+            Event::Mouse(m, x, y) => self.mouse(m, x, y),
+        }
+    }
+
+    fn paste(&mut self, s: &str) {
+        if self.console.running() {
+            return self.console.paste(s);
+        }
+        match self.modals.last_mut() {
+            Some(Modal::Dialog(d, _)) => d.paste(s),
+            Some(Modal::Edit(e)) => e.insert(s, false),
+            Some(_) => {}
+            // Line ends are dropped: pasted text never starts a command by itself.
+            None => self.line.insert(s.lines().next().unwrap_or("")),
+        }
+    }
+
+    fn key(&mut self, key: Key) {
+        if self.console.running() {
+            return self.console.key(key);
+        }
+        if key == Key::alt(K::Enter) {
+            return self.requests.push(Request::FullScreen);
+        }
+        let key = match self.after_esc(key) {
+            Some(k) => k,
+            None => return,
+        };
+        if !self.modals.is_empty() {
+            return self.modal_key(key);
+        }
+        if self.quick.is_some() && self.quick_key(key) {
+            return;
+        }
+        self.main_key(key);
+    }
+
+    /// `Esc 1`..`Esc 0` stand for F1..F10 and `Esc x` for Alt-x, for keyboards that lack them.
+    fn after_esc(&mut self, key: Key) -> Option<Key> {
+        let plain = self.modals.is_empty() && self.quick.is_none();
+        if std::mem::take(&mut self.esc) && plain && !key.ctrl && !key.alt {
+            if let K::Char(c) = key.k {
+                return Some(match c.to_digit(10) {
+                    Some(d) => Key { k: K::F(if d == 0 { 10 } else { d as u8 }), ..key },
+                    None => Key::alt(K::Char(c)),
+                });
+            }
+        }
+        if plain && key == Key::plain(K::Esc) {
+            self.esc = self.line.is_empty();
+            self.line.clear();
+            return None;
+        }
+        Some(key)
+    }
+
+    fn quick_key(&mut self, key: Key) -> bool {
+        let Some(s) = self.quick.clone() else { return false };
+        match key.k {
+            K::Char(c) if !key.ctrl => {
+                let s = format!("{s}{c}");
+                if self.quick_find(&s) {
+                    self.quick = Some(s);
+                }
+                true
+            }
+            K::Backspace => {
+                let mut s = s;
+                s.pop();
+                self.quick_find(&s);
+                self.quick = Some(s);
+                true
+            }
+            // Ctrl-Enter: next match.
+            K::Enter if key.ctrl => {
+                let p = self.cur();
+                let n = p.all.len();
+                let low = s.to_lowercase();
+                let hit = (1..=n).map(|k| (p.cur + k) % n).find(|i| p.all[*i].name.to_lowercase().starts_with(&low));
+                if let Some(i) = hit {
+                    p.cur = i;
+                }
+                true
+            }
+            K::Esc => {
+                self.quick = None;
+                true
+            }
+            _ => {
+                self.quick = None;
+                false
+            }
+        }
+    }
+
+    fn quick_find(&mut self, s: &str) -> bool {
+        let p = self.cur();
+        let mask = format!("{s}*");
+        // The search text may itself contain wildcards, as in the original.
+        let n = p.all.len();
+        let hit = (0..n).map(|k| (p.cur + k) % n).find(|i| wild(&mask, &p.all[*i].name));
+        if let Some(i) = hit {
+            p.cur = i;
+        }
+        hit.is_some()
+    }
+
+    fn command_of(&self, key: Key) -> Option<Cmd> {
+        let a = self.active;
+        Some(match (key.ctrl, key.alt, key.shift, key.k) {
+            (false, false, false, K::F(n)) => match n {
+                1 => Cmd::Help,
+                2 => Cmd::UserMenu,
+                3 => Cmd::View,
+                4 => Cmd::Edit,
+                5 => Cmd::Copy,
+                6 => Cmd::Move,
+                7 => Cmd::Mkdir,
+                8 => Cmd::Delete,
+                9 => Cmd::PullDown,
+                10 => Cmd::Quit,
+                _ => return None,
+            },
+            (false, false, true, K::F(n)) => match n {
+                4 => Cmd::EditNew,
+                5 => Cmd::CopyHere,
+                6 => Cmd::MoveHere,
+                9 => Cmd::SaveSetup,
+                _ => return None,
+            },
+            (false, true, _, K::F(n)) => match n {
+                1 => Cmd::Drive(0),
+                2 => Cmd::Drive(1),
+                7 => Cmd::Find,
+                8 => Cmd::History,
+                9 => Cmd::Lines,
+                10 => Cmd::Tree,
+                _ => return None,
+            },
+            (true, false, _, K::F(n)) => match n {
+                1 => Cmd::OnOff(0),
+                2 => Cmd::OnOff(1),
+                3 => Cmd::SortBy(a, Sort::Name),
+                4 => Cmd::SortBy(a, Sort::Ext),
+                5 => Cmd::SortBy(a, Sort::Time),
+                6 => Cmd::SortBy(a, Sort::Size),
+                7 => Cmd::SortBy(a, Sort::None),
+                _ => return None,
+            },
+            (true, false, _, K::Char(c)) => match c {
+                'o' => Cmd::BothOnOff,
+                'p' => Cmd::OtherOnOff,
+                'u' => Cmd::Swap,
+                'l' => Cmd::PanelMode(1 - a, Mode::Info),
+                'q' => Cmd::PanelMode(1 - a, Mode::Quick),
+                'r' => Cmd::Reread(a),
+                'b' => Cmd::KeyBar,
+                _ => return None,
+            },
+            _ => return None,
+        })
+    }
+
+    fn main_key(&mut self, key: Key) {
+        if let Some(c) = self.command_of(key) {
+            return self.exec(c);
+        }
+        let shown = !self.hidden_both && self.panels[self.active].visible;
+        if shown && self.panel_key(key) {
+            return;
+        }
+        if !shown {
+            match key.k {
+                K::PgUp => return self.console.scroll += (self.size.1 / 2) as usize,
+                K::PgDn => {
+                    self.console.scroll = self.console.scroll.saturating_sub((self.size.1 / 2) as usize);
+                    return;
+                }
+                K::Up => return self.recall(-1),
+                K::Down => return self.recall(1),
+                _ => {}
+            }
+        }
+        match (key.ctrl, key.k) {
+            (true, K::Char('e')) => self.recall(-1),
+            (true, K::Char('x')) => self.recall(1),
+            (true, K::Char('v')) | (false, K::Ins) if key.ctrl || key.shift => {
+                let s = self.clipboard();
+                self.paste(&s);
+            }
+            (_, K::Enter) if !key.alt => {
+                let s = self.line.text();
+                if !s.trim().is_empty() {
+                    self.line.clear();
+                    self.run(s.trim());
+                } else {
+                    self.console.print(&self.prompt(), 7);
+                }
+            }
+            (false, K::Tab) => {
+                let o = 1 - self.active;
+                if !self.hidden_both && self.panels[o].visible && self.panels[o].mode != Mode::Info {
+                    self.active = o;
+                }
+            }
+            _ => {
+                self.line.key(key);
+            }
+        }
+    }
+
+    /// Keys that belong to the active panel. False: the command line gets the key.
+    fn panel_key(&mut self, key: Key) -> bool {
+        let look = self.look();
+        let empty = self.line.is_empty();
+        if key.alt {
+            if let K::Char(c) = key.k {
+                self.quick = Some(String::new());
+                if self.panels[self.active].is_list() && self.quick_find(&c.to_string()) {
+                    self.quick = Some(c.to_string());
+                }
+                if !self.panels[self.active].is_list() {
+                    self.quick = None;
+                }
+                return true;
+            }
+            return false;
+        }
+        if key.ctrl {
+            match key.k {
+                K::PgUp => self.chdir(Path::new("..")),
+                K::PgDn => {
+                    if let Some(e) = self.cur().current().filter(|e| e.dir).map(|e| e.os.clone()) {
+                        self.chdir(Path::new(&e));
+                    }
+                }
+                K::Char('\\') | K::Home => {
+                    let r = platform::root(&self.cwd());
+                    self.chdir(&r);
+                }
+                K::Enter | K::Char('j') => {
+                    if let Some(n) = self.cur().current().map(|e| platform::quote(&e.name)) {
+                        self.line.insert(&format!("{n} "));
+                    }
+                }
+                _ => return false,
+            }
+            return true;
+        }
+        match self.panels[self.active].mode {
+            Mode::Tree if empty || !matches!(key.k, K::Enter) => {
+                let i = self.active;
+                if key.k == K::Enter {
+                    let d = self.trees[i].as_ref().map(|t| t.current().to_path_buf());
+                    if let Some(d) = d {
+                        if let Err(e) = self.panels[1 - i].chdir(&d, look) {
+                            self.error(e);
+                        }
+                    }
+                    return true;
+                }
+                if key.typed().is_some_and(|c| !(empty && matches!(c, '+' | '-'))) || key.k == K::Backspace {
+                    return false;
+                }
+                return self.trees[i].as_mut().is_some_and(|t| t.key(key));
+            }
+            Mode::Quick => {
+                let moves =
+                    matches!(key.k, K::Up | K::Down | K::PgUp | K::PgDn | K::Home | K::End | K::Left | K::Right);
+                return moves && self.peek.as_mut().and_then(|p| p.as_mut().ok()).is_some_and(|v| v.key(key));
+            }
+            Mode::Info | Mode::Tree => return false,
+            _ => {}
+        }
+        let ins_down = self.cfg.ins_down;
+        let p = &mut self.panels[self.active];
+        match key.k {
+            K::Up | K::Down if key.shift => {
+                p.toggle(p.cur);
+                p.step(if key.k == K::Up { -1 } else { 1 });
+            }
+            K::Up => p.step(-1),
+            K::Down => p.step(1),
+            K::Left => p.left(),
+            K::Right => p.right(),
+            K::PgUp => p.page_up(),
+            K::PgDn => p.page_down(),
+            K::Home => p.home(),
+            K::End => p.end(),
+            K::Ins if !key.shift => {
+                p.toggle(p.cur);
+                if ins_down {
+                    p.step(1);
+                }
+            }
+            K::Enter if empty => self.enter(),
+            K::GreyPlus | K::Char('+') if empty => self.exec(Cmd::Select(true)),
+            K::GreyMinus | K::Char('-') if empty => self.exec(Cmd::Select(false)),
+            K::GreyStar | K::Char('*') if empty => p.invert(),
+            _ => return false,
+        }
+        true
+    }
+
+    fn chdir(&mut self, to: &Path) {
+        let look = self.look();
+        let old = self.cwd();
+        if let Err(e) = self.cur().chdir(to, look) {
+            return self.error(format!("{}: {e}", to.display()));
+        }
+        self.drive_dirs.insert(platform::root(&old), old);
+        let now = self.cwd();
+        self.drive_dirs.insert(platform::root(&now), now);
+    }
+
+    fn recall(&mut self, d: isize) {
+        let n = self.hist_pos.saturating_add_signed(d).min(self.history.len());
+        self.hist_pos = n;
+        self.line.set(&self.history.get(n).cloned().unwrap_or_default());
+    }
+
+    fn clipboard(&mut self) -> String {
+        arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_else(|_| self.clip.clone())
+    }
+    fn set_clipboard(&mut self, s: String) {
+        if let Ok(mut c) = arboard::Clipboard::new() {
+            let _ = c.set_text(s.clone());
+        }
+        self.clip = s;
+    }
+
+    // ---------------------------------------------------------------- running programs
+
+    fn prompt(&self) -> String {
+        let d = cut_left(&self.panels[self.active].dir.to_string_lossy(), (self.size.0 / 2).max(10));
+        format!("{d}{}", if cfg!(windows) { ">" } else { "$ " })
+    }
+
+    /// Enter on a file or directory.
+    fn enter(&mut self) {
+        let Some(e) = self.cur().current().cloned() else { return };
+        if e.dir {
+            return self.chdir(Path::new(&e.os));
+        }
+        let path = self.cwd().join(&e.os);
+        let ext = std::fs::read_to_string(platform::config_dir().join("nc.ext")).unwrap_or_default();
+        if let Some(c) = config::parse_ext(&ext, &e.name) {
+            return self.run_macros(&[c]);
+        }
+        if e.exec && !platform::is_gui_program(&path) {
+            let n = platform::quote(&e.name);
+            return self.run(&if cfg!(windows) { n } else { format!("./{n}") });
+        }
+        if let Err(e) = platform::open(&path) {
+            self.error(e);
+        }
+    }
+
+    fn run_macros(&mut self, cmds: &[String]) {
+        let dir = self.cwd();
+        let name = self.cur().current().map(|e| e.name.clone()).unwrap_or_default();
+        let names: Vec<String> = self.cur().targets().iter().map(|e| e.name.clone()).collect();
+        let mut list = || {
+            let p = platform::temp_beside(&std::env::temp_dir().join("list"));
+            std::fs::write(&p, names.join("\n") + "\n").map(|()| p)
+        };
+        let r: std::io::Result<Vec<String>> = cmds.iter().map(|c| config::macros(c, &name, &dir, &mut list)).collect();
+        match r {
+            Ok(v) => self.run(&v.join(if cfg!(windows) { " & " } else { "\n" })),
+            Err(e) => self.error(e),
+        }
+    }
+
+    /// Runs a command line; `cd`, `X:` and `cls` belong to the commander itself.
+    pub fn run(&mut self, cmd: &str) {
+        self.history.retain(|h| h != cmd);
+        self.history.push(cmd.into());
+        self.hist_pos = self.history.len();
+        self.console.print(&format!("{}{}", self.prompt(), cmd.replace('\n', "; ")), 7);
+        if self.builtin(cmd) {
+            return;
+        }
+        let (w, h) = self.size;
+        match self.console.start(cmd, &self.cwd(), w, h) {
+            Ok(()) => self.run_since = Some(Instant::now()),
+            Err(e) => self.error(e),
+        }
+    }
+
+    fn builtin(&mut self, cmd: &str) -> bool {
+        let low = cmd.to_lowercase();
+        if low == "cls" || low == "clear" {
+            self.console.log.clear();
+            return true;
+        }
+        let b = cmd.as_bytes();
+        if cfg!(windows) && b.len() == 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+            self.go_drive(self.active, PathBuf::from(format!("{}:\\", b[0].to_ascii_uppercase() as char)));
+            return true;
+        }
+        let rest = if low.starts_with("chdir") && cfg!(windows) {
+            &cmd[5..]
+        } else if low.starts_with("cd") {
+            &cmd[2..]
+        } else {
+            return false;
+        };
+        // `cd..` and `cd\` need no space, as in DOS.
+        if !rest.is_empty() && !rest.starts_with([' ', '\t', '.', '\\', '/']) || rest.contains(['&', '|', ';', '$', '`']) {
+            return false;
+        }
+        let mut arg = rest.trim();
+        if cfg!(windows) {
+            arg = arg.strip_prefix("/d").or_else(|| arg.strip_prefix("/D")).unwrap_or(arg).trim();
+        }
+        let arg = arg.trim_matches(if cfg!(windows) { &['"'][..] } else { &['"', '\''][..] });
+        if arg.is_empty() && cfg!(windows) {
+            let d = self.cwd().to_string_lossy().into_owned();
+            self.console.print(&d, 7);
+            return true;
+        }
+        let to = match arg.strip_prefix('~') {
+            Some(r) if r.is_empty() || r.starts_with(['/', '\\']) => {
+                platform::home().join(r.trim_start_matches(['/', '\\']))
+            }
+            None if arg.is_empty() => platform::home(),
+            _ => PathBuf::from(arg),
+        };
+        self.chdir(&to);
+        true
+    }
+
+    /// Moves background work forward. Returns true if the screen has to be drawn again.
+    pub fn tick(&mut self) -> bool {
+        let mut dirty = self.busy();
+        if self.console.running() && self.console.poll() {
+            self.run_since = None;
+            self.reload_all();
+            dirty = true;
+        }
+        let mut reload = false;
+        let mut question = None;
+        for m in &mut self.modals {
+            match m {
+                Modal::Job(j, _) => {
+                    if let Ok(q) = j.asks.try_recv() {
+                        question = Some(q);
+                    } else if j.finished() {
+                        reload = true;
+                    }
+                }
+                Modal::Find(s) => {
+                    let Some(f) = &s.find else { continue };
+                    let done = f.finished();
+                    while let Ok(p) = f.hits.try_recv() {
+                        s.list.items.push(p.to_string_lossy().into_owned());
+                        s.list.hot.push(None);
+                        s.paths.push(p);
+                    }
+                    if done {
+                        s.find = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(q) = question {
+            self.job_question(q);
+        } else if reload {
+            // A question of the job may still be on top when it was stopped.
+            self.modals.retain(|m| !matches!(m, Modal::Job(..) | Modal::Dialog(_, Act::Job(_))));
+            for p in &mut self.panels {
+                p.all.iter_mut().for_each(|e| e.sel = false);
+            }
+            self.reload_all();
+        }
+        let now = chrono::Local::now().format("%H:%M").to_string();
+        if now != self.last_minute {
+            self.last_minute = now;
+            dirty = true;
+        }
+        dirty
+    }
+
+    fn job_question(&mut self, q: Ask) {
+        let name = |p: &Path| Item::Text(cut_left(&p.to_string_lossy(), 60));
+        let info = |p: &Path| {
+            let m = std::fs::metadata(p).ok();
+            let t = m.as_ref().and_then(|m| m.modified().ok()).map(|t| {
+                chrono::DateTime::<chrono::Local>::from(t).format("%Y-%m-%d %H:%M").to_string()
+            });
+            Item::Text(format!("{} bytes  {}", commas(m.map_or(0, |m| m.len())), t.unwrap_or_default()))
+        };
+        use Answer::*;
+        let (title, items, buttons, answers): (_, _, &[&str], &'static [Answer]) = match &q {
+            Ask::Exists { src, dst } => (
+                "Overwrite",
+                vec![
+                    Item::Text("The following file exists:".into()),
+                    name(dst),
+                    info(dst),
+                    Item::Text("Do you wish to write over it with:".into()),
+                    name(src),
+                    info(src),
+                ],
+                &["Overwrite", "All", "Skip", "No to all", "Cancel"],
+                &[Yes, All, Skip, SkipAll, Cancel],
+            ),
+            Ask::DelDir(p) => (
+                "Delete",
+                vec![Item::Text("The following directory is NOT empty:".into()), name(p), Item::Text(String::new()), Item::Text("Delete it with everything in it?".into())],
+                &["Delete", "All", "Skip", "Cancel"],
+                &[Yes, All, Skip, Cancel],
+            ),
+            Ask::ReadOnly(p) => (
+                "Read-only file",
+                vec![Item::Text("The following file is marked Read-Only:".into()), name(p), Item::Text("Do you still wish to change it?".into())],
+                &["Yes", "All", "Skip", "No to all", "Cancel"],
+                &[Yes, All, Skip, SkipAll, Cancel],
+            ),
+            Ask::Error { path, what } => {
+                let mut v = vec![name(path)];
+                v.extend(wrap(what, 60).into_iter().map(Item::Text));
+                ("Error", v, &["Retry", "Skip", "No to all", "Cancel"], &[Yes, Skip, SkipAll, Cancel])
+            }
+        };
+        let mut d = Dialog::new(title, items, buttons).red();
+        if let Ask::Exists { .. } | Ask::ReadOnly(_) = q {
+            // Enter must not destroy anything by accident: the cursor starts on Skip.
+            d.key(Key::plain(K::Right));
+            d.key(Key::plain(K::Right));
+        }
+        self.modals.push(Modal::Dialog(d, Act::Job(answers)));
+    }
+
+    // ---------------------------------------------------------------- commands
+
+    fn names(&mut self) -> Vec<OsString> {
+        let p = self.cur();
+        if p.is_list() { p.targets().iter().map(|e| e.os.clone()).collect() } else { vec![] }
+    }
+
+    fn transfer(&mut self, kind: Kind, here: bool) {
+        let names = self.names();
+        if names.is_empty() {
+            return;
+        }
+        let o = &self.panels[1 - self.active];
+        let same = o.dir == self.panels[self.active].dir;
+        let to = if here || same {
+            if let [n] = &names[..] { n.to_string_lossy().into_owned() } else { String::new() }
+        } else {
+            o.dir.to_string_lossy().into_owned()
+        };
+        let (title, verb) = if kind == Kind::Copy { ("Copy", "Copy") } else { ("Rename", "Rename or move") };
+        let items = vec![
+            Item::Text(format!("{verb} {} to", quoted(&names))),
+            Item::Input(LineEdit::new(&to)),
+            Item::Text(String::new()),
+            Item::Check("Only newer files".into(), false),
+        ];
+        let dir = self.cwd();
+        self.ask(title, items, &[title, "Cancel"], Act::Transfer(kind, dir, names));
+    }
+
+    pub fn exec(&mut self, c: Cmd) {
+        let look = self.look();
+        match c {
+            Cmd::Help => {
+                let mut l = ListBox::new("NC2 Help", HELP.lines().map(String::from).collect());
+                l.plain = true;
+                self.modals.push(Modal::List(l, ListAct::Help));
+            }
+            Cmd::UserMenu => self.user_menu(),
+            Cmd::View => {
+                if let Some(p) = self.file_under_cursor() {
+                    self.view(&p);
+                }
+            }
+            Cmd::Edit => {
+                if let Some(p) = self.file_under_cursor() {
+                    self.edit(&p);
+                }
+            }
+            Cmd::EditNew => {
+                let n = self.cur().current().filter(|e| !e.dir).map(|e| e.name.clone()).unwrap_or_default();
+                let items = vec![Item::Text("Edit the file:".into()), Item::Input(LineEdit::new(&n))];
+                self.ask("Edit", items, &["Edit", "Cancel"], Act::EditNew);
+            }
+            Cmd::Copy => self.transfer(Kind::Copy, false),
+            Cmd::CopyHere => self.transfer(Kind::Copy, true),
+            Cmd::Move => self.transfer(Kind::Move, false),
+            Cmd::MoveHere => self.transfer(Kind::Move, true),
+            Cmd::Mkdir => {
+                let items = vec![Item::Text("Create the directory".into()), Item::Input(LineEdit::default())];
+                self.ask("Make directory", items, &["Ok", "Cancel"], Act::Mkdir);
+            }
+            Cmd::Delete => {
+                let names = self.names();
+                if !names.is_empty() {
+                    let what = if names.len() == 1 { "" } else { "You have selected " };
+                    let mut items = vec![Item::Text(format!("{what}{}", quoted(&names)))];
+                    items.push(Item::Text("Do you wish to delete it for good?".replace("it", if names.len() == 1 { "it" } else { "them" })));
+                    let dir = self.cwd();
+                    self.ask("Delete", items, &["Delete", "Cancel"], Act::Delete(dir, names));
+                }
+            }
+            Cmd::PullDown => self.pull_down(),
+            Cmd::Quit => {
+                let items = vec![Item::Text("Do you want to quit the Commander?".into())];
+                self.ask("NC2", items, &["Yes", "No"], Act::Quit);
+            }
+            Cmd::Drive(i) => self.drives(i),
+            Cmd::OnOff(i) => {
+                if self.hidden_both {
+                    self.hidden_both = false;
+                    self.panels[1 - i].visible = false;
+                    self.panels[i].visible = true;
+                } else {
+                    self.panels[i].visible = !self.panels[i].visible;
+                }
+                self.fix_active();
+            }
+            Cmd::BothOnOff => {
+                if !self.panels[0].visible && !self.panels[1].visible {
+                    self.panels.iter_mut().for_each(|p| p.visible = true);
+                    self.hidden_both = false;
+                } else {
+                    self.hidden_both = !self.hidden_both;
+                }
+                self.console.scroll = 0;
+            }
+            Cmd::OtherOnOff => {
+                let o = 1 - self.active;
+                self.panels[o].visible = !self.panels[o].visible;
+            }
+            Cmd::PanelMode(i, m) => {
+                let p = &mut self.panels[i];
+                // Choosing Info, Tree or Quick view again brings the files back.
+                p.mode = if p.visible && p.mode == m && !p.is_list() { p.list_mode } else { m };
+                if p.is_list() {
+                    p.list_mode = p.mode;
+                }
+                p.visible = true;
+                self.peek_path = None;
+                self.trees[i] = None;
+                if !self.panels[self.active].is_list() && self.panels[self.active].mode != Mode::Tree {
+                    self.active = 1 - self.active;
+                }
+            }
+            Cmd::SortBy(i, s) => self.panels[i].set_sort(s, look),
+            Cmd::Reread(i) => {
+                self.panels[i].reload(look);
+                self.trees = [None, None];
+                self.peek_path = None;
+            }
+            Cmd::Filter(i) => {
+                let f = self.panels[i].filter.clone();
+                let items = vec![
+                    Item::Text("Show only these files (empty: all files)".into()),
+                    Item::Input(LineEdit::new(&f)),
+                ];
+                self.ask("Filter", items, &["Ok", "Cancel"], Act::Filter(i));
+            }
+            Cmd::Swap => {
+                self.panels.swap(0, 1);
+                self.trees.swap(0, 1);
+                self.active = 1 - self.active;
+            }
+            Cmd::Find => {
+                let items = vec![
+                    Item::Text("File name (* and ? allowed)".into()),
+                    Item::Input(LineEdit::new("*")),
+                    Item::Text("Containing text".into()),
+                    Item::Input(LineEdit::default()),
+                    Item::Text(String::new()),
+                    Item::Check("Search the entire disk".into(), false),
+                ];
+                self.ask("Find File", items, &["Find", "Cancel"], Act::Find);
+            }
+            Cmd::History => {
+                let mut l = ListBox::new("History", self.history.clone());
+                l.cur = self.history.len().saturating_sub(1);
+                if !self.history.is_empty() {
+                    self.modals.push(Modal::List(l, ListAct::History));
+                }
+            }
+            Cmd::Lines => self.requests.push(Request::Lines),
+            Cmd::Tree => self.modals.push(Modal::Tree(Tree::new(&self.cwd(), self.cfg.hidden))),
+            Cmd::Compare => self.compare(),
+            Cmd::Select(on) => {
+                let title = if on { "Select" } else { "Deselect" };
+                let items = vec![Item::Text(format!("{title} the files")), Item::Input(LineEdit::new("*.*"))];
+                self.ask(title, items, &["Ok", "Cancel"], Act::Select(on));
+            }
+            Cmd::Invert => self.cur().invert(),
+            Cmd::MenuEdit => self.edit_config("nc.mnu", &format!("{}{}", config::MENU_TEMPLATE, config::MENU_EXAMPLE)),
+            Cmd::ExtEdit => self.edit_config("nc.ext", config::EXT_TEMPLATE),
+            Cmd::Hidden => {
+                self.cfg.hidden = !self.cfg.hidden;
+                self.reload_all();
+            }
+            Cmd::AlignExt => self.cfg.align_ext = !self.cfg.align_ext,
+            Cmd::KeyBar => self.cfg.key_bar = !self.cfg.key_bar,
+            Cmd::Clock => self.cfg.clock = !self.cfg.clock,
+            Cmd::InsDown => self.cfg.ins_down = !self.cfg.ins_down,
+            Cmd::AutoSave => self.cfg.auto_save = !self.cfg.auto_save,
+            Cmd::SaveSetup => {
+                if let Err(e) = self.save_setup() {
+                    self.error(e);
+                }
+            }
+        }
+    }
+
+    fn fix_active(&mut self) {
+        if !self.panels[self.active].visible && self.panels[1 - self.active].visible
+            && self.panels[1 - self.active].is_list()
+        {
+            self.active = 1 - self.active;
+        }
+    }
+
+    pub fn save_setup(&mut self) -> std::io::Result<()> {
+        for i in 0..2 {
+            self.cfg.mode[i] = self.panels[i].mode;
+            self.cfg.sort[i] = self.panels[i].sort;
+            self.cfg.dir[i] = Some(self.panels[i].dir.clone());
+        }
+        self.cfg.active = self.active;
+        self.cfg.save()
+    }
+
+    fn quit(&mut self) {
+        if self.cfg.auto_save {
+            // Leaving must work even where the settings cannot be written.
+            let _ = self.save_setup();
+        }
+        self.console.kill();
+        self.requests.push(Request::Quit);
+    }
+
+    /// The window's close button.
+    pub fn close_request(&mut self) {
+        let unsaved = self.modals.iter().any(|m| matches!(m, Modal::Edit(e) if e.dirty()));
+        if unsaved || self.busy() {
+            if !matches!(self.modals.last(), Some(Modal::Dialog(_, Act::Quit))) {
+                let text = if unsaved { "A file is being edited and is not saved." } else { "Something is still running." };
+                let items = vec![Item::Text(text.into()), Item::Text("Do you want to quit the Commander?".into())];
+                self.modals.push(Modal::Dialog(Dialog::new("NC2", items, &["Yes", "No"]).red(), Act::Quit));
+            }
+        } else {
+            self.quit();
+        }
+    }
+
+    fn file_under_cursor(&mut self) -> Option<PathBuf> {
+        let p = self.cur();
+        p.current().filter(|e| !e.dir && p.is_list())?;
+        p.current_path()
+    }
+
+    fn external(&mut self, prog: &str, p: &Path) {
+        let line = format!("{prog} {}", platform::quote(&p.to_string_lossy()));
+        self.run(&line);
+    }
+
+    fn view(&mut self, p: &Path) {
+        let ext = self.cfg.viewer.clone();
+        if !ext.is_empty() && self.modals.is_empty() {
+            return self.external(&ext, p);
+        }
+        match Viewer::open(p) {
+            Ok(v) => self.modals.push(Modal::View(Box::new(v))),
+            Err(e) => self.error(format!("{}: {e}", p.display())),
+        }
+    }
+
+    fn edit(&mut self, p: &Path) {
+        let ext = self.cfg.editor.clone();
+        if !ext.is_empty() {
+            return self.external(&ext, p);
+        }
+        match Editor::open(p) {
+            Ok(v) => self.modals.push(Modal::Edit(Box::new(v))),
+            Err(e) => self.error(format!("{}: {e}", p.display())),
+        }
+    }
+
+    fn edit_config(&mut self, name: &str, template: &str) {
+        let d = platform::config_dir();
+        let p = d.join(name);
+        if !p.exists() {
+            if let Err(e) = std::fs::create_dir_all(&d).and_then(|()| std::fs::write(&p, template)) {
+                return self.error(e);
+            }
+        }
+        self.edit(&p);
+    }
+
+    fn user_menu(&mut self) {
+        let text = std::fs::read_to_string(self.cwd().join("nc.mnu"))
+            .or_else(|_| std::fs::read_to_string(platform::config_dir().join("nc.mnu")))
+            .unwrap_or_else(|_| config::MENU_EXAMPLE.into());
+        let v = config::parse_menu(&text);
+        if v.is_empty() {
+            return self.message("User Menu", "The menu file has no items.");
+        }
+        let mut l = ListBox::new("User Menu", v.iter().map(|i| format!("{:<3} {}", i.hot, i.title)).collect());
+        l.hot = v.iter().map(|i| if i.hot.chars().count() == 1 { i.hot.chars().next() } else { None }).collect();
+        self.modals.push(Modal::List(l, ListAct::UserMenu(v)));
+    }
+
+    fn drives(&mut self, i: usize) {
+        let v = platform::drives();
+        let title = if i == 0 { "Choose left drive" } else { "Choose right drive" };
+        let root = platform::root(&self.panels[i].dir);
+        let at = v.iter().position(|d| d.1 == root).unwrap_or(0);
+        let paths: Vec<PathBuf> = v.iter().map(|d| d.1.clone()).collect();
+        if cfg!(windows) {
+            let names: Vec<&str> = v.iter().map(|d| d.0.as_str()).collect();
+            let mut d = Dialog::new("Drive letter", vec![Item::Text(format!("{title}:"))], &names);
+            (0..at).for_each(|_| { d.key(Key::plain(K::Right)); });
+            self.modals.push(Modal::Dialog(d, Act::Drive(i, paths)));
+        } else {
+            let mut l = ListBox::new(title, v.iter().map(|d| d.0.clone()).collect());
+            l.cur = at;
+            self.modals.push(Modal::List(l, ListAct::Drive(i, paths)));
+        }
+    }
+
+    fn go_drive(&mut self, i: usize, p: PathBuf) {
+        // Each drive remembers its current directory, as in DOS.
+        let look = self.look();
+        let old = self.panels[i].dir.clone();
+        self.drive_dirs.insert(platform::root(&old), old);
+        let to = match self.drive_dirs.get(&p) {
+            Some(d) if cfg!(windows) && d.is_dir() => d.clone(),
+            _ => p,
+        };
+        if let Err(e) = self.panels[i].chdir(&to, look) {
+            self.error(format!("{}: {e}", to.display()));
+        }
+        self.panels[i].visible = true;
+        self.trees[i] = None;
+    }
+
+    /// Selects in both panels the files that are missing from the other one or newer there.
+    fn compare(&mut self) {
+        if !self.panels.iter().all(Panel::is_list) {
+            return self.message("Compare directories", "Both panels must show files.");
+        }
+        let mark = |a: &Panel, b: &Panel| -> Vec<bool> {
+            let key = |n: &str| if cfg!(any(windows, target_os = "macos")) { n.to_lowercase() } else { n.to_string() };
+            let other: HashMap<String, &Entry> = b.all.iter().filter(|e| !e.dir).map(|e| (key(&e.name), e)).collect();
+            a.all
+                .iter()
+                .map(|e| {
+                    !e.dir
+                        && other.get(&key(&e.name)).is_none_or(|o| {
+                            // FAT keeps time in steps of two seconds.
+                            let newer = match (e.time, o.time) {
+                                (Some(x), Some(y)) => x.duration_since(y).is_ok_and(|d| d > Duration::from_secs(2)),
+                                _ => false,
+                            };
+                            newer || e.size != o.size
+                        })
+                })
+                .collect()
+        };
+        let m = [mark(&self.panels[0], &self.panels[1]), mark(&self.panels[1], &self.panels[0])];
+        for (p, m) in self.panels.iter_mut().zip(&m) {
+            p.all.iter_mut().zip(m).for_each(|(e, s)| e.sel = *s);
+        }
+        if m.iter().flatten().all(|s| !s) {
+            self.ask("Compare directories", vec![Item::Text("The files are the same.".into())], &["Ok"], Act::None);
+        }
+    }
+
+    fn pull_down(&mut self) {
+        let it = |label, key, cmd| MenuItem { label, key, checked: false, cmd: Some(cmd) };
+        let ck = |label, key, cmd, checked| MenuItem { label, key, checked, cmd: Some(cmd) };
+        let sep = || MenuItem { label: "", key: "", checked: false, cmd: None };
+        let side = |i: usize| {
+            let p = &self.panels[i];
+            let m = |label, key, m| ck(label, key, Cmd::PanelMode(i, m), p.mode == m);
+            let s = |label, key, s| ck(label, key, Cmd::SortBy(i, s), p.sort == s);
+            vec![
+                m("Brief", "", Mode::Brief),
+                m("Full", "", Mode::Full),
+                m("Info", "Ctrl-L", Mode::Info),
+                m("Tree", "", Mode::Tree),
+                m("Quick view", "Ctrl-Q", Mode::Quick),
+                ck("On/Off", if i == 0 { "Ctrl-F1" } else { "Ctrl-F2" }, Cmd::OnOff(i), p.visible),
+                sep(),
+                s("Name", "Ctrl-F3", Sort::Name),
+                s("eXtension", "Ctrl-F4", Sort::Ext),
+                s("tiMe", "Ctrl-F5", Sort::Time),
+                s("Size", "Ctrl-F6", Sort::Size),
+                s("Unsorted", "Ctrl-F7", Sort::None),
+                sep(),
+                it("Re-read", "Ctrl-R", Cmd::Reread(i)),
+                ck("fiLter...", "", Cmd::Filter(i), !p.filter.is_empty()),
+                it("Drive...", if i == 0 { "Alt-F1" } else { "Alt-F2" }, Cmd::Drive(i)),
+            ]
+        };
+        let files = vec![
+            it("Help", "F1", Cmd::Help),
+            it("User menu", "F2", Cmd::UserMenu),
+            it("View", "F3", Cmd::View),
+            it("Edit", "F4", Cmd::Edit),
+            it("Copy", "F5", Cmd::Copy),
+            it("Rename or move", "F6", Cmd::Move),
+            it("Make directory", "F7", Cmd::Mkdir),
+            it("Delete", "F8", Cmd::Delete),
+            sep(),
+            it("select Group", "Gray +", Cmd::Select(true)),
+            it("deselecT group", "Gray -", Cmd::Select(false)),
+            it("Invert selection", "Gray *", Cmd::Invert),
+            sep(),
+            it("Quit", "F10", Cmd::Quit),
+        ];
+        let commands = vec![
+            it("NCD tree", "Alt-F10", Cmd::Tree),
+            it("Find file", "Alt-F7", Cmd::Find),
+            it("History", "Alt-F8", Cmd::History),
+            it("Lines 25/50", "Alt-F9", Cmd::Lines),
+            sep(),
+            it("Swap panels", "Ctrl-U", Cmd::Swap),
+            it("Panels on/off", "Ctrl-O", Cmd::BothOnOff),
+            it("Compare directories", "", Cmd::Compare),
+            sep(),
+            it("Menu file edit", "", Cmd::MenuEdit),
+            it("Extension file edit", "", Cmd::ExtEdit),
+        ];
+        let c = &self.cfg;
+        let options = vec![
+            ck("show Hidden files", "", Cmd::Hidden, c.hidden),
+            ck("aligned Extensions", "", Cmd::AlignExt, c.align_ext),
+            ck("Ins moves down", "", Cmd::InsDown, c.ins_down),
+            ck("Key bar", "Ctrl-B", Cmd::KeyBar, c.key_bar),
+            ck("Clock", "", Cmd::Clock, c.clock),
+            sep(),
+            ck("Auto save setup", "", Cmd::AutoSave, c.auto_save),
+            it("Save setup", "Shift-F9", Cmd::SaveSetup),
+        ];
+        self.modals.push(Modal::Menu(Menu {
+            heads: vec!["Left", "Files", "Commands", "Options", "Right"],
+            lists: vec![side(0), files, commands, options, side(1)],
+            head: if self.active == 0 { 0 } else { 4 },
+            cur: 0,
+            open: true,
+        }));
+    }
+
+    // ---------------------------------------------------------------- modal windows
+
+    fn modal_key(&mut self, key: Key) {
+        match self.modals.last_mut().unwrap() {
+            Modal::Dialog(d, _) => {
+                if (key.ctrl && key.k == K::Char('v')) || (key.shift && key.k == K::Ins) {
+                    let s = self.clipboard();
+                    return self.paste(&s);
+                }
+                let o = d.key(key);
+                self.dialog_out(o);
+            }
+            Modal::List(l, act) => {
+                if matches!(act, ListAct::UserMenu(_)) && key == Key::plain(K::F(4)) {
+                    self.modals.pop();
+                    return self.exec(Cmd::MenuEdit);
+                }
+                let o = l.key(key);
+                self.list_out(o, key.ctrl);
+            }
+            Modal::Menu(m) => {
+                let o = m.key(key);
+                self.menu_out(o);
+            }
+            Modal::Tree(t) => match key.k {
+                K::Esc | K::F(10) => drop(self.modals.pop()),
+                K::Enter if !key.ctrl => {
+                    let d = t.current().to_path_buf();
+                    self.modals.pop();
+                    self.chdir(&d);
+                }
+                _ => drop(t.key(key)),
+            },
+            Modal::Find(s) => match key.k {
+                K::Esc | K::F(10) => match s.find.take() {
+                    // The first Esc stops the search, the second closes the window.
+                    Some(_) => {}
+                    None => drop(self.modals.pop()),
+                },
+                K::Enter => self.go_found(),
+                K::F(3) => {
+                    if let Some(p) = s.paths.get(s.list.cur).cloned() {
+                        self.view(&p);
+                    }
+                }
+                _ => drop(s.list.key(key)),
+            },
+            Modal::View(v) => match key.k {
+                K::Esc | K::F(10) | K::F(3) => drop(self.modals.pop()),
+                K::F(1) => self.exec(Cmd::Help),
+                K::F(7) => {
+                    if key.shift && !v.needle.is_empty() {
+                        if !v.search() {
+                            self.message("Search", "The text was not found.");
+                        }
+                        return;
+                    }
+                    let items = vec![Item::Text("Search for the text".into()), Item::Input(LineEdit::new(&v.needle))];
+                    self.ask("Search", items, &["Search", "Cancel"], Act::ViewSearch);
+                }
+                _ => drop(v.key(key)),
+            },
+            Modal::Edit(e) => {
+                if key.k == K::F(1) {
+                    return self.exec(Cmd::Help);
+                }
+                match e.key(key) {
+                    EdOut::Open => {}
+                    EdOut::Close if e.dirty() => {
+                        let items = vec![Item::Text("You've made changes since the last save.".into())];
+                        self.ask("Editor", items, &["Save", "Don't save", "Continue editing"], Act::EditLeave);
+                    }
+                    EdOut::Close => self.edit_close(),
+                    EdOut::Save => drop(self.edit_save(false)),
+                    EdOut::Search => {
+                        let items = vec![Item::Text("Search for the text".into()), Item::Input(LineEdit::new(&e.needle))];
+                        self.ask("Search", items, &["Search", "Cancel"], Act::EditSearch);
+                    }
+                    EdOut::Copy(s) => self.set_clipboard(s),
+                    EdOut::Paste => {
+                        let s = self.clipboard();
+                        self.paste(&s);
+                    }
+                }
+            }
+            Modal::Job(j, _) => {
+                if matches!(key.k, K::Esc | K::F(10)) {
+                    j.stop();
+                }
+            }
+        }
+    }
+
+    fn edit_close(&mut self) {
+        self.modals.pop();
+        let look = self.look();
+        self.panels.iter_mut().for_each(|p| p.reload(look));
+        self.peek_path = None;
+    }
+
+    fn edit_save(&mut self, force: bool) -> bool {
+        let Some(Modal::Edit(e)) = self.modals.last_mut() else { return false };
+        if !force && e.changed_on_disk() {
+            let items = vec![
+                Item::Text("Another program has changed this file on the disk.".into()),
+                Item::Text("Do you wish to write over it?".into()),
+            ];
+            self.modals.push(Modal::Dialog(
+                Dialog::new("Save", items, &["Overwrite", "Cancel"]).red(),
+                Act::EditOverwrite,
+            ));
+            return false;
+        }
+        match e.save() {
+            Ok(()) => true,
+            Err(x) => {
+                self.error(x);
+                false
+            }
+        }
+    }
+
+    fn go_found(&mut self) {
+        let Some(Modal::Find(s)) = self.modals.last() else { return };
+        let Some(p) = s.paths.get(s.list.cur).cloned() else { return };
+        self.modals.pop();
+        if let (Some(d), Some(n)) = (p.parent(), p.file_name()) {
+            if !self.panels[self.active].is_list() {
+                self.panels[self.active].mode = self.panels[self.active].list_mode;
+            }
+            self.chdir(d);
+            self.cur().goto(&n.to_os_string());
+        }
+    }
+
+    fn menu_out(&mut self, o: MenuOut<Cmd>) {
+        match o {
+            MenuOut::Open => {}
+            MenuOut::Close => drop(self.modals.pop()),
+            MenuOut::Run(c) => {
+                self.modals.pop();
+                self.exec(c);
+            }
+        }
+    }
+
+    fn list_out(&mut self, o: Out, ctrl: bool) {
+        if o == Out::Open {
+            return;
+        }
+        let Some(Modal::List(l, act)) = self.modals.pop() else { return };
+        let Out::Pick(i) = o else { return };
+        match act {
+            ListAct::Help => {}
+            ListAct::Drive(p, paths) => self.go_drive(p, paths[i].clone()),
+            // Ctrl-Enter only copies the command to the command line.
+            ListAct::History if ctrl => self.line.set(&l.items[i]),
+            ListAct::History => self.run(&l.items[i].clone()),
+            ListAct::UserMenu(v) => self.run_macros(&v[i].commands),
+        }
+    }
+
+    fn dialog_out(&mut self, o: Out) {
+        if o == Out::Open {
+            return;
+        }
+        let Some(Modal::Dialog(d, act)) = self.modals.pop() else { return };
+        // In every dialog of this program a button named Cancel or No is the last one.
+        let last = d.buttons.len() - 1;
+        let pick = match o {
+            Out::Pick(i) if !(i == last && matches!(&d.buttons[i][..], "Cancel" | "No")) => Some(i),
+            _ => None,
+        };
+        if let Act::Job(answers) = act {
+            let a = pick.map_or(Answer::Cancel, |i| answers[i]);
+            if let Some(Modal::Job(j, _)) = self.modals.last() {
+                if a == Answer::Cancel { j.stop() } else { let _ = j.answers.send(a); }
+            }
+            return;
+        }
+        let Some(pick) = pick else { return };
+        let text = d.input(0);
+        let look = self.look();
+        match act {
+            Act::None | Act::Job(_) => {}
+            Act::Quit => self.quit(),
+            Act::Transfer(kind, dir, names) => match ops::plan(&dir, &names, &text) {
+                Ok(items) => {
+                    // After renaming in place the cursor follows the new name.
+                    if let [(_, dst)] = &items[..] {
+                        if kind == Kind::Move && dst.parent() == Some(&dir) {
+                            if let Some(n) = dst.file_name() {
+                                let n = n.to_os_string();
+                                let p = self.cur();
+                                if let Some(e) = p.all.get_mut(p.cur).filter(|e| e.os == names[0]) {
+                                    e.os = n;
+                                }
+                            }
+                        }
+                    }
+                    self.modals.push(Modal::Job(Job::start(kind, items, d.check(0)), Instant::now()));
+                }
+                Err(e) => self.error(e),
+            },
+            Act::Delete(dir, names) => {
+                let items = names.iter().map(|n| (dir.join(n), PathBuf::new())).collect();
+                self.modals.push(Modal::Job(Job::start(Kind::Delete, items, false), Instant::now()));
+            }
+            Act::Mkdir => {
+                let name = text.trim();
+                if name.is_empty() {
+                    return;
+                }
+                let p = platform::normalize(&self.cwd().join(name));
+                if p.exists() {
+                    return self.error("A file or directory with this name already exists");
+                }
+                if let Err(e) = std::fs::create_dir_all(&p) {
+                    return self.error(e);
+                }
+                self.panels.iter_mut().for_each(|p| p.reload(look));
+                let dir = self.cwd();
+                if let Some(c) = p.strip_prefix(&dir).ok().and_then(|r| r.components().next()) {
+                    self.cur().goto(&c.as_os_str().to_os_string());
+                }
+            }
+            Act::EditNew => {
+                if !text.trim().is_empty() {
+                    let p = platform::normalize(&self.cwd().join(text.trim()));
+                    self.edit(&p);
+                }
+            }
+            Act::Select(on) => self.cur().select(&text, on),
+            Act::Filter(i) => {
+                let t = text.trim();
+                self.panels[i].filter = if matches!(t, "*" | "*.*") { String::new() } else { t.into() };
+                self.panels[i].reload(look);
+            }
+            Act::Find => {
+                let dir = if d.check(0) { platform::root(&self.cwd()) } else { self.cwd() };
+                let list = ListBox::new("Find File", vec![]);
+                let find = Some(Find::start(dir, text, d.input(1)));
+                self.modals.push(Modal::Find(Search { find, paths: vec![], list }));
+            }
+            Act::ViewSearch => {
+                if let Some(Modal::View(v)) = self.modals.last_mut() {
+                    v.needle = text;
+                    if !v.search() {
+                        self.message("Search", "The text was not found.");
+                    }
+                }
+            }
+            Act::EditSearch => {
+                if let Some(Modal::Edit(e)) = self.modals.last_mut() {
+                    e.needle = text;
+                    if !e.search() {
+                        self.message("Search", "The text was not found.");
+                    }
+                }
+            }
+            Act::EditLeave => match pick {
+                0 => {
+                    if self.edit_save(false) {
+                        self.edit_close();
+                    }
+                }
+                1 => self.edit_close(),
+                _ => {}
+            },
+            Act::EditOverwrite => drop(self.edit_save(true)),
+            Act::Drive(i, paths) => self.go_drive(i, paths[pick].clone()),
+        }
+    }
+
+    // ---------------------------------------------------------------- mouse
+
+    fn double(&mut self, x: i32, y: i32) -> bool {
+        let now = Instant::now();
+        let hit = self
+            .last_click
+            .is_some_and(|(t, a, b)| (a - x).abs() <= 1 && b == y && now - t < Duration::from_millis(450));
+        self.last_click = if hit { None } else { Some((now, x, y)) };
+        hit
+    }
+
+    fn mouse(&mut self, m: Mouse, x: i32, y: i32) {
+        if self.console.running() {
+            return;
+        }
+        let (w, h) = self.size;
+        let bar = self.key_bar_shown() && y == h - 1;
+        let is_text = matches!(self.modals.last(), None | Some(Modal::View(_) | Modal::Edit(_)));
+        if bar && m == Mouse::Left && is_text {
+            let n = (0..10).rev().find(|i| x >= w * i / 10).unwrap_or(0) as u8 + 1;
+            let (c, a, s) = self.mods;
+            return self.key(Key::new(K::F(n), c, a, s));
+        }
+        if !self.modals.is_empty() {
+            return self.modal_mouse(m, x, y);
+        }
+        self.quick = None;
+        if m == Mouse::Up {
+            self.drag_select = None;
+            return;
+        }
+        if y == 0 && m == Mouse::Left {
+            self.pull_down();
+            return self.modal_mouse(m, x, y);
+        }
+        let i = (x >= w / 2) as usize;
+        if self.hidden_both || !self.panels[i].visible {
+            match m {
+                Mouse::WheelUp => self.console.scroll += 3,
+                Mouse::WheelDown => self.console.scroll = self.console.scroll.saturating_sub(3),
+                _ => {}
+            }
+            return;
+        }
+        if self.panels[i].mode == Mode::Info {
+            return;
+        }
+        match m {
+            Mouse::WheelUp | Mouse::WheelDown => {
+                let up = m == Mouse::WheelUp;
+                let k = Key::plain(if up { K::Up } else { K::Down });
+                match self.panels[i].mode {
+                    Mode::Quick => {
+                        if let Some(Ok(v)) = &mut self.peek {
+                            (0..3).for_each(|_| { v.key(k); });
+                        }
+                    }
+                    Mode::Tree => {
+                        if let Some(t) = &mut self.trees[i] {
+                            (0..3).for_each(|_| { t.key(k); });
+                        }
+                    }
+                    _ => self.panels[i].step(if up { -3 } else { 3 }),
+                }
+            }
+            Mouse::Left | Mouse::Right => {
+                let double = m == Mouse::Left && self.double(x, y);
+                self.active = i;
+                if self.panels[i].mode == Mode::Tree {
+                    if self.trees[i].as_mut().is_some_and(|t| t.click(x, y)) && double {
+                        self.panel_key(Key::plain(K::Enter));
+                    }
+                } else if let Some(n) = self.panels[i].hit(x, y) {
+                    self.panels[i].cur = n;
+                    if m == Mouse::Right {
+                        self.panels[i].toggle(n);
+                        self.drag_select = Some(n);
+                    } else if double {
+                        self.enter();
+                    }
+                }
+            }
+            Mouse::Drag => {
+                let Some(n) = self.panels[i].hit(x, y).filter(|_| i == self.active) else { return };
+                self.panels[i].cur = n;
+                // Dragging with the right button goes on selecting.
+                if self.drag_select.is_some_and(|d| d != n) {
+                    self.panels[i].toggle(n);
+                    self.drag_select = Some(n);
+                }
+            }
+            Mouse::Up => {}
+        }
+    }
+
+    fn modal_mouse(&mut self, m: Mouse, x: i32, y: i32) {
+        let w = self.size.0;
+        match self.modals.last_mut().unwrap() {
+            Modal::Dialog(d, _) => {
+                let o = d.mouse(m, x, y);
+                self.dialog_out(o);
+            }
+            Modal::List(l, _) => {
+                let o = l.mouse(m, x, y);
+                self.list_out(o, false);
+            }
+            Modal::Menu(l) => {
+                let o = l.mouse(m, x, y, w);
+                self.menu_out(o);
+            }
+            Modal::Tree(t) => match m {
+                Mouse::WheelUp => drop(t.key(Key::plain(K::Up))),
+                Mouse::WheelDown => drop(t.key(Key::plain(K::Down))),
+                Mouse::Left => {
+                    if t.click(x, y) && self.double(x, y) {
+                        self.modal_key(Key::plain(K::Enter));
+                    }
+                }
+                _ => {}
+            },
+            Modal::Find(s) => {
+                if let Out::Pick(i) = s.list.mouse(m, x, y) {
+                    s.list.cur = i;
+                    if self.double(x, y) {
+                        self.go_found();
+                    }
+                }
+            }
+            Modal::View(v) => match m {
+                Mouse::WheelUp => (0..3).for_each(|_| { v.key(Key::plain(K::Up)); }),
+                Mouse::WheelDown => (0..3).for_each(|_| { v.key(Key::plain(K::Down)); }),
+                _ => {}
+            },
+            Modal::Edit(e) => e.mouse(m, x, y),
+            Modal::Job(..) => {}
+        }
+    }
+
+    // ---------------------------------------------------------------- drawing
+
+    fn key_bar_shown(&self) -> bool {
+        self.cfg.key_bar || matches!(self.modals.last(), Some(Modal::View(_) | Modal::Edit(_)))
+    }
+
+    pub fn draw(&mut self, w: i32, h: i32) -> Buf {
+        self.size = (w, h);
+        let mut b = Buf::new(w, h);
+        // Very short commands do not make the panels flicker.
+        if self.console.running() && self.run_since.is_some_and(|t| t.elapsed() > Duration::from_millis(120)) {
+            self.console.draw_running(&mut b);
+            return b;
+        }
+        let full = self.modals.iter().rposition(|m| matches!(m, Modal::View(_) | Modal::Edit(_)));
+        if full.is_none() {
+            self.draw_main(&mut b);
+        }
+        let mut modals = std::mem::take(&mut self.modals);
+        for m in &mut modals[full.unwrap_or(0)..] {
+            self.draw_modal(&mut b, m);
+        }
+        self.modals = modals;
+        b
+    }
+
+    fn draw_main(&mut self, b: &mut Buf) {
+        let (w, h) = (b.w, b.h);
+        let bar = self.cfg.key_bar as i32;
+        let line_y = h - 1 - bar;
+        self.console.draw_log(b, line_y);
+        let look = self.look();
+        let half = w / 2;
+        let areas = [Rect::new(0, 0, half, line_y), Rect::new(half, 0, w - half, line_y)];
+        if !self.hidden_both && line_y >= 8 && w >= 30 {
+            for (i, a) in areas.iter().enumerate() {
+                if !self.panels[i].visible {
+                    continue;
+                }
+                match self.panels[i].mode {
+                    Mode::Brief | Mode::Full => {
+                        let on = i == self.active;
+                        self.panels[i].draw(b, *a, on, look);
+                    }
+                    Mode::Info => self.draw_info(b, *a, 1 - i),
+                    Mode::Quick => self.draw_peek(b, *a, i),
+                    Mode::Tree => {
+                        let dir = self.panels[1 - i].dir.clone();
+                        let hidden = self.cfg.hidden;
+                        let t = self.trees[i].get_or_insert_with(|| Tree::new(&dir, hidden));
+                        self::panel_box(b, *a, "Tree", i == self.active);
+                        t.draw(b, Rect::new(a.x + 1, a.y + 1, a.w - 2, a.h - 4), 0x1B, i == self.active);
+                        let p = cut_left(&t.current().to_string_lossy(), a.w - 2);
+                        b.text(a.x + 1, a.y + a.h - 2, a.w - 2, &p, 0x1B);
+                    }
+                }
+            }
+            if self.cfg.clock && self.panels[1].visible {
+                let t = chrono::Local::now().format("%H:%M").to_string();
+                b.text(w - 5, 0, 5, &t, 0x30);
+            }
+        }
+        let p = self.prompt();
+        let pw = width(&p);
+        b.fill(Rect::new(0, line_y, w, 1), ' ', 7);
+        b.text(0, line_y, w, &p, 7);
+        self.line.draw(b, pw, line_y, w - pw, 7, ' ', true);
+        if let Some(s) = &self.quick {
+            let a = areas[self.active];
+            let r = Rect::new(a.x + 8.min(a.w / 4), a.y + a.h - 2, 26.min(a.w - 4), 3);
+            b.fill(r, ' ', 0x30);
+            b.frame(r, false, 0x30);
+            b.text(r.x + 2, r.y + 1, r.w - 3, &format!("Search: {}", cut_left(s, r.w - 13)), 0x30);
+            b.cursor = Some((r.x + 10 + width(s).min(r.w - 13), r.y + 1));
+        }
+        if bar == 1 {
+            let labels = match self.mods {
+                (true, false, _) => ["Left", "Right", "Name", "Extens", "Time", "Size", "Unsort", "", "", ""],
+                (false, true, _) => ["Left", "Right", "", "", "", "", "Find", "History", "Lines", "Tree"],
+                (false, false, true) => ["", "", "", "Edit..", "Copy..", "RenMov..", "", "", "Save", ""],
+                _ => ["Help", "Menu", "View", "Edit", "Copy", "RenMov", "Mkdir", "Delete", "PullDn", "Quit"],
+            };
+            key_bar(b, &labels);
+        }
+    }
+
+    fn draw_info(&mut self, b: &mut Buf, a: Rect, src: usize) {
+        panel_box(b, a, "Info", false);
+        let p = &self.panels[src];
+        let inner = a.w - 2;
+        let mut y = a.y + 1;
+        let bottom = a.y + a.h - 1;
+        let mut put = |b: &mut Buf, parts: &[(&str, u8)]| {
+            let w: i32 = parts.iter().map(|p| width(p.0)).sum();
+            let mut x = a.x + 1 + ((inner - w) / 2).max(0);
+            if y < bottom {
+                for (s, at) in parts {
+                    x += b.text(x, y, a.x + a.w - 1 - x, s, *at);
+                }
+            }
+            y += 1;
+        };
+        put(b, &[(&format!("NC2, Version {}", env!("CARGO_PKG_VERSION")), 0x1B)]);
+        put(b, &[]);
+        let root = platform::root(&p.dir);
+        let drive = root.to_string_lossy().trim_end_matches('\\').to_string();
+        if let Some(d) = platform::disk(&p.dir) {
+            put(b, &[(&commas(d.total), 0x1E), (&format!(" total bytes on drive {drive}"), 0x1B)]);
+            put(b, &[(&commas(d.free), 0x1E), (&format!(" bytes free on drive {drive}"), 0x1B)]);
+        }
+        let files: Vec<&Entry> = p.all.iter().filter(|e| !e.dir).collect();
+        let bytes: u64 = files.iter().map(|e| e.size).sum();
+        put(b, &[(&commas(files.len() as u64), 0x1E), (" files use ", 0x1B), (&commas(bytes), 0x1E), (" bytes in", 0x1B)]);
+        put(b, &[(&cut_left(&p.dir.to_string_lossy(), inner - 2), 0x1B)]);
+        put(b, &[]);
+        if let Some(l) = platform::label(&p.dir) {
+            put(b, &[("Volume label: ", 0x1B), (&l, 0x1E)]);
+        }
+        // The text of the "dirinfo" file belongs to the directory, as in the original.
+        let info = std::fs::read(p.dir.join("dirinfo")).ok().filter(|d| d.len() < 65536);
+        for x in a.x + 1..a.x + a.w - 1 {
+            b.put(x, y, '─', 0x1B);
+        }
+        y += 1;
+        match info {
+            Some(d) => {
+                for l in String::from_utf8_lossy(&d).lines().take((bottom - y).max(0) as usize) {
+                    b.text(a.x + 2, y, inner - 2, l, 0x1B);
+                    y += 1;
+                }
+            }
+            None => drop(b.text(a.x + 2, y, inner - 2, "No 'dirinfo' file in this directory", 0x1B)),
+        }
+    }
+
+    fn draw_peek(&mut self, b: &mut Buf, a: Rect, i: usize) {
+        let p = &self.panels[1 - i];
+        let path = if p.is_list() { p.current().map(|e| p.dir.join(&e.os)) } else { None };
+        if path != self.peek_path || self.peek.is_none() {
+            self.peek = path.as_ref().map(|x| {
+                if x.is_dir() { Err("Directory".into()) } else { Viewer::open(x).map_err(|e| e.to_string()) }
+            });
+            self.peek_path = path.clone();
+        }
+        panel_box(b, a, "Quick view", i == self.active);
+        let r = Rect::new(a.x + 1, a.y + 1, a.w - 2, a.h - 4);
+        match &mut self.peek {
+            Some(Ok(v)) => v.draw(b, r, 0x1B),
+            Some(Err(e)) => drop(b.text(r.x + 1, r.y + 1, r.w - 2, e, 0x1E)),
+            None => {}
+        }
+        if let Some(n) = path.as_ref().and_then(|p| p.file_name()) {
+            b.text(r.x, a.y + a.h - 2, r.w, &cut(&n.to_string_lossy(), r.w), 0x1B);
+        }
+    }
+
+    fn draw_modal(&mut self, b: &mut Buf, m: &mut Modal) {
+        let (w, h) = (b.w, b.h);
+        match m {
+            Modal::Dialog(d, _) => d.draw(b),
+            Modal::List(l, ListAct::Help) => {
+                let hw = 74.min(w);
+                l.draw(b, Some(Rect::centered(hw, (h - 4).max(5), w, h - 1)));
+            }
+            Modal::List(l, act) => {
+                l.draw(b, None);
+                if matches!(act, ListAct::UserMenu(_)) && self.cfg.key_bar {
+                    key_bar(b, &["", "", "", "Edit", "", "", "", "", "", "Quit"]);
+                }
+            }
+            Modal::Menu(m) => m.draw(b),
+            Modal::Tree(t) => {
+                let r = Rect::centered((w - 16).clamp(30.min(w), 70), (h - 6).max(8), w, h - 1);
+                b.shadow(r);
+                b.fill(r, ' ', 0x30);
+                b.frame(r, true, 0x30);
+                b.text(r.x + r.w / 2 - 5, r.y, r.w, " NCD Tree ", 0x30);
+                t.draw(b, Rect::new(r.x + 1, r.y + 1, r.w - 2, r.h - 4), 0x30, false);
+                for x in r.x + 1..r.x + r.w - 1 {
+                    b.put(x, r.y + r.h - 3, '─', 0x30);
+                }
+                let s = format!("Speed search: {}", t.search);
+                b.text(r.x + 2, r.y + r.h - 2, r.w - 4, &s, 0x30);
+                b.cursor = Some((r.x + 2 + width(&s), r.y + r.h - 2));
+            }
+            Modal::Find(s) => {
+                let r = Rect::centered((w - 8).max(30.min(w)), (h - 6).max(8), w, h - 1);
+                s.list.title = match &s.find {
+                    Some(_) => format!("Searching... {} found", s.paths.len()),
+                    None => format!("{} files found", s.paths.len()),
+                };
+                s.list.draw(b, Some(r));
+                if let Some(f) = &s.find {
+                    let now = cut_left(&f.now.lock().unwrap(), r.w - 6);
+                    b.text(r.x + 2, r.y + r.h - 1, r.w - 4, &format!(" {now} "), 0x30);
+                }
+                if self.cfg.key_bar {
+                    key_bar(b, &["", "", "View", "", "", "", "", "", "", "Quit"]);
+                }
+            }
+            Modal::View(v) => {
+                v.draw(b, Rect::new(0, 1, w, h - 2), 0x1B);
+                title_line(b, &format!("View: {}", v.path.display()), &v.status());
+                key_bar(
+                    b,
+                    &[
+                        "Help",
+                        if v.wrap { "Unwrap" } else { "Wrap" },
+                        "Quit",
+                        if v.hex { "Text" } else { "Hex" },
+                        "",
+                        "",
+                        "Search",
+                        "Encode",
+                        "",
+                        "Quit",
+                    ],
+                );
+                b.cursor = None;
+            }
+            Modal::Edit(e) => {
+                e.draw(b, Rect::new(0, 1, w, h - 2), 0x1B);
+                let star = if e.dirty() { "*" } else { "" };
+                title_line(b, &format!("Edit: {}{star}", e.path.display()), &e.status());
+                key_bar(b, &["Help", "Save", "Mark", "", "Copy", "Cut", "Search", "Delete", "", "Quit"]);
+            }
+            Modal::Job(j, t) => {
+                b.cursor = None;
+                if t.elapsed() < Duration::from_millis(200) {
+                    return;
+                }
+                let g = j.progress.lock().unwrap().clone();
+                let title = match j.kind {
+                    Kind::Copy => "Copy",
+                    Kind::Move => "Rename/Move",
+                    Kind::Delete => "Delete",
+                };
+                let r = Rect::centered(60.min(w), if j.kind == Kind::Delete { 7 } else { 12 }, w, h - 2);
+                b.shadow(r);
+                b.fill(r, ' ', 0x70);
+                b.frame(Rect::new(r.x + 1, r.y, r.w - 2, r.h), true, 0x70);
+                b.text(r.x + (r.w - title.len() as i32 - 2) / 2, r.y, 20, &format!(" {title} "), 0x70);
+                let (x, iw) = (r.x + 4, r.w - 8);
+                let mut y = r.y + 2;
+                let mut put = |s: &str| {
+                    b.text(x, y, iw, s, 0x70);
+                    y += 1;
+                };
+                let bar = |a: u64, t: u64| {
+                    let part = if t == 0 { 0.0 } else { (a as f64 / t as f64).min(1.0) };
+                    let n = ((iw - 5) as f64 * part) as usize;
+                    format!("{}{} {:>3}%", "█".repeat(n), "░".repeat((iw - 5) as usize - n), (part * 100.0) as u32)
+                };
+                put(&cut_left(&g.from, iw));
+                if j.kind != Kind::Delete {
+                    put("to");
+                    put(&cut_left(&g.to, iw));
+                    put(&bar(g.file_done, g.file_total));
+                    put("");
+                    put(&bar(g.done + if g.file_done < g.file_total { g.file_done } else { 0 }, g.total));
+                }
+                put(&format!("{} of {} files, {} bytes", commas(g.files), commas(g.files_total), commas(g.total)));
+                put("");
+                b.text(x + iw / 2 - 5, r.y + r.h - 2, 20, "Esc: stop", 0x70);
+            }
+        }
+    }
+}
+
+fn panel_box(b: &mut Buf, a: Rect, title: &str, active: bool) {
+    b.fill(a, ' ', 0x1B);
+    b.frame(a, true, 0x1B);
+    let t = format!(" {title} ");
+    b.text(a.x + (a.w - width(&t)) / 2, a.y, a.w, &t, if active { 0x30 } else { 0x1B });
+    if title != "Info" {
+        let y = a.y + a.h - 3;
+        for x in a.x + 1..a.x + a.w - 1 {
+            b.put(x, y, '─', 0x1B);
+        }
+        b.put(a.x, y, '╟', 0x1B);
+        b.put(a.x + a.w - 1, y, '╢', 0x1B);
+    }
+}
+
+fn title_line(b: &mut Buf, left: &str, right: &str) {
+    let w = b.w;
+    b.fill(Rect::new(0, 0, w, 1), ' ', 0x30);
+    let rw = width(right);
+    b.text(0, 0, w - rw - 2, &cut(left, (w - rw - 2).max(8)), 0x30);
+    b.text(w - rw - 1, 0, rw, right, 0x30);
+}
+
+fn key_bar(b: &mut Buf, labels: &[&str; 10]) {
+    let y = b.h - 1;
+    b.fill(Rect::new(0, y, b.w, 1), ' ', 7);
+    for (i, l) in labels.iter().enumerate() {
+        let i = i as i32;
+        let (x, end) = (b.w * i / 10, b.w * (i + 1) / 10 - (i < 9) as i32);
+        let n = b.text(x, y, 2, &(i + 1).to_string(), 7);
+        b.fill(Rect::new(x + n, y, end - x - n, 1), ' ', 0x30);
+        b.text(x + n, y, end - x - n, l, 0x30);
+    }
+}
+
+/// Breaks a message into lines of at most `w` columns.
+fn wrap(s: &str, w: i32) -> Vec<String> {
+    let mut v = vec![String::new()];
+    for word in s.split_whitespace() {
+        let l = v.last_mut().unwrap();
+        if !l.is_empty() && width(l) + 1 + width(word) > w {
+            v.push(word.into());
+        } else {
+            if !l.is_empty() {
+                l.push(' ');
+            }
+            l.push_str(word);
+        }
+    }
+    v
+}
+
+#[cfg(test)]
+#[path = "app_tests.rs"]
+mod tests;

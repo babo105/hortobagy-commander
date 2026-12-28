@@ -1,0 +1,65 @@
+PANELS
+  Tab              other panel
+  Up Down          move; Left Right: column, or page in the full view
+  Enter            open directory, run program, open file
+  Ctrl-PgUp        parent directory
+  Ctrl-PgDn        directory under the cursor
+  Ctrl-\ Ctrl-Home root directory
+  Alt-letters      speed search; Ctrl-Enter: next match
+  Alt-F1  Alt-F2   drive of the left / right panel
+  Ctrl-F1 Ctrl-F2  left / right panel on and off
+  Ctrl-O           both panels on and off: shows the output
+  Ctrl-P           other panel on and off
+  Ctrl-U           swap panels
+  Ctrl-L           info panel
+  Ctrl-Q           quick view panel
+  Ctrl-R           read the directory again
+  Ctrl-B           key bar on and off
+
+SELECTING FILES
+  Ins              select a file; Shift-Up/Down does the same
+  +  -             select / deselect by mask (command line empty)
+  *                invert the selection
+
+FILES
+  F2   user menu                 F3   view
+  F4   edit                      Shift-F4  edit by name, new file
+  F5   copy                      Shift-F5  copy to another name here
+  F6   rename or move            Shift-F6  rename here
+  F7   make directory            F8   delete
+  Alt-F7  find file              Alt-F10  directory tree
+  In the target name * and ? work as in DOS: *.txt to *.bak
+
+SORTING
+  Ctrl-F3 name   Ctrl-F4 extension   Ctrl-F5 time
+  Ctrl-F6 size   Ctrl-F7 unsorted
+
+COMMAND LINE
+  Anything you type goes to the command line; Enter runs it.
+  Ctrl-Enter       file name to the command line (also Ctrl-J)
+  Ctrl-E  Ctrl-X   previous / next command
+  Alt-F8           command history (Ctrl-Enter: only copy it back)
+  Ctrl-S  Ctrl-D   character left / right
+  Ctrl-A  Ctrl-F   word left / right
+  Ctrl-W           delete the word before the cursor
+  Ctrl-K           delete to the end of the line
+  Ctrl-Y  Esc      clear the line
+  With the panels off: Up/Down history, PgUp/PgDn scrolls the output.
+
+VIEWER
+  F2 wrap    F4 hex    F7 search    Shift-F7 next match
+  F8 next encoding: UTF-8, Win-1250, DOS-852, DOS-437, UTF-16
+
+EDITOR
+  F2 save    F3 mark   F5 copy block   F6 cut block   F8 delete block
+  F7 search  Shift-F7 next match       Shift-arrows select
+  Ctrl-Y delete line   Ctrl-Z undo     Ctrl-R redo
+  Ctrl-C Ctrl-X Ctrl-V clipboard
+
+KEYBOARDS WITHOUT FUNCTION KEYS
+  Esc 1 ... Esc 0  F1 ... F10
+  Esc letter       Alt-letter
+
+OTHER
+  F9 menu    Shift-F9 save setup    F10 quit
+  Alt-F9 25/50 lines and Alt-Enter full screen (window version)

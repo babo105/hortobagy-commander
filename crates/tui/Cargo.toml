@@ -1,0 +1,8 @@
+[package]
+name = "nc2"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+crossterm = "0.29"
+nc2-core = { path = "../core" }

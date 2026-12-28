@@ -1,0 +1,230 @@
+//! NC2 for the terminal: shows the core's character screen and passes keys on.
+use crossterm::event::{
+    self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste, EnableFocusChange,
+    EnableMouseCapture, KeyCode, KeyEventKind, KeyEventState, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
+    MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
+use crossterm::terminal::{self, BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::{cursor, execute, queue, style};
+use nc2_core::app::{App, Request};
+use nc2_core::cell::{Buf, Cell, Color};
+use nc2_core::key::{Event, Key, Mouse, K};
+use std::io::{self, Write};
+use std::time::Duration;
+
+fn key(k: event::KeyEvent) -> Option<Key> {
+    let (c, a, s) = (
+        k.modifiers.contains(KeyModifiers::CONTROL),
+        k.modifiers.contains(KeyModifiers::ALT),
+        k.modifiers.contains(KeyModifiers::SHIFT),
+    );
+    let pad = k.state.contains(KeyEventState::KEYPAD);
+    let code = match k.code {
+        KeyCode::Char('+') if pad => K::GreyPlus,
+        KeyCode::Char('-') if pad => K::GreyMinus,
+        KeyCode::Char('*') if pad => K::GreyStar,
+        // The shift of a character is already in the character.
+        KeyCode::Char(ch) => {
+            let shift = s && c && ch.is_ascii_alphabetic();
+            return Some(Key::new(K::Char(ch), c, a, shift));
+        }
+        KeyCode::F(n) => K::F(n),
+        KeyCode::Enter => K::Enter,
+        KeyCode::Esc => K::Esc,
+        KeyCode::Tab => K::Tab,
+        KeyCode::BackTab => return Some(Key::new(K::Tab, c, a, true)),
+        KeyCode::Backspace => K::Backspace,
+        KeyCode::Delete => K::Del,
+        KeyCode::Insert => K::Ins,
+        KeyCode::Home => K::Home,
+        KeyCode::End => K::End,
+        KeyCode::PageUp => K::PgUp,
+        KeyCode::PageDown => K::PgDn,
+        KeyCode::Up => K::Up,
+        KeyCode::Down => K::Down,
+        KeyCode::Left => K::Left,
+        KeyCode::Right => K::Right,
+        _ => return None,
+    };
+    Some(Key::new(code, c, a, s))
+}
+
+fn convert(e: event::Event) -> Option<Event> {
+    Some(match e {
+        event::Event::Key(k) if k.kind != KeyEventKind::Release => Event::Key(key(k)?),
+        event::Event::Mouse(m) => {
+            let kind = match m.kind {
+                MouseEventKind::Down(MouseButton::Left) => Mouse::Left,
+                MouseEventKind::Down(MouseButton::Right) => Mouse::Right,
+                MouseEventKind::Drag(_) => Mouse::Drag,
+                MouseEventKind::Up(_) => Mouse::Up,
+                MouseEventKind::ScrollUp => Mouse::WheelUp,
+                MouseEventKind::ScrollDown => Mouse::WheelDown,
+                _ => return None,
+            };
+            Event::Mouse(kind, m.column as i32, m.row as i32)
+        }
+        event::Event::Resize(w, h) => Event::Resize(w as i32, h as i32),
+        event::Event::Paste(s) => Event::Paste(s),
+        event::Event::FocusGained => Event::Focus,
+        _ => return None,
+    })
+}
+
+struct Screen {
+    out: io::BufWriter<io::Stdout>,
+    old: Option<Buf>,
+    truecolor: bool,
+    enhanced: bool,
+}
+
+/// Nearest colour of the 6x6x6 cube or the grey ramp, for terminals without 24 bit colour.
+fn ansi256((r, g, b): (u8, u8, u8)) -> u8 {
+    if r == g && g == b && r > 4 && r < 247 {
+        return 232 + ((r as u16 - 5) / 10).min(23) as u8;
+    }
+    let q = |v: u8| if v < 48 { 0 } else if v < 115 { 1 } else { (v - 35) / 40 };
+    16 + 36 * q(r) + 6 * q(g) + q(b)
+}
+
+impl Screen {
+    fn new() -> io::Result<Screen> {
+        // Exact VGA colours, not the terminal's own theme.
+        let truecolor = cfg!(windows)
+            || std::env::var("COLORTERM").is_ok_and(|v| v == "truecolor" || v == "24bit");
+        terminal::enable_raw_mode()?;
+        let mut s = Screen { out: io::BufWriter::with_capacity(1 << 16, io::stdout()), old: None, truecolor, enhanced: false };
+        execute!(s.out, EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste, EnableFocusChange)?;
+        // Lets Ctrl-Enter and similar keys through where the terminal can do it.
+        if !cfg!(windows) && terminal::supports_keyboard_enhancement().unwrap_or(false) {
+            execute!(s.out, PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES))?;
+            s.enhanced = true;
+        }
+        Ok(s)
+    }
+
+    fn color(&self, c: Color) -> style::Color {
+        let (r, g, b) = c.rgb();
+        if self.truecolor { style::Color::Rgb { r, g, b } } else { style::Color::AnsiValue(ansi256((r, g, b))) }
+    }
+
+    /// Writes only the cells that changed.
+    fn show(&mut self, b: Buf) -> io::Result<()> {
+        if self.old.as_ref() == Some(&b) {
+            return Ok(());
+        }
+        let old = self.old.take().filter(|o| (o.w, o.h) == (b.w, b.h));
+        queue!(self.out, BeginSynchronizedUpdate, cursor::Hide)?;
+        let mut at = None;
+        let mut colors = None;
+        for y in 0..b.h {
+            for x in 0..b.w {
+                let c = b.get(x, y);
+                // Half of a wide character changes together with the other half.
+                let same = |x: i32| old.as_ref().is_some_and(|o| x >= b.w || o.get(x, y) == b.get(x, y));
+                if c.ch == '\0' || (same(x) && same(x + 1)) {
+                    continue;
+                }
+                if at != Some((x, y)) {
+                    queue!(self.out, cursor::MoveTo(x as u16, y as u16))?;
+                }
+                if colors != Some((c.fg, c.bg)) {
+                    let (fg, bg) = (self.color(c.fg), self.color(c.bg));
+                    queue!(self.out, style::SetColors(style::Colors::new(fg, bg)))?;
+                    colors = Some((c.fg, c.bg));
+                }
+                let Cell { ch, .. } = c;
+                write!(self.out, "{ch}")?;
+                let w = if x + 1 < b.w && b.get(x + 1, y).ch == '\0' { 2 } else { 1 };
+                // Not every terminal agrees on the width of unusual characters: position again after them.
+                at = (ch.is_ascii() || ('\u{a0}'..='\u{17f}').contains(&ch) || ('\u{2500}'..='\u{259f}').contains(&ch))
+                    .then_some((x + w, y))
+                    .filter(|p| p.0 < b.w);
+            }
+        }
+        if let Some((x, y)) = b.cursor.filter(|(x, y)| *x >= 0 && *y >= 0 && *x < b.w && *y < b.h) {
+            queue!(self.out, cursor::MoveTo(x as u16, y as u16), cursor::Show)?;
+        }
+        queue!(self.out, EndSynchronizedUpdate)?;
+        self.out.flush()?;
+        self.old = Some(b);
+        Ok(())
+    }
+}
+
+fn restore(enhanced: bool) {
+    let mut out = io::stdout();
+    if enhanced {
+        let _ = execute!(out, PopKeyboardEnhancementFlags);
+    }
+    let _ = execute!(
+        out,
+        style::ResetColor,
+        DisableFocusChange,
+        DisableBracketedPaste,
+        DisableMouseCapture,
+        LeaveAlternateScreen,
+        cursor::Show
+    );
+    let _ = terminal::disable_raw_mode();
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        restore(self.enhanced);
+    }
+}
+
+fn run(app: &mut App) -> io::Result<()> {
+    let mut screen = Screen::new()?;
+    let mut size = terminal::size()?;
+    let mut dirty = true;
+    loop {
+        if dirty {
+            screen.show(app.draw(size.0 as i32, size.1 as i32))?;
+        }
+        let wait = if app.busy() { 15 } else { 500 };
+        dirty = false;
+        if event::poll(Duration::from_millis(wait))? {
+            // Take everything that is waiting, so that a held key never lags behind the drawing.
+            loop {
+                let e = event::read()?;
+                if let event::Event::Resize(w, h) = e {
+                    size = (w, h);
+                    screen.old = None;
+                    execute!(screen.out, terminal::Clear(terminal::ClearType::All))?;
+                }
+                if let Some(e) = convert(e) {
+                    app.event(e);
+                    dirty = true;
+                }
+                if !app.requests.is_empty() || !event::poll(Duration::ZERO)? {
+                    break;
+                }
+            }
+        }
+        dirty |= app.tick();
+        if app.requests.drain(..).any(|r| r == Request::Quit) {
+            return Ok(());
+        }
+    }
+}
+
+fn main() {
+    let arg = std::env::args_os().nth(1);
+    match arg.as_ref().and_then(|a| a.to_str()) {
+        Some("--version" | "-V") => return println!("nc2 {}", env!("CARGO_PKG_VERSION")),
+        Some("--help" | "-h") => return println!("nc2 [directory]\n\nA two panel file manager. Press F1 inside for the keys."),
+        _ => {}
+    }
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |i| {
+        restore(false);
+        hook(i);
+    }));
+    let mut app = App::new(arg.map(Into::into));
+    if let Err(e) = run(&mut app) {
+        eprintln!("nc2: {e}");
+        std::process::exit(1);
+    }
+}
