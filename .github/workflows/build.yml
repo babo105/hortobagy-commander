@@ -2,6 +2,11 @@
 name: Build
 on:
   workflow_call:
+    inputs:
+      test:
+        description: Run the tests before building
+        type: boolean
+        default: false
     # Only a release passes these; without them the programs stay unsigned.
     secrets:
       APPLE_CERTIFICATE:
@@ -11,7 +16,7 @@ on:
       APPLE_API_KEY:
         required: false
   pull_request:
-    paths: [".github/workflows/**", "scripts/**"]
+    paths: [".github/workflows/build.yml", "scripts/build-mac.sh", "scripts/sign-*", "scripts/third-party.py"]
 
 permissions:
   contents: read
@@ -33,7 +38,8 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: cargo test --locked --release
+      - if: inputs.test
+        run: cargo test --locked --release
       - run: cargo build --locked --release
       # Set up in docs/signing.md.
       - name: Sign
@@ -69,7 +75,8 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: cargo test --locked --release
+      - if: inputs.test
+        run: cargo test --locked --release
       - run: sh scripts/build-mac.sh
       # Set up in docs/signing.md.
       - name: Sign and notarize

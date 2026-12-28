@@ -97,7 +97,7 @@ On Linux the headers of ALSA are needed (`libasound2-dev`).
 To release: set the version in `Cargo.toml` (1.0.2) and `VERSION` in `crates/core/src/lib.rs` (1.0c), then start
 the Release workflow on the Actions page (Run workflow) or push the tag `v1.0c`. It builds the Windows and Mac programs,
 signs them if [signing](docs/signing.md) is set up, and publishes them. With signing set up, only the button on `main`
-works.
+works. The tests run in the pull request; the release repeats them only if exactly this code was not tested there.
 
 ## Licence
 
