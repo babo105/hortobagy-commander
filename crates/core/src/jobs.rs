@@ -90,7 +90,7 @@ pub enum JobsOut {
     Open,
     Close,
     /// This one gets a window again.
-    Front(Work),
+    Front(Box<Work>),
 }
 
 #[derive(Default)]
@@ -180,7 +180,7 @@ impl Jobs {
                     w.queued = false;
                     w.job.hold(false);
                 }
-                return JobsOut::Front(w);
+                return JobsOut::Front(Box::new(w));
             }
             _ => {}
         }

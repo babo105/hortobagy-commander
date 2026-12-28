@@ -5,7 +5,7 @@ PANELS
   Up Down          move; Left Right: column, or page in the full view
   Enter            open directory or archive, run program, open file
   Ctrl-PgUp        parent directory
-  Ctrl-PgDn        directory under the cursor, or an archive with any name
+  Ctrl-PgDn        enter a directory, or an archive with any name
   Ctrl-\ Ctrl-Home root directory
   Alt-letters      speed search; Ctrl-Enter: next match
   Alt-F1  Alt-F2   drive of the left / right panel
@@ -14,7 +14,7 @@ PANELS
   Ctrl-P           other panel on and off
   Ctrl-U           swap panels
   Ctrl-L           info panel
-  Ctrl-Q           quick view panel
+  Ctrl-Q           quick view panel, also for pictures and archives
   Ctrl-R           read the directory again
   Ctrl-B           key bar on and off
 
@@ -32,10 +32,38 @@ FILES
   Alt-F5  compress: zip, 7z, tar.gz, tar
   Alt-F6  decompress             Alt-F7   find file
   Alt-F10 directory tree         Alt-F3   built-in viewer, no plugin
+  Shift-F2 rename many files     Shift-F3 hex editor
+  Shift-F7 compare two files     Ctrl-F10 background jobs
   Shift-F8 the other way of deleting: final or to the trash
   Files menu: attributes and time. Commands menu: split and join files,
   make and verify checksums, compare directories.
   In the target name * and ? work as in DOS: *.txt to *.bak
+
+RENAMING MANY FILES (Shift-F2)
+  The list shows the new names while you type the pattern.
+  [N] name   [N2-5] some letters of it   [E] extension   [P] directory
+  [C] counter   [C3] with 3 digits   [Y][M][D][h][m][s] time of the file
+  Search and replace work on the whole name; $1 is a group of a regular
+  expression. F8 takes the last renaming back.
+
+FINDING FILES (Alt-F7)
+  Several masks: *.rs;*.toml. The text is searched in UTF-8, UTF-16
+  and Windows-1250, and in archives if you ask for it. Enter goes to
+  the file, F3 shows it at the text, F5 puts all of them into the
+  panel: they can be copied, renamed and deleted together. Ctrl-PgUp
+  there goes to the directory of a file, .. leaves the list.
+
+BACKGROUND JOBS (Ctrl-F10)
+  B in the window of a copy lets it go on in the background, P pauses
+  it. The Queue button of Copy and Rename starts after the jobs before
+  it. The corner of the screen shows how far they are. A question of a
+  job waits there until you open it with Enter.
+
+COMPARING FILES (Shift-F7)
+  Two selected files, or the file under the cursor and the one with
+  the same name in the other panel.
+  F7 F8 previous / next difference   F4 bytes   Tab change sides
+  F5 spaces do not count             F6 letter case does not count
 
 ARCHIVES (zip, 7z, tar, tar.gz, gz)
   Enter on an archive shows its files in the panel, like a directory.
@@ -44,26 +72,27 @@ ARCHIVES (zip, 7z, tar, tar.gz, gz)
   The old archive stays until the new one is complete.
   Commands typed inside an archive run in the directory that holds it.
 
-  Zip and 7z archives can have a password (AES-256). It is asked when needed
-  and forgotten when no panel shows the archive.
+  Zip and 7z archives can have a password (AES-256). It is asked when
+  needed and forgotten when no panel shows the archive.
 
 SYNCHRONIZING (Ctrl-F8)
-  Makes the directories of the two panels the same; one can be on a server.
+  Makes the directories of the two panels the same; one can be on a
+  server.
   Right Left  direction of the file: »  «   A side without the file
               pointing to the other means deleting: ×
-  Space       leave the file alone          F2   show the equal files, too
+  Space       leave the file alone       F2   show the equal files, too
   Enter       start                         Esc  leave
 
 SERVERS (SFTP)
-  Ctrl-F9          connect the panel: user@host:port/path, or a name from
-                   ~/.ssh/config. Also in the drive menu (Alt-F1, Alt-F2).
+  Ctrl-F9          connect the panel: user@host:port/path, or a name
+                   from ~/.ssh/config. Also in the drive menu.
   Keys, ssh-agent and passwords work. Passwords are never saved.
   Copy, move, rename, delete, view, edit, attributes work as at home.
   Choose a drive to leave.
 
 PLUGINS
-  They open more archives and show more files. Commands menu, Plugins: the
-  list, and the directory where the .wasm files belong.
+  They open more archives and show more files. Commands menu, Plugins:
+  the list, and the directory where the .wasm files belong.
 
 SORTING
   Ctrl-F3 name   Ctrl-F4 extension   Ctrl-F5 time
@@ -85,11 +114,25 @@ VIEWER
   F2 wrap    F4 hex    F7 search    Shift-F7 next match
   F8 next encoding: UTF-8, Win-1250, DOS-852, DOS-437, UTF-16
 
+PICTURES (F3: svg, ico, png, jpg, gif, bmp, webp)
+  PgDn PgUp next / previous picture   + - zoom   * fit   arrows move
+  F2 real size    F4 as text    F5 turn    F6 other size of an icon
+  F9 background   Enter hides the lines
+
+MUSIC (F3: mp3, flac, ogg, wav, m4a, aac, aiff)
+  Space pause    Left Right 5 seconds    PgDn PgUp next / previous
+  Up Down volume    F6 the window closes and the music goes on
+  Commands menu, Music player brings it back.
+
 EDITOR
   F2 save    F3 mark   F5 copy block   F6 cut block   F8 delete block
   F7 search  Shift-F7 next match       Shift-arrows select
   Ctrl-Y delete line   Ctrl-Z undo     Ctrl-R redo
   Ctrl-C Ctrl-X Ctrl-V clipboard
+
+HEX EDITOR (Shift-F3)
+  Tab digits / characters   F2 save   F5 go to   F7 search   F8 encoding
+  Backspace takes the last change back. The length of the file stays.
 
 KEYBOARDS WITHOUT FUNCTION KEYS
   Esc 1 ... Esc 0  F1 ... F10
@@ -97,4 +140,5 @@ KEYBOARDS WITHOUT FUNCTION KEYS
 
 OTHER
   F9 menu    Shift-F9 save setup    F10 quit
+  Options menu, Colors: themes and your own colors
   Alt-F9 25/50 lines and Alt-Enter full screen (window version)

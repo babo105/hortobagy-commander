@@ -15,6 +15,8 @@ A két program ugyanazt a képernyőt mutatja és ugyanúgy viselkedik, mert min
     cargo build --release
     cargo test
 
+Linuxon az ALSA fejlécei is kellenek (`libasound2-dev`).
+
 Windowson az eredmény `target\release\hc.exe` és `hc-gui.exe`.
 Macen a `scripts/build-mac.sh` univerzális (Intel és Apple Silicon) programokat és `Hortobagy Commander.app` csomagot készít.
 
@@ -53,6 +55,21 @@ F1 mutatja az összes billentyűt. Amit érdemes tudni:
   Az ismeretlen szerver ujjlenyomatát megmutatja, az elfogadottat a `~/.ssh/known_hosts` fájlba írja; ha egy szerver
   kulcsa megváltozott, nem csatlakozik. A jelszó csak a memóriában marad. `ProxyJump` és `ProxyCommand` nincs.
   A szerveren lévő archívumot előbb át kell másolni.
+- Háttérműveletek: a másolás ablakában B a háttérbe teszi a munkát, P szünetelteti; a másolás kérdésénél a Queue gomb a
+  sor végére állítja. Ctrl-F10 mutatja a listát, a jobb felső sarok pedig azt, hogy hol tartanak. Ha egy háttérben futó
+  munka kérdez, megvárja, amíg a listából Enterrel előveszed.
+- Keresés: Alt-F7. Több maszk is megadható (`*.rs;*.toml`), a szöveget minden processzormagon keresi, kérésre
+  archívumokban is, reguláris kifejezéssel is. F3 a találatnál nyitja meg a fájlt, F5 a találatokat panelbe teszi: ott
+  együtt másolhatók, átnevezhetők, törölhetők. Ctrl-PgUp a fájl könyvtárába visz, `..` elhagyja a listát.
+- Csoportos átnevezés: Shift-F2. Minta: `[N]` név, `[N2-5]` a név betűi, `[E]` kiterjesztés, `[C3]` háromjegyű számláló,
+  `[P]` könyvtár, `[Y][M][D][h][m][s]` a fájl ideje. Az új nevek előre látszanak, F8 visszavonja az utolsó átnevezést.
+- Gyorsnézet: Ctrl-Q. Szöveget, képet, zenét, archívumot és könyvtárat is mutat, archívumon belül és szerveren is.
+- Képek (svg, ico, png, jpg, gif, bmp, webp): F3. PgDn és PgUp lapoz, + és - nagyít, F2 valódi méret, F5 forgat, F6 az
+  ikon másik mérete. Az ablakos változat képpontra pontosan rajzol, a terminálos fél karakterekkel.
+- Zene (mp3, flac, ogg, wav, m4a, aac, aiff): F3. Szóköz szünet, F6 becsukja az ablakot, és a zene tovább szól.
+- Hexa szerkesztő: Shift-F3, bármekkora fájlhoz; a fájl hossza nem változik. Fájlok összehasonlítása soronként vagy
+  bájtonként: Shift-F7, két kijelölt fájlra vagy a két panel azonos nevű fájljaira.
+- Színek: Options menü, Colors. 11 kész téma és 16 saját szín.
 - Szinkronizálás: Ctrl-F8 összeveti a két panel könyvtárát (idő vagy tartalom szerint, szerverrel is), és minden fájlnál
   megmutatja az irányt. A nyilakkal lehet változtatni, a szóköz kihagy, Enter indít.
 - Files menü: attribútumok és idő. Commands menü: darabolás, egyesítés, ellenőrzőösszegek készítése és ellenőrzése

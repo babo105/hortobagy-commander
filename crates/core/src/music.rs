@@ -108,7 +108,7 @@ impl Feed {
 impl Iterator for Feed {
     type Item = f32;
     fn next(&mut self) -> Option<f32> {
-        if self.pos % self.channels as usize == 0 {
+        if self.pos.is_multiple_of(self.channels as usize) {
             if self.s.stop.load(Relaxed) {
                 return None;
             }

@@ -10,9 +10,19 @@ below, and nothing in the way. It runs on Windows and macOS, in two forms that s
 
 ## What it does
 
-- Copy, move, rename, delete, select, compare, find; quick view, tree and info panels.
+- Copy, move, rename, delete, select, compare; tree and info panels.
+- Copying goes on in the background while you work: a queue, pause and go on (Ctrl-F10).
+- Quick view (Ctrl-Q) of texts, pictures, sounds, archives and directories, also inside archives and on servers.
+- Search for names and texts on all processor cores, in archives too, with regular expressions. The result opens as a
+  panel, and its files can be copied, renamed or deleted together.
+- Renaming many files by a pattern, with counters, dates and regular expressions; you see the new names first, and can
+  take it back (Shift-F2).
 - F8 deletes to the Recycle Bin or Trash, Shift-F8 for good; the Options menu turns the two around.
 - Viewer (F3) and editor (F4) for UTF-8, Windows-1250, DOS 852 and 437 and UTF-16 text; hex view.
+- Hex editor for files of any size (Shift-F3), and comparison of two files by lines or bytes (Shift-F7).
+- F3 shows pictures (svg, ico, png, jpg, gif, bmp, webp), in the window version pixel by pixel, and plays music (mp3,
+  flac, ogg, wav, m4a, aac, aiff) with a spectrum.
+- Color themes, from the classic blue to an amber monitor, and your own 16 colors.
 - Commands run in a pseudo terminal; their output stays behind the panels (Ctrl-O).
 - Archives open like directories (zip, 7z, tar, tar.gz; gz to read): copy in and out, view, edit, rename, delete.
   Changes go to a new file that replaces the old one only when it is complete.
@@ -51,6 +61,8 @@ Settings are in `%APPDATA%\Hortobagy Commander`, on a Mac in `~/Library/Applicat
     cargo build --release
     cargo test
 
+On Linux the headers of ALSA are needed (`libasound2-dev`).
+
 `scripts/build-mac.sh` makes universal Mac programs and an application bundle.
 
 | Directory | Content |
@@ -60,8 +72,8 @@ Settings are in `%APPDATA%\Hortobagy Commander`, on a Mac in `~/Library/Applicat
 | `crates/gui` | Shows it in a window (winit, softbuffer). |
 | `plugins` | Example plugins with their Rust library. `scripts/build-plugins.sh` builds them. |
 
-To release: set the version in `Cargo.toml` (1.0.1) and `VERSION` in `crates/core/src/lib.rs` (1.0b), then start
-the Release workflow on the Actions page (Run workflow) or push the tag `v1.0b`. It builds the Windows and Mac programs,
+To release: set the version in `Cargo.toml` (1.0.2) and `VERSION` in `crates/core/src/lib.rs` (1.0c), then start
+the Release workflow on the Actions page (Run workflow) or push the tag `v1.0c`. It builds the Windows and Mac programs,
 signs them if [signing](docs/signing.md) is set up, and publishes them. With signing set up, only the button on `main`
 works.
 

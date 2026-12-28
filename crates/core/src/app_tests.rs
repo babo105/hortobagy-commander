@@ -155,6 +155,13 @@ fn speed_search() {
 }
 
 #[test]
+fn help_fits_its_window() {
+    for l in include_str!("help.txt").lines() {
+        assert!(l.chars().count() <= 74, "{l}");
+    }
+}
+
+#[test]
 fn every_modal_draws_at_any_size() {
     let keys: Vec<Vec<Key>> = vec![
         vec![],

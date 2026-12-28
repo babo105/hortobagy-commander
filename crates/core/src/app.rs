@@ -1074,7 +1074,7 @@ impl App {
         };
         let picks = vec![(key.clone(), dir.path().join(&name))];
         let job = Job::extract(archive.clone(), picks, false, false);
-        let v = Viewing { dir, name, shown: archive.join(&key), edit: edit.then(|| Home::Archive(archive, key)), raw: self.raw };
+        let v = Viewing { dir, name, shown: archive.join(&key), edit: edit.then_some(Home::Archive(archive, key)), raw: self.raw };
         if edit && !there {
             return self.view_ready(v, true);
         }
@@ -1574,7 +1574,7 @@ impl App {
     }
 
     /// Moves the job with the open window to the list.
-    fn to_background(&mut self, queued: bool) {
+    fn put_behind(&mut self, queued: bool) {
         let bound = self.viewing.is_some() || self.visiting.is_some() || self.comparing.is_some() || self.saving.is_some();
         if bound || !matches!(self.modals.last(), Some(Modal::Job(_))) {
             return;
@@ -1591,7 +1591,7 @@ impl App {
             JobsOut::Close => drop(self.modals.pop()),
             JobsOut::Front(w) => {
                 self.modals.pop();
-                self.modals.push(Modal::Job(w));
+                self.modals.push(Modal::Job(*w));
             }
         }
     }
@@ -2507,7 +2507,7 @@ impl App {
             Modal::Job(w) => {
                 match key.k {
                     K::Char('p' | 'P' | ' ') => w.job.hold(!w.job.held()),
-                    K::Char('b' | 'B') => self.to_background(false),
+                    K::Char('b' | 'B') => self.put_behind(false),
                     _ => {}
                 }
                 if let (K::Esc | K::F(10), Some(Modal::Job(w))) = (key.k, self.modals.last()) {
@@ -2839,7 +2839,7 @@ impl App {
             Act::Transfer(kind, source) => {
                 self.start_transfer(kind, source, &text, d.check(0));
                 if pick == 1 {
-                    self.to_background(true);
+                    self.put_behind(true);
                 }
             }
             Act::Remove(archive, keys) => self.start_change(Change::Remove(archive, keys), false),
@@ -3378,7 +3378,7 @@ impl App {
         match m {
             Modal::Dialog(d, _) => d.draw(b),
             Modal::List(l, ListAct::Help) => {
-                let hw = 74.min(w);
+                let hw = 78.min(w);
                 l.draw(b, Some(Rect::centered(hw, (h - 4).max(5), w, h - 1)));
             }
             Modal::List(l, act) => {

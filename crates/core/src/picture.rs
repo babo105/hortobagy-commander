@@ -160,7 +160,7 @@ fn draw(f: &Frame, v: View, w: usize, h: usize) -> Vec<u32> {
     let ((x0, x1), (y0, y1)) = (clip(ox, tw, w), clip(oy, th, h));
     let mut put = |x: usize, y: usize, p: [u8; 4]| {
         let back = match v.back {
-            0 if (x / 8 + y / 8) % 2 == 0 => 0x99,
+            0 if (x / 8 + y / 8).is_multiple_of(2) => 0x99,
             0 => 0x66,
             1 => 0,
             _ => 0xFF,
@@ -244,7 +244,7 @@ fn decode<R: io::BufRead + Seek>(r: image::ImageReader<R>) -> image::ImageResult
 /// All sizes in an icon file, the largest first.
 fn icons(data: &[u8]) -> Vec<Frame> {
     let count = data.get(4..6).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]) as usize);
-    let one = |e: &[u8]| {
+    let one = |e: &[u8; 16]| {
         let n = |i: usize| u32::from_le_bytes([e[i], e[i + 1], e[i + 2], e[i + 3]]) as usize;
         let body = data.get(n(12)..n(12).checked_add(n(8))?)?;
         // A file with this one alone: the library reads only the best of many.
@@ -254,7 +254,7 @@ fn icons(data: &[u8]) -> Vec<Frame> {
         f.extend(body);
         decode(image::ImageReader::with_format(Cursor::new(f), image::ImageFormat::Ico)).ok()
     };
-    let mut v: Vec<_> = data.get(6..).unwrap_or(&[]).chunks_exact(16).take(count).filter_map(one).collect();
+    let mut v: Vec<_> = data.get(6..).unwrap_or(&[]).as_chunks::<16>().0.iter().take(count).filter_map(one).collect();
     v.sort_by_key(|i| std::cmp::Reverse(i.width() * i.height()));
     v.into_iter().map(Frame::pixels).collect()
 }

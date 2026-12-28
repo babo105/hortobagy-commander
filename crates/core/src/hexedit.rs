@@ -48,7 +48,7 @@ fn bytes_of(s: &str, enc: Enc) -> Option<Vec<u8>> {
         return enc.encode(q.strip_suffix('"').unwrap_or(q));
     }
     let d: Vec<u8> = t.bytes().filter(|c| *c != b' ').collect();
-    if d.len() >= 2 && d.len() % 2 == 0 && d.iter().all(u8::is_ascii_hexdigit) {
+    if d.len() >= 2 && d.len().is_multiple_of(2) && d.iter().all(u8::is_ascii_hexdigit) {
         let v = |c: u8| (c as char).to_digit(16).unwrap() as u8;
         return Some(d.chunks(2).map(|c| v(c[0]) << 4 | v(c[1])).collect());
     }
@@ -299,7 +299,7 @@ impl Window for HexEdit {
                     (x - 12) / 3
                 };
                 let at = self.top + (y as u64 - 1) * 16 + col.clamp(0, 15) as u64;
-                if x >= 12 && x < 80 && at < self.len {
+                if (12..80).contains(&x) && at < self.len {
                     (self.cur, self.text, self.low) = (at, x >= 64, false);
                 }
             }
