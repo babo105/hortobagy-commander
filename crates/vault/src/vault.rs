@@ -412,7 +412,9 @@ impl Vault {
 
     fn with(path: &Path, f: File, readonly: bool, st: State) -> Arc<Vault> {
         let file = RwLock::new(Arc::new(f));
-        Arc::new(Vault { path: path.into(), file, users: AtomicUsize::new(0), readonly, st: Mutex::new(st) })
+        // Whoever compares it with another path must not be misled by links or short names.
+        let path = path.canonicalize().unwrap_or_else(|_| path.into());
+        Arc::new(Vault { path, file, users: AtomicUsize::new(0), readonly, st: Mutex::new(st) })
     }
 
     /// The kinds of the slots, readable without a key. Tells also if a newer program is needed.

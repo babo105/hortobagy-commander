@@ -97,8 +97,11 @@ fn files_of_every_size() {
 
 #[test]
 fn directories() {
-    let (_d, p) = dir();
-    let v = make(&p);
+    let (d, p) = dir();
+    // The path is the real one, however it was given.
+    std::fs::create_dir(d.path().join("sub")).unwrap();
+    let v = make(&d.path().join("sub/..").join(p.file_name().unwrap()));
+    assert_eq!(v.path, p.canonicalize().unwrap());
     v.create_dir("a").unwrap();
     v.create_dir("a/b").unwrap();
     put(&v, "a/b/x", b"1");
