@@ -16,11 +16,21 @@ iLocking Kft. signs `hc.exe` and `hc-gui.exe`, so Windows shows it as the publis
 | `ARTIFACT_SIGNING_PROFILE` | variable | name of the Public Trust certificate profile |
 | `AZURE_SIGNING_TENANT_ID` | variable | Directory (tenant) ID |
 | `AZURE_SIGNING_CLIENT_ID` | variable | Application (client) ID of this project's own Entra ID application |
-| `AZURE_SIGNING_CLIENT_SECRET` | secret | client secret of that application |
 
 The application needs the role Artifact Signing Certificate Profile Signer on the signing account or the profile, and
-nothing else. Give this project an application of its own, so that its access can be withdrawn separately. The secret
-expires; replace it before then.
+nothing else. Give this project an application of its own, so that its access can be withdrawn separately.
+
+There is no password: the application trusts the release runs on `main`. Add this under Certificates & secrets,
+Federated credentials, with the scenario Other issuer:
+
+| Field | Value |
+|---|---|
+| Issuer | `https://token.actions.githubusercontent.com` |
+| Subject | `repo:babo105@22003328/hortobagy-commander@1514858818:ref:refs/heads/main` |
+| Audience | `api://AzureADTokenExchange` |
+
+The numbers are the IDs of the owner and the repository. The subject must match exactly; the signing step prints the one
+it uses. A run for a tag has another subject, so signed releases start with Run workflow on `main`.
 
 `scripts/sign-windows.ps1` signs, adds a timestamp and checks the result. To check a downloaded program:
 

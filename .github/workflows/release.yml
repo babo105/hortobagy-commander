@@ -16,6 +16,12 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v5
+      # Azure accepts the sign-in from main only (docs/signing.md): stop before the builds, not after them.
+      - name: Signed releases start from main
+        if: vars.ARTIFACT_SIGNING_ACCOUNT != '' && github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Signing works on main only. Start the release with Run workflow on main"
+          exit 1
       - name: Find the version; a tag must agree with it, and it must be new
         id: version
         env:
@@ -35,8 +41,10 @@ jobs:
   build:
     needs: check
     uses: ./.github/workflows/build.yml
+    permissions:
+      contents: read
+      id-token: write
     secrets:
-      AZURE_SIGNING_CLIENT_SECRET: ${{ secrets.AZURE_SIGNING_CLIENT_SECRET }}
       APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
       APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
       APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}

@@ -4,8 +4,6 @@ on:
   workflow_call:
     # Only a release passes these; without them the programs stay unsigned.
     secrets:
-      AZURE_SIGNING_CLIENT_SECRET:
-        required: false
       APPLE_CERTIFICATE:
         required: false
       APPLE_CERTIFICATE_PASSWORD:
@@ -21,6 +19,10 @@ permissions:
 jobs:
   windows:
     runs-on: windows-latest
+    permissions:
+      contents: read
+      # Signing signs in to Azure with a token from GitHub.
+      id-token: write
     defaults:
       run:
         shell: bash
@@ -42,7 +44,6 @@ jobs:
           SIGNING_PROFILE: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
           AZURE_TENANT_ID: ${{ vars.AZURE_SIGNING_TENANT_ID }}
           AZURE_CLIENT_ID: ${{ vars.AZURE_SIGNING_CLIENT_ID }}
-          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_SIGNING_CLIENT_SECRET }}
         run: ./scripts/sign-windows.ps1 -Path target/release/hc.exe, target/release/hc-gui.exe
       - name: Pack
         run: |

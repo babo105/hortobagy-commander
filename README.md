@@ -45,7 +45,8 @@ Settings are in `%APPDATA%\Hortobagy Commander`, on a Mac in `~/Library/Applicat
 
 To release: set the version in `Cargo.toml` (1.0.0) and `VERSION` in `crates/core/src/lib.rs` (1.0a), then start
 the Release workflow on the Actions page (Run workflow) or push the tag `v1.0a`. It builds the Windows and Mac programs,
-signs them if [signing](docs/signing.md) is set up, and publishes them.
+signs them if [signing](docs/signing.md) is set up, and publishes them. With signing set up, only the button on `main`
+works.
 
 ## Licence
 

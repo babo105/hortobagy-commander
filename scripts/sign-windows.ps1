@@ -1,13 +1,14 @@
 # Signs Windows programs with Azure Artifact Signing (Authenticode) and checks the result. Used by the release build.
 #   sign-windows.ps1 -Path target/release/hc.exe, target/release/hc-gui.exe
 # SIGNING_ENDPOINT, SIGNING_ACCOUNT and SIGNING_PROFILE name the certificate profile. The signing library signs in as
-# the Entra ID application of AZURE_TENANT_ID, AZURE_CLIENT_ID and AZURE_CLIENT_SECRET. See docs/signing.md.
+# the Entra ID application of AZURE_TENANT_ID and AZURE_CLIENT_ID, with a token from GitHub instead of a password: the
+# job needs the permission id-token: write. See docs/signing.md.
 param([Parameter(Mandatory)][string[]]$Path)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 foreach ($name in 'SIGNING_ENDPOINT', 'SIGNING_ACCOUNT', 'SIGNING_PROFILE', 'AZURE_TENANT_ID', 'AZURE_CLIENT_ID',
-  'AZURE_CLIENT_SECRET', 'RUNNER_TEMP') {
+  'ACTIONS_ID_TOKEN_REQUEST_URL', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN', 'RUNNER_TEMP') {
   if (-not [Environment]::GetEnvironmentVariable($name)) { throw "$name is not set" }
 }
 
@@ -32,21 +33,35 @@ foreach ($file in $signtool, $dlib) {
   if (-not (Test-Path -LiteralPath $file)) { throw "$file is missing from its package" }
 }
 
-# Only the credentials in the environment count, not whatever else the machine is signed in with.
+# Only the token from GitHub counts (WorkloadIdentityCredential), not whatever else the machine is signed in with.
 $metadata = Join-Path $root 'metadata.json'
 [ordered]@{
   Endpoint               = $env:SIGNING_ENDPOINT
   CodeSigningAccountName = $env:SIGNING_ACCOUNT
   CertificateProfileName = $env:SIGNING_PROFILE
-  ExcludeCredentials     = @('ManagedIdentityCredential', 'WorkloadIdentityCredential', 'SharedTokenCacheCredential',
+  ExcludeCredentials     = @('EnvironmentCredential', 'ManagedIdentityCredential', 'SharedTokenCacheCredential',
     'VisualStudioCredential', 'VisualStudioCodeCredential', 'AzureCliCredential', 'AzurePowerShellCredential',
     'AzureDeveloperCliCredential', 'InteractiveBrowserCredential')
 } | ConvertTo-Json | Set-Content -LiteralPath $metadata -Encoding utf8NoBOM
 
+# The token is valid for minutes, so it is requested right before signing. The subject is not secret, and it is what
+# the federated credential in Entra ID must match exactly.
+$request = "$($env:ACTIONS_ID_TOKEN_REQUEST_URL)&audience=api%3A%2F%2FAzureADTokenExchange"
+$token = (Invoke-RestMethod -Uri $request -Headers @{ Authorization = "bearer $($env:ACTIONS_ID_TOKEN_REQUEST_TOKEN)" }).value
+if (-not $token) { throw 'GitHub gave no token' }
+$claims = $token.Split('.')[1].Replace('-', '+').Replace('_', '/')
+$claims = $claims.PadRight([int][Math]::Ceiling($claims.Length / 4) * 4, '=')
+$subject = ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($claims)) | ConvertFrom-Json).sub
+Write-Output "Signing in as $subject"
+$env:AZURE_FEDERATED_TOKEN_FILE = Join-Path $root 'token'
+Set-Content -LiteralPath $env:AZURE_FEDERATED_TOKEN_FILE -Value $token -NoNewline -Encoding utf8NoBOM
+
 # The certificates live for three days; the timestamp keeps the signature valid after that.
 & $signtool sign /v /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 /d 'Hortobagy Commander' `
   /dlib $dlib /dmdf $metadata $Path
-if ($LASTEXITCODE -ne 0) { throw "SignTool failed ($LASTEXITCODE)" }
+$code = $LASTEXITCODE
+Remove-Item -LiteralPath $env:AZURE_FEDERATED_TOKEN_FILE
+if ($code -ne 0) { throw "SignTool failed ($code)" }
 
 foreach ($file in $Path) {
   $sig = Get-AuthenticodeSignature -LiteralPath $file

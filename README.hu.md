@@ -63,7 +63,7 @@ A `crates/gui/assets` bitképei a Terminus Font 4.x félkövér változatából 
 A verziószám két helyen van: a `Cargo.toml` fájlban (1.0.0) és a `crates/core/src/lib.rs` `VERSION` sorában (1.0a).
 Kiadni az Actions oldalon a Release munkafolyamat Run workflow gombjával lehet, vagy a `v1.0a` címke feltöltésével.
 A GitHub ekkor lefordítja a Windows és a Mac változatot, aláírja őket, ha az [aláírás](docs/signing.md) be van állítva,
-és kiadást készít belőlük.
+és kiadást készít belőlük. Beállított aláírásnál csak a `main` ágon indított gomb működik, a címke nem.
 
 ## Licenc
 
