@@ -1,6 +1,7 @@
 //! Decompressing and looking into archives. A part of the job worker.
 use super::{exists, is_link, Ask, Res, Stop, Worker};
-use crate::platform;
+use crate::{platform, plugin};
+use crate::secret::{self, Secret};
 use crate::text::Enc;
 use std::collections::HashMap;
 use std::fs::File;
@@ -9,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
+use zip::result::ZipError;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Format {
@@ -30,9 +32,19 @@ impl Format {
             .map(|x| x.1)
     }
 
+    fn built_in(name: &str) -> bool {
+        Format::of_name(name).is_some() || name.to_lowercase().ends_with(".gz")
+    }
+
     /// Does Enter look into a file with this name?
     pub fn opens(name: &str) -> bool {
-        Format::of_name(name).is_some() || name.to_lowercase().ends_with(".gz")
+        Format::built_in(name) || plugin::opener(name).is_some()
+    }
+
+    /// The plugin that reads this archive.
+    pub(super) fn plugin(p: &Path) -> Option<Arc<plugin::Plugin>> {
+        let name = p.file_name()?.to_string_lossy();
+        if Format::built_in(&name) { None } else { plugin::opener(&name) }
     }
 
     /// Format of an existing file, by its content.
@@ -66,6 +78,14 @@ pub fn base_name(name: &str) -> &str {
         }
     }
     name
+}
+
+/// The name that a file of a server gets on this computer.
+pub fn local_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
+    if !cfg!(windows) {
+        return name.into();
+    }
+    safe_name(&name.to_string_lossy(), true).map_or("_".into(), PathBuf::into_os_string)
 }
 
 /// Turns a name from an archive into a relative path that stays below the target directory.
@@ -180,10 +200,70 @@ impl Listing {
     }
 }
 
+/// Why an archive cannot be opened.
+#[derive(Debug)]
+pub enum Fail {
+    /// The names are encrypted. `wrong`: the password at hand does not fit.
+    Password { wrong: bool },
+    Other(String),
+}
+
+impl std::fmt::Display for Fail {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Fail::Password { .. } => f.write_str("The archive needs a password"),
+            Fail::Other(s) => f.write_str(s),
+        }
+    }
+}
+
+impl From<&str> for Fail {
+    fn from(s: &str) -> Fail {
+        Fail::Other(s.into())
+    }
+}
+
+pub(super) struct Seven {
+    pub archive: sevenz_rust2::Archive,
+    pub pass: sevenz_rust2::Password,
+    /// The names are encrypted too.
+    pub hidden: bool,
+}
+
+/// Opens a 7z file with the password known for it.
+pub(super) fn open_7z(p: &Path) -> Result<Seven, Fail> {
+    use sevenz_rust2::{Archive, Error, Password};
+    let key = secret::get(p);
+    let pass = key.as_ref().map_or_else(Password::empty, |k| Password::from(k.as_str()));
+    match Archive::open(p) {
+        Ok(archive) => Ok(Seven { archive, pass, hidden: false }),
+        Err(Error::PasswordRequired | Error::MaybeBadPassword(_)) => {
+            if key.is_none() {
+                return Err(Fail::Password { wrong: false });
+            }
+            // A wrong password gives senseless bytes, so the error can be anything.
+            let archive = Archive::open_with_password(p, &pass).map_err(|_| Fail::Password { wrong: true })?;
+            Ok(Seven { archive, pass, hidden: true })
+        }
+        Err(e) => Err(Fail::Other(e.to_string())),
+    }
+}
+
+pub(super) fn is_locked(b: &sevenz_rust2::Block) -> bool {
+    b.coders.iter().any(|c| c.encoder_method_id() == sevenz_rust2::EncoderMethod::ID_AES256_SHA256)
+}
+
 /// Reads the names in an archive.
-pub fn list(p: &Path, cancel: &Arc<AtomicBool>) -> Result<Listing, String> {
-    let text = |e: &dyn std::fmt::Display| e.to_string();
+pub fn list(p: &Path, cancel: &Arc<AtomicBool>) -> Result<Listing, Fail> {
+    let text = |e: &dyn std::fmt::Display| Fail::Other(e.to_string());
     let mut l = Listing::default();
+    if let Some(pl) = Format::plugin(p) {
+        let mut s = pl.open(p, cancel.clone()).map_err(Fail::Other)?;
+        for e in pl.list(&mut s).map_err(|e| text(&e))? {
+            l.add(&e.name, e.dir, false, e.size, e.time);
+        }
+        return Ok(l);
+    }
     let format = Format::detect(p).map_err(|e| text(&e))?.ok_or(UNKNOWN)?;
     match format {
         Format::Zip => {
@@ -197,8 +277,7 @@ pub fn list(p: &Path, cancel: &Arc<AtomicBool>) -> Result<Listing, String> {
             }
         }
         Format::SevenZ => {
-            let a = sevenz_rust2::Archive::open(p).map_err(|e| text(&e))?;
-            for e in a.files.iter().filter(|e| !e.is_anti_item) {
+            for e in open_7z(p)?.archive.files.iter().filter(|e| !e.is_anti_item) {
                 l.add(e.name(), e.is_directory(), is_link_mode(seven_mode(e)), e.size, seven_time(e));
             }
         }
@@ -216,18 +295,18 @@ pub fn list(p: &Path, cancel: &Arc<AtomicBool>) -> Result<Listing, String> {
             let mut a = tar::Archive::new(BufReader::new(f));
             // Jumps over the contents.
             let r = a.entries_with_seek().and_then(|e| list_tar(e, &mut l, cancel));
-            l.damage = r.err().map(|e| text(&e));
+            l.damage = r.err().map(|e| e.to_string());
         }
         Format::TarGz => {
             let f = File::open(p).map_err(|e| text(&e))?;
             let src = Metered { inner: f, count: Arc::new(|_| ()), cancel: cancel.clone() };
             let mut a = tar::Archive::new(flate2::bufread::MultiGzDecoder::new(BufReader::new(src)));
             let r = a.entries().and_then(|e| list_tar(e, &mut l, cancel));
-            l.damage = r.err().map(|e| text(&e));
+            l.damage = r.err().map(|e| e.to_string());
         }
     }
     match l.damage.take() {
-        Some(e) if l.items.is_empty() => Err(e),
+        Some(e) if l.items.is_empty() => Err(Fail::Other(e)),
         d => Ok(Listing { damage: d, ..l }),
     }
 }
@@ -344,6 +423,56 @@ impl Worker {
         Ok(())
     }
 
+    /// Asks for the password of an archive. `None`: skipped.
+    pub(super) fn password(&mut self, archive: &Path, wrong: bool) -> Result<Option<Secret>, Stop> {
+        self.check()?;
+        if self.error == Some(false) {
+            return Ok(None);
+        }
+        match self.question(Ask::Password { path: archive.into(), wrong })? {
+            super::Answer::Yes => Ok(secret::get(archive)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Opens a 7z file, and asks for a password until its names can be read.
+    pub(super) fn open_seven(&mut self, archive: &Path) -> Result<Result<Seven, Fail>, Stop> {
+        loop {
+            match open_7z(archive) {
+                Err(Fail::Password { wrong }) if self.password(archive, wrong)?.is_some() => {}
+                r => return Ok(r),
+            }
+        }
+    }
+
+    /// Makes sure that the password opens this block. `Ok(false)`: the user has no password.
+    pub(super) fn unlock_7z(&mut self, archive: &Path, s: &mut Seven, block: usize) -> Res {
+        loop {
+            let mut wrong = false;
+            if secret::get(archive).is_some() {
+                let mut src = BufReader::new(match File::open(archive) {
+                    Ok(f) => f,
+                    // The next reading will tell the error.
+                    Err(_) => return Ok(true),
+                });
+                // There is no checksum of the password: only the unpacked data shows whether it is right.
+                let mut good = true;
+                let r = sevenz_rust2::BlockDecoder::new(1, block, &s.archive, &s.pass, &mut src).for_each_entries(&mut |_, rd| {
+                    good = io::copy(&mut rd.take(1 << 20), &mut io::sink()).is_ok();
+                    Ok(false)
+                });
+                if good && r.is_ok() {
+                    return Ok(true);
+                }
+                wrong = true;
+            }
+            match self.password(archive, wrong)? {
+                Some(k) => s.pass = sevenz_rust2::Password::from(k.as_str()),
+                None => return Ok(false),
+            }
+        }
+    }
+
     pub(super) fn counter(&self) -> Arc<dyn Fn(u64) + Send + Sync> {
         let p: Arc<Mutex<super::Progress>> = self.progress.clone();
         Arc::new(move |n| {
@@ -371,7 +500,8 @@ impl Worker {
             g.from = archive.to_string_lossy().into_owned();
             g.to = dir.to_string_lossy().into_owned();
         }
-        let format = match self.retry(archive, |_| Format::detect(archive))? {
+        let plugin = Format::plugin(archive);
+        let format = match self.retry(archive, |_| if plugin.is_some() { Ok(Some(Format::Tar)) } else { Format::detect(archive) })? {
             Some(Some(f)) => f,
             Some(None) => {
                 self.broken(archive, UNKNOWN)?;
@@ -385,6 +515,7 @@ impl Worker {
         let zone = if cfg!(windows) { std::fs::read(stream(archive)).ok() } else { None };
         let mut t = Target { archive, dir, links: vec![], dirs: vec![], zone, picks, found: 0 };
         let mut all = match format {
+            _ if plugin.is_some() => self.unpack_plugin(&mut t, &plugin.unwrap())?,
             Format::Zip => self.unzip(&mut t)?,
             Format::SevenZ => self.un7z(&mut t)?,
             _ => self.untar(&mut t, format)?,
@@ -414,6 +545,59 @@ impl Worker {
         Ok(all)
     }
 
+    fn unpack_plugin(&mut self, t: &mut Target, p: &plugin::Plugin) -> Res {
+        let opened = p.open(t.archive, self.cancel.clone()).map_err(io::Error::other);
+        let (mut s, names) = match opened.and_then(|mut s| p.list(&mut s).map(|l| (s, l))) {
+            Ok(x) => x,
+            Err(e) => {
+                self.broken(t.archive, e)?;
+                return Ok(false);
+            }
+        };
+        let names: Vec<_> = names.into_iter().enumerate().filter(|(_, e)| t.wants(&e.name)).collect();
+        {
+            let mut g = self.progress.lock().unwrap();
+            g.total += names.iter().map(|e| e.1.size).sum::<u64>();
+            g.files_total += names.iter().filter(|e| !e.1.dir).count() as u64;
+        }
+        let mut all = true;
+        for (i, e) in names {
+            let what = if e.dir { What::Dir } else { What::File };
+            let item = Item { name: e.name, what, size: e.size, time: e.time, mode: None };
+            all &= if e.dir {
+                self.extract(t, item, &mut io::empty(), true)?
+            } else {
+                match s.call("hc_extract", Some(i as u32)) {
+                    Ok(mut run) => self.extract(t, item, &mut run, true)?,
+                    Err(e) => {
+                        self.broken(t.archive, e)?;
+                        return Ok(false);
+                    }
+                }
+            };
+        }
+        Ok(all)
+    }
+
+    /// Writes what the plugin shows of a file.
+    pub(super) fn render(&mut self, file: &Path, to: &Path) -> Res {
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        let Some(p) = plugin::viewer(&name) else { return Ok(false) };
+        self.progress.lock().unwrap().from = file.to_string_lossy().into_owned();
+        let cancel = self.cancel.clone();
+        let write = || -> io::Result<()> {
+            let mut s = p.open(file, cancel).map_err(io::Error::other)?;
+            let mut run = s.call("hc_view", None).map_err(io::Error::other)?;
+            io::copy(&mut run, &mut File::create(to)?).map(drop)
+        };
+        if let Err(e) = write() {
+            let _ = std::fs::remove_file(to);
+            self.broken(file, format!("{e} ({}; Alt-F3 shows the file without a plugin)", p.name))?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     fn unzip(&mut self, t: &mut Target) -> Res {
         let z = File::open(t.archive).map_err(zip::result::ZipError::from);
         let mut z = match z.and_then(|f| zip::ZipArchive::new(BufReader::new(f))) {
@@ -437,10 +621,28 @@ impl Worker {
             if z.by_index_data(i).is_ok_and(|e| !t.wants(&zip_name(e.name_raw()))) {
                 continue;
             }
-            let mut e = match z.by_index(i) {
+            let mut key = secret::get(t.archive);
+            let r = loop {
+                let r = match &key {
+                    Some(k) => z.by_index_decrypt(i, k.as_bytes()),
+                    None => z.by_index(i),
+                };
+                let wrong = match r {
+                    Err(ZipError::InvalidPassword) => true,
+                    Err(ZipError::UnsupportedArchive(ZipError::PASSWORD_REQUIRED)) => false,
+                    r => break r.map_err(|e| e.to_string()),
+                };
+                key = self.password(t.archive, wrong)?;
+                if key.is_none() {
+                    break Err(String::new());
+                }
+            };
+            let mut e = match r {
                 Ok(e) => e,
                 Err(e) => {
-                    self.broken(t.archive, format!("Entry {}: {e}", i + 1))?;
+                    if !e.is_empty() {
+                        self.broken(t.archive, format!("Entry {}: {e}", i + 1))?;
+                    }
                     all = false;
                     continue;
                 }
@@ -469,15 +671,32 @@ impl Worker {
     }
 
     fn un7z(&mut self, t: &mut Target) -> Res {
-        use sevenz_rust2::{Archive, ArchiveEntry, BlockDecoder, Error, Password};
-        let opened = Archive::open(t.archive).and_then(|a| Ok((a, BufReader::new(File::open(t.archive)?))));
-        let (a, mut src) = match opened {
-            Ok(x) => x,
+        use sevenz_rust2::{ArchiveEntry, BlockDecoder, Error};
+        let opened = self.open_seven(t.archive)?;
+        let opened = opened.and_then(|a| Ok((a, File::open(t.archive).map_err(|e| Fail::Other(e.to_string()))?)));
+        let (mut seven, mut src) = match opened {
+            Ok((a, f)) => (a, BufReader::new(f)),
+            // The user has just refused to give it.
+            Err(Fail::Password { .. }) => return Ok(false),
             Err(e) => {
                 self.broken(t.archive, e)?;
                 return Ok(false);
             }
         };
+        let wanted = |t: &Target, e: &ArchiveEntry| !e.is_anti_item && t.wants(e.name());
+        let mut needed = vec![false; seven.archive.blocks.len()];
+        for (f, block) in seven.archive.files.iter().zip(&seven.archive.stream_map.file_block_index) {
+            if let Some(b) = block.filter(|_| wanted(t, f)) {
+                needed[b] = true;
+            }
+        }
+        let locked = (0..needed.len()).find(|b| needed[*b] && is_locked(&seven.archive.blocks[*b]));
+        if let Some(b) = locked {
+            if !self.unlock_7z(t.archive, &mut seven, b)? {
+                return Ok(false);
+            }
+        }
+        let Seven { archive: a, pass, .. } = seven;
         {
             let mut g = self.progress.lock().unwrap();
             for f in a.files.iter().filter(|f| t.wants(f.name())) {
@@ -486,13 +705,6 @@ impl Worker {
             }
         }
         let (mut all, mut stopped) = (true, false);
-        let wanted = |t: &Target, e: &ArchiveEntry| !e.is_anti_item && t.wants(e.name());
-        let mut needed = vec![false; a.blocks.len()];
-        for (f, block) in a.files.iter().zip(&a.stream_map.file_block_index) {
-            if let Some(b) = block.filter(|_| wanted(t, f)) {
-                needed[b] = true;
-            }
-        }
         // Returns false when the job was stopped.
         let mut each = |e: &ArchiveEntry, rd: &mut dyn Read| -> Result<bool, Error> {
             if !wanted(t, e) {
@@ -527,7 +739,6 @@ impl Worker {
             }
         };
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
-        let pass = Password::empty();
         let mut go = || -> Result<(), Error> {
             // Files packed together must be decoded together; the other blocks are jumped over.
             for (i, _) in needed.iter().enumerate().filter(|b| *b.1) {

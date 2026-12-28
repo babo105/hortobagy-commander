@@ -1,4 +1,4 @@
-//! Settings, the user menu (nc.mnu) and the extension file (nc.ext).
+//! Settings, the user menu (hc.mnu) and the extension file (hc.ext).
 use crate::panel::{Mode, Sort};
 use crate::platform;
 use std::collections::BTreeMap;
@@ -11,12 +11,16 @@ pub struct Config {
     pub clock: bool,
     pub ins_down: bool,
     pub auto_save: bool,
+    /// F8 offers the trash first.
+    pub trash: bool,
     /// Command used instead of the built-in editor, e.g. `code`.
     pub editor: String,
     pub viewer: String,
     pub mode: [Mode; 2],
     pub sort: [Sort; 2],
     pub dir: [Option<PathBuf>; 2],
+    /// Servers used lately, the last one first.
+    pub hosts: Vec<String>,
     pub active: usize,
 }
 
@@ -53,11 +57,13 @@ impl Config {
             clock: flag("clock", true),
             ins_down: flag("ins_moves_down", true),
             auto_save: flag("auto_save", true),
+            trash: flag("delete_to_trash", true),
             editor: text("editor"),
             viewer: text("viewer"),
             mode: [mode("left_mode"), mode("right_mode")],
             sort: [sort("left_sort"), sort("right_sort")],
             dir: [dir("left_dir"), dir("right_dir")],
+            hosts: text("servers").split_whitespace().map(String::from).collect(),
             active: (m.get("active") == Some(&"right")) as usize,
         }
     }
@@ -65,15 +71,16 @@ impl Config {
         let b = |v: bool| if v { "1" } else { "0" };
         let d = |i: usize| self.dir[i].as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         format!(
-            "show_hidden={}\nalign_extensions={}\nkey_bar={}\nclock={}\nins_moves_down={}\nauto_save={}\n\
+            "show_hidden={}\nalign_extensions={}\nkey_bar={}\nclock={}\nins_moves_down={}\nauto_save={}\ndelete_to_trash={}\n\
              editor={}\nviewer={}\nleft_mode={}\nright_mode={}\nleft_sort={}\nright_sort={}\n\
-             left_dir={}\nright_dir={}\nactive={}\n",
+             left_dir={}\nright_dir={}\nservers={}\nactive={}\n",
             b(self.hidden),
             b(self.align_ext),
             b(self.key_bar),
             b(self.clock),
             b(self.ins_down),
             b(self.auto_save),
+            b(self.trash),
             self.editor,
             self.viewer,
             name_of(&MODES, self.mode[0]),
@@ -82,6 +89,7 @@ impl Config {
             name_of(&SORTS, self.sort[1]),
             d(0),
             d(1),
+            self.hosts.join(" "),
             if self.active == 1 { "right" } else { "left" },
         )
     }
@@ -96,6 +104,14 @@ pub struct UserItem {
     pub hot: String,
     pub title: String,
     pub commands: Vec<String>,
+}
+
+pub const MENU: [&str; 2] = ["hc.mnu", "nc.mnu"];
+pub const EXT: [&str; 2] = ["hc.ext", "nc.ext"];
+
+/// The text of a menu or extension file. The file of the original is read if there is none of our own.
+pub fn read(dir: &Path, names: [&str; 2]) -> Option<String> {
+    names.iter().find_map(|n| std::fs::read(dir.join(n)).ok()).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
 /// Menu format of the original: `F2: Title` or `X: Title` at the line start, indented commands below.
@@ -176,7 +192,7 @@ pub const MENU_TEMPLATE: &str = "\
 '   !.!  file under the cursor      !   its name without extension
 '   !:   drive      !\\  directory   !@  file with the list of selected files
 '   !!   an exclamation mark
-' A file named nc.mnu in the current directory is used instead of this one.
+' A file named hc.mnu in the current directory is used instead of this one.
 
 ";
 #[cfg(windows)]
@@ -214,6 +230,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn old_menu_files_still_work() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(read(d.path(), MENU), None);
+        std::fs::write(d.path().join("nc.mnu"), "old").unwrap();
+        assert_eq!(read(d.path(), MENU).unwrap(), "old");
+        std::fs::write(d.path().join("hc.mnu"), "new").unwrap();
+        assert_eq!(read(d.path(), MENU).unwrap(), "new");
+    }
+
+    #[test]
     fn config_round_trip() {
         let mut c = Config::parse("");
         assert!(c.hidden && c.mode[0] == Mode::Brief);
@@ -222,7 +248,9 @@ mod tests {
         c.sort[0] = Sort::Time;
         c.dir[1] = Some("/a = b".into());
         c.active = 1;
+        c.hosts = vec!["a@b:22".into(), "c".into()];
         assert_eq!(Config::parse(&c.format()).format(), c.format());
+        assert_eq!(Config::parse(&c.format()).hosts, c.hosts);
         assert_eq!(Config::parse(&c.format()).dir[1], Some("/a = b".into()));
     }
 

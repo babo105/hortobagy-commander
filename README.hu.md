@@ -25,6 +25,7 @@ Macen a `scripts/build-mac.sh` univerzális (Intel és Apple Silicon) programoka
 | `crates/core` | Panelek, fájlműveletek, nézőke, szerkesztő, menük. Minden billentyűt kezel, és egy karaktercellás képernyőt rajzol. |
 | `crates/tui` | A képernyő kirajzolása terminálra (crossterm). |
 | `crates/gui` | A képernyő kirajzolása ablakba (winit, softbuffer). |
+| `plugins` | Példa bővítmények és a hozzájuk való Rust könyvtár; a `scripts/build-plugins.sh` fordítja őket. |
 
 A parancsok pszeudoterminálban futnak (Windowson ConPTY), a kimenetük a panelek mögötti képernyőn marad: Ctrl-O.
 
@@ -34,25 +35,39 @@ F1 mutatja az összes billentyűt. Amit érdemes tudni:
 
 - Ahol nincsenek funkcióbillentyűk: `Esc 1` ... `Esc 0` = F1 ... F10, `Esc betű` = Alt-betű.
 - Macen az ablakos változatban a bal Option az Alt; a jobb Option a kiosztás karaktereit írja.
-- Beállítások, felhasználói menü (`nc.mnu`) és kiterjesztések (`nc.ext`): Windowson `%APPDATA%\Hortobagy Commander`,
-  Macen `~/Library/Application Support/Hortobagy Commander`. Az `nc.mnu` és az `nc.ext` az F9 Commands menüből szerkeszthető.
+- Beállítások, felhasználói menü (`hc.mnu`) és kiterjesztések (`hc.ext`): Windowson `%APPDATA%\Hortobagy Commander`,
+  Macen `~/Library/Application Support/Hortobagy Commander`. Az `hc.mnu` és az `hc.ext` az F9 Commands menüből szerkeszthető.
+  A régi `nc.mnu` és `nc.ext` nevű fájlt is elolvassa.
 - Az `hc.ini` `editor=` és `viewer=` sorában külső program adható meg, például `editor=code`.
 - Archívumok: Enterre a panel az archívum belsejét mutatja (zip, 7z, tar, tar.gz, gz), F5 kimásol belőle, F3 megnéz.
   Más nevű archívumba (például docx) Ctrl-PgDn lép be. Belül F4 szerkeszt, F5 és F6 a másik panelből be is másol, F6 átnevez, F7 könyvtárat készít, F8 töröl.
   Módosításkor új archívum készül, és csak a végén lép a régi helyére; a változatlan fájlokat nem tömöríti újra
   (7z-ben a törölttel egy blokkban lévőket igen).
-  Az `nc.ext` szabályai elsőbbséget kapnak: ott a zip külső programhoz is köthető.
+  Az `hc.ext` szabályai elsőbbséget kapnak: ott a zip külső programhoz is köthető.
 - Tömörítés: Alt-F5 (zip, 7z, tar.gz, tar; a típust a név végződése adja). Kibontás: Alt-F6 (ezek és az önálló gz).
   A tömörítés minden processzormagot használ.
-  Jelszóval védett archívumot és rar fájlt nem kezel.
+  A zip és a 7z jelszóval is védhető (AES-256). A jelszót akkor kéri, amikor kell, és elfelejti, ha már egyik panel sem
+  mutatja az archívumot. Rar fájlt és archívumon belüli archívumot nem kezel.
+- SFTP: Ctrl-F9 vagy a meghajtók menüje (Alt-F1, Alt-F2). A cím `felhasználó@gép:port/útvonal`, vagy egy név a
+  `~/.ssh/config` fájlból. Az ott megadott kulcsokat, az ssh-agentet (Windowson a Pageantot is) használja, végül jelszót kér.
+  Az ismeretlen szerver ujjlenyomatát megmutatja, az elfogadottat a `~/.ssh/known_hosts` fájlba írja; ha egy szerver
+  kulcsa megváltozott, nem csatlakozik. A jelszó csak a memóriában marad. `ProxyJump` és `ProxyCommand` nincs.
+  A szerveren lévő archívumot előbb át kell másolni.
+- Szinkronizálás: Ctrl-F8 összeveti a két panel könyvtárát (idő vagy tartalom szerint, szerverrel is), és minden fájlnál
+  megmutatja az irányt. A nyilakkal lehet változtatni, a szóköz kihagy, Enter indít.
+- Files menü: attribútumok és idő. Commands menü: darabolás, egyesítés, ellenőrzőösszegek készítése és ellenőrzése
+  (SHA-256, SHA-512, SHA-1, MD5, CRC32, BLAKE3).
+- [Bővítmények](docs/plugins.md) (WebAssembly): újabb archívumokat nyitnak meg és újabb fájlokat mutatnak. Elzárva futnak,
+  csak annak az egy fájlnak a bájtjait látják, amelyikre meghívták őket. A letölthető csomag `plugins` könyvtárában két példa van
+  (Doom WAD, dBASE); a `.wasm` fájlokat abba a könyvtárba kell másolni, amelyet a Commands, Plugins mutat.
 - Az Alt, a Ctrl és a Shift nyomva tartására az alsó sor az F1-F10 akkori jelentését mutatja
   (Linuxon csak az ablakos változatban).
-- A törlés végleges, nem a Lomtárba kerül, mint az eredetiben.
+- F8 a Lomtárba töröl, Shift-F8 véglegesen. Az Options menüben felcserélhető.
+  Szerveren és archívumban a törlés mindig végleges.
 
 ## Ami az eredetiből még hiányzik
 
-Könyvtárak szinkronizálása, fájlattribútumok, darabolás és egyesítés,
-az egész lemez előre beolvasott könyvtárfája.
+Az egész lemez előre beolvasott könyvtárfája.
 
 ## Betűkészlet
 
@@ -60,9 +75,10 @@ A `crates/gui/assets` bitképei a Terminus Font 4.x félkövér változatából 
 
 ## Kiadás
 
-A verziószám két helyen van: a `Cargo.toml` fájlban (1.0.0) és a `crates/core/src/lib.rs` `VERSION` sorában (1.0a).
-Kiadni az Actions oldalon a Release munkafolyamat Run workflow gombjával lehet, vagy a `v1.0a` címke feltöltésével.
-A GitHub ekkor lefordítja a Windows és a Mac változatot, és kiadást készít belőlük.
+A verziószám két helyen van: a `Cargo.toml` fájlban (1.0.1) és a `crates/core/src/lib.rs` `VERSION` sorában (1.0b).
+Kiadni az Actions oldalon a Release munkafolyamat Run workflow gombjával lehet, vagy a `v1.0b` címke feltöltésével.
+A GitHub ekkor lefordítja a Windows és a Mac változatot, aláírja őket, ha az [aláírás](docs/signing.md) be van állítva,
+és kiadást készít belőlük. Beállított aláírásnál csak a `main` ágon indított gomb működik, a címke nem.
 
 ## Licenc
 

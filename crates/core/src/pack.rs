@@ -6,9 +6,11 @@ use super::archive::{Format, Metered};
 use super::{exists, Res, Stop, Worker};
 use crate::platform;
 use crate::pool::{cores, Pool};
-use crate::zipout::ZipOut;
+use crate::secret::Secret;
+use crate::zipout::{Lock, ZipOut};
 use flate2::{Compress, Compression, FlushCompress};
-use sevenz_rust2::{encoder_options::Lzma2Options, ArchiveEntry, ArchiveWriter, PreparedBlock, SourceReader};
+use sevenz_rust2::encoder_options::{AesEncoderOptions, Lzma2Options};
+use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, PreparedBlock, SourceReader};
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
@@ -21,6 +23,24 @@ use std::time::SystemTime;
 const PIECE: u64 = 1 << 20;
 /// Small files go together into blocks of at most this size in a 7z archive; larger ones have their own.
 pub(super) const BLOCK: u64 = 16 << 20;
+
+/// A password for new files. The key of a 7z archive is slow to make, so it is made only once.
+#[derive(Clone)]
+pub(super) struct Key {
+    text: Secret,
+    aes: AesEncoderOptions,
+}
+
+impl Key {
+    pub fn new(text: Secret) -> Key {
+        Key { aes: AesEncoderOptions::new(text.as_str().into()), text }
+    }
+}
+
+/// Compression, and encryption if there is a key.
+pub(super) fn seven_methods(key: &Option<Key>, lzma: Lzma2Options) -> Vec<EncoderConfiguration> {
+    key.iter().map(|k| k.aes.clone().into()).chain([lzma.into()]).collect()
+}
 
 pub(super) struct Node {
     pub path: PathBuf,
@@ -67,6 +87,7 @@ struct Part {
     len: u64,
     last: bool,
     deflate: bool,
+    key: Option<Secret>,
 }
 
 struct Piece {
@@ -75,6 +96,8 @@ struct Piece {
     crc: u32,
     data: Vec<u8>,
     deflated: bool,
+    /// Only in the first piece. Making it is slow, which is why it is made here.
+    lock: Option<Lock>,
 }
 
 impl Part {
@@ -88,14 +111,15 @@ impl Part {
             f.take(self.len).read_to_end(&mut raw)?;
         }
         let (len, crc) = (raw.len() as u64, crc32fast::hash(&raw));
+        let lock = self.key.as_ref().filter(|_| self.from == 0).map(|k| Lock::new(k.as_bytes())).transpose()?;
         if self.deflate && len > 0 || self.from > 0 && self.deflate {
             let data = deflate(&raw, self.last)?;
             // A small file that does not get smaller is stored as it is.
             if data.len() < raw.len() || !self.last || self.from > 0 {
-                return Ok(Piece { len, crc, data, deflated: true });
+                return Ok(Piece { len, crc, data, deflated: true, lock });
             }
         }
-        Ok(Piece { len, crc, data: raw, deflated: false })
+        Ok(Piece { len, crc, data: raw, deflated: false, lock })
     }
 }
 
@@ -107,7 +131,7 @@ struct Feed {
 }
 
 impl Feed {
-    fn new(nodes: &[Node], deflate: bool) -> Feed {
+    fn new(nodes: &[Node], deflate: bool, key: Option<Secret>) -> Feed {
         let files: Vec<(Arc<Path>, u64, usize)> = nodes
             .iter()
             .enumerate()
@@ -115,10 +139,11 @@ impl Feed {
             .map(|(i, n)| (n.path.as_path().into(), n.meta.len(), i))
             .collect();
         let todo = files.into_iter().flat_map(move |(path, size, node)| {
+            let key = key.clone();
             (0..size.div_ceil(PIECE).max(1)).map(move |i| {
                 let from = i * PIECE;
                 let len = (size - from).min(PIECE);
-                Part { node, path: path.clone(), from, len, last: from + len == size, deflate }
+                Part { node, path: path.clone(), from, len, last: from + len == size, deflate, key: key.clone() }
             })
         });
         // Opening many small files is mostly waiting, so a few more threads than cores help there.
@@ -303,6 +328,10 @@ impl Worker {
         let Some(format) = dst.file_name().and_then(|n| Format::of_name(&n.to_string_lossy())) else {
             return self.refuse(dst, "Unknown archive type");
         };
+        if self.key.is_some() && !matches!(format, Format::Zip | Format::SevenZ) {
+            self.broken(dst, "Only zip and 7z archives can have a password")?;
+            return Ok(false);
+        }
         if let Some(parent) = dst.parent() {
             if !parent.exists() && self.retry(parent, |_| std::fs::create_dir_all(parent))?.is_none() {
                 return Ok(false);
@@ -412,7 +441,7 @@ impl Worker {
 
     pub(super) fn write_zip(&mut self, nodes: &[Node], f: File) -> Result<io::Result<bool>, Stop> {
         let mut z = ZipOut::new(BufWriter::with_capacity(1 << 20, f));
-        let mut feed = Feed::new(nodes, true);
+        let mut feed = Feed::new(nodes, true, self.key.as_ref().map(|k| k.text.clone()));
         let mut whole = true;
         for (i, n) in nodes.iter().enumerate() {
             self.check()?;
@@ -423,7 +452,10 @@ impl Worker {
                 z.dir(&n.name, n.mode(), time)
             } else if kind.is_symlink() {
                 match self.retry(&n.path, |_| std::fs::read_link(&n.path))? {
-                    Some(t) => z.link(&n.name, &t.to_string_lossy(), time),
+                    Some(t) => {
+                        let lock = self.key.as_ref().map(|k| Lock::new(k.text.as_bytes())).transpose();
+                        lock.and_then(|l| z.link(&n.name, &t.to_string_lossy(), time, l.as_ref()))
+                    }
                     None => {
                         whole = false;
                         continue;
@@ -436,14 +468,14 @@ impl Worker {
                 };
                 let mut short = p.len < part.len;
                 if part.last {
-                    let r = z.file(&n.name, n.mode(), time, p.deflated, p.crc, p.len, &p.data);
+                    let r = z.file(&n.name, n.mode(), time, p.deflated, p.crc, p.len, &p.data, p.lock.as_ref());
                     if short {
                         self.became_shorter(n)?;
                         whole = false;
                     }
                     r
                 } else {
-                    let mut r = z.start(&n.name, n.mode(), time, n.meta.len());
+                    let mut r = z.start(&n.name, n.mode(), time, n.meta.len(), p.lock.as_ref());
                     while r.is_ok() {
                         r = z.add(p.crc, p.len, &p.data);
                         if part.last || r.is_err() {
@@ -490,7 +522,7 @@ impl Worker {
         nodes: &[Node],
         t: &mut tar::Builder<Box<dyn Done>>,
     ) -> Result<io::Result<bool>, Stop> {
-        let mut feed = Feed::new(nodes, false);
+        let mut feed = Feed::new(nodes, false, None);
         let mut whole = true;
         for (i, n) in nodes.iter().enumerate() {
             self.check()?;
@@ -538,6 +570,8 @@ impl Worker {
             Ok(o) => o,
             Err(e) => return Ok(Err(io::Error::other(e))),
         };
+        // The names in the archive are encrypted too.
+        out.set_content_methods(seven_methods(&self.key, Lzma2Options::from_level(6)));
         match self.add_to_7z(nodes, &mut out)? {
             Ok(whole) => Ok(out.finish().and_then(|f| f.sync_all()).map(|()| whole)),
             e => Ok(e),
@@ -552,7 +586,8 @@ impl Worker {
         // Each thread needs about 100 MB for its dictionary.
         let threads = cores().min(16);
         let (count, cancel) = (self.counter_all(), self.cancel.clone());
-        let mut pool = Pool::new(threads, move |list: Small| seven_block(list, &count, &cancel));
+        let methods = Arc::new(seven_methods(&self.key, Lzma2Options::from_level(6)));
+        let mut pool = Pool::new(threads, move |list: Small| seven_block(list, methods.clone(), &count, &cancel));
         let mut steps = seven_steps(nodes, threads).into_iter().peekable();
         let mut sent = VecDeque::new();
         let mut whole = true;
@@ -626,10 +661,10 @@ impl Worker {
             });
         }
         if big(n) {
-            out.set_content_methods(vec![Lzma2Options::from_level_mt(6, threads as u32, BLOCK).into()]);
+            out.set_content_methods(seven_methods(&self.key, Lzma2Options::from_level_mt(6, threads as u32, BLOCK)));
         }
         let r = out.push_archive_entry(seven_entry(n), src.as_mut()).map(drop);
-        out.set_content_methods(vec![Lzma2Options::from_level(6).into()]);
+        out.set_content_methods(seven_methods(&self.key, Lzma2Options::from_level(6)));
         if src.is_some_and(|s| s.inner.limit() > 0) && r.is_ok() {
             self.became_shorter(n)?;
             whole = false;
@@ -677,6 +712,7 @@ fn seven_steps(nodes: &[Node], threads: usize) -> Vec<Step> {
 
 fn seven_block(
     list: Small,
+    methods: Arc<Vec<EncoderConfiguration>>,
     count: &Arc<dyn Fn(u64) + Send + Sync>,
     cancel: &Arc<std::sync::atomic::AtomicBool>,
 ) -> SevenDone {
@@ -700,7 +736,6 @@ fn seven_block(
     if entries.is_empty() {
         return (Ok(None), done, failed);
     }
-    let methods = Arc::new(vec![Lzma2Options::from_level(6).into()]);
     (sevenz_rust2::prepare_block(methods, entries, readers).map(Some), done, failed)
 }
 

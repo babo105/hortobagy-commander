@@ -52,6 +52,12 @@ impl T {
     fn has(&self, p: &str) -> bool {
         self.d.path().join(p).exists()
     }
+    /// Moves the cursor to a name.
+    fn goto(&mut self, n: &str) -> &mut T {
+        self.a.cur().goto(&n.into());
+        assert_eq!(self.on(), n);
+        self
+    }
     fn on(&self) -> String {
         self.a.panels[self.a.active].current().unwrap().name.clone()
     }
@@ -111,11 +117,11 @@ fn renames_makes_and_deletes() {
     t.k(K::F(7)).typed("új könyvtár").k(K::Enter);
     assert_eq!(t.on(), "új könyvtár");
     fs::write(t.d.path().join("l/új könyvtár/f"), "").unwrap();
-    t.k(K::F(8)).k(K::Enter);
+    t.key(Key::shift(K::F(8))).k(K::Enter);
     assert!(t.screen().contains("NOT empty"));
     t.k(K::Esc);
     assert!(t.has("l/új könyvtár/f"));
-    t.k(K::F(8)).k(K::Enter).k(K::Enter);
+    t.key(Key::shift(K::F(8))).k(K::Enter).k(K::Enter);
     assert!(!t.has("l/új könyvtár"));
 }
 
@@ -397,7 +403,7 @@ fn changes_archives_from_inside() {
         // Delete a directory: asks twice, as outside.
         t.k(K::Tab).key(Key::ctrl(K::PgUp));
         t.a.panels[0].goto(&"docs".into());
-        t.k(K::F(8)).k(K::Enter);
+        t.key(Key::shift(K::F(8))).k(K::Enter);
         assert!(t.screen().contains("NOT empty"), "{name}");
         t.k(K::Enter);
         let names: Vec<String> = t.a.panels[0].all.iter().map(|e| e.name.clone()).collect();
@@ -426,7 +432,7 @@ fn new_file_and_blocked_commands_in_archives() {
     fs::write(t.d.path().join("l/x.zip"), "elromlott").unwrap();
     t.k(K::F(10)).k(K::Enter);
     let s = t.screen();
-    assert!(s.contains("edited file is here"), "{s}");
+    assert!(s.contains("Your edited file"), "{s}");
     let dir = fs::read_dir(std::env::temp_dir()).unwrap().flatten().find(|e| {
         e.file_name().to_string_lossy().starts_with(&format!(".hc-{}-", std::process::id())) && e.path().join("jegyzet.txt").exists()
     });
@@ -458,4 +464,450 @@ fn leaves_an_archive_that_changed() {
     let r = t.d.path().join("r");
     t.a.run(&format!("cd {}", r.display()));
     assert!(t.a.panels[0].arc.is_none() && t.a.cwd().ends_with("r"), "{}", t.screen());
+}
+
+#[test]
+fn deletes_to_the_trash() {
+    let mut t = start();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    std::env::set_var("XDG_DATA_HOME", std::env::temp_dir().join("hc-test-data"));
+    t.key(Key::alt(K::Char('a'))).k(K::Esc).k(K::F(8));
+    assert!(t.screen().contains(&format!("[x] Move to the {}", platform::TRASH)));
+    t.k(K::Enter);
+    assert!(!t.has("l/alma.txt") && t.has("l/beta.rs"));
+}
+
+#[test]
+fn attributes_split_and_checksums() {
+    let mut t = start();
+    t.key(Key::alt(K::Char('a'))).k(K::Esc);
+    t.a.exec(Cmd::Attrs);
+    assert!(t.screen().contains("Attributes of \"alma.txt\""));
+    // Down past the check boxes to the time.
+    for _ in platform::ATTRS {
+        t.k(K::Down);
+    }
+    t.typed("2001-02-03 04:05:06").k(K::Enter);
+    let m = fs::metadata(t.d.path().join("l/alma.txt")).unwrap().modified().unwrap();
+    assert_eq!(chrono::DateTime::<chrono::Local>::from(m).format(TIME).to_string(), "2001-02-03 04:05:06");
+    t.a.exec(Cmd::Split);
+    t.typed("2").k(K::Enter);
+    assert!(t.has("r/alma.txt.003") && t.has("r/alma.txt.crc"));
+    t.k(K::Tab).key(Key::alt(K::Char('a'))).k(K::Esc);
+    t.a.exec(Cmd::Join);
+    t.typed("ujra").k(K::Enter);
+    assert!(t.screen().contains("The checksum is right"));
+    t.k(K::Enter);
+    assert_eq!(fs::read_to_string(t.d.path().join("r/ujra")).unwrap(), "piros");
+    t.a.exec(Cmd::Sums);
+    t.typed("x.b3").k(K::Enter).key(Key::alt(K::Char('x'))).k(K::Esc);
+    t.a.exec(Cmd::Verify);
+    t.settle();
+    assert!(t.screen().contains("files are intact"), "{}", t.screen());
+}
+
+/// Runs the original 7-Zip where it is installed, as a second opinion on the files.
+fn seven_zip(args: &[&str], dir: &Path) -> Option<bool> {
+    let o = std::process::Command::new("7z").args(args).current_dir(dir).stdin(std::process::Stdio::null()).output().ok()?;
+    if !o.status.success() {
+        eprintln!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    }
+    Some(o.status.success())
+}
+
+#[test]
+fn archives_with_a_password() {
+    for name in ["x.zip", "x.7z"] {
+        let mut t = start();
+        let l = t.d.path().join("l");
+        fs::write(l.join("docs/nagy.bin"), "őszibarack ".repeat(400_000)).unwrap();
+        t.k(K::Char('+')).typed("*").k(K::Enter).k(K::Down).k(K::Ins).key(Key::alt(K::F(5)));
+        t.key(Key::ctrl(K::Char('y'))).typed(name).k(K::Tab).typed("titok").k(K::Tab).typed("más");
+        assert!(!t.screen().contains("titok") && t.screen().contains("*****"), "{}", t.screen());
+        t.k(K::Enter);
+        assert!(t.screen().contains("not the same"), "{}", t.screen());
+        t.k(K::Enter);
+        t.key(Key::alt(K::F(5))).key(Key::ctrl(K::Char('y'))).typed(name);
+        t.k(K::Tab).typed("titok").k(K::Tab).typed("titok").k(K::Enter);
+        assert!(t.a.modals.is_empty() && t.has(&format!("l/{name}")), "{}", t.screen());
+        assert!(secret::get(&l.join(name)).is_none());
+        assert!(seven_zip(&["t", "-ptitok", name], &l).unwrap_or(true));
+        assert!(!seven_zip(&["t", "-prossz", name], &l).unwrap_or(false));
+
+        let ask = "Password of the archive";
+        assert!(t.a.panels[0].goto(&name.into()));
+        t.k(K::Enter);
+        if name == "x.7z" {
+            // Even the names need it.
+            assert!(t.screen().contains(ask), "{}", t.screen());
+            t.typed("rossz").k(K::Enter);
+            assert!(t.screen().contains("This password is wrong"), "{}", t.screen());
+            t.typed("titok").k(K::Enter);
+        }
+        assert!(t.a.panels[0].arc.is_some(), "{}", t.screen());
+        t.a.panels[0].goto(&"docs".into());
+        t.k(K::F(5)).k(K::Enter);
+        if name == "x.zip" {
+            assert!(t.screen().contains(ask), "{}", t.screen());
+            t.typed("rossz").k(K::Enter);
+            assert!(t.screen().contains("This password is wrong"), "{}", t.screen());
+            t.typed("titok").k(K::Enter);
+        }
+        assert!(t.a.modals.is_empty(), "{}", t.screen());
+        assert!(fs::read(t.d.path().join("r/docs/nagy.bin")).unwrap() == "őszibarack ".repeat(400_000).as_bytes());
+
+        // What is added gets the same password, and the rest keeps it.
+        fs::write(t.d.path().join("r/uj.txt"), "új szöveg").unwrap();
+        t.k(K::Tab).key(Key::ctrl(K::Char('r')));
+        t.a.panels[1].goto(&"uj.txt".into());
+        t.k(K::F(5)).k(K::Enter);
+        assert!(t.a.panels[0].all.iter().any(|e| e.name == "uj.txt"), "{}", t.screen());
+        t.k(K::Tab);
+        t.a.panels[0].goto(&"alma.txt".into());
+        t.key(Key::shift(K::F(8))).k(K::Enter);
+        assert!(!t.a.panels[0].all.iter().any(|e| e.name == "alma.txt"), "{}", t.screen());
+        assert!(seven_zip(&["t", "-ptitok", name], &l).unwrap_or(true));
+        assert!(!seven_zip(&["t", "-prossz", name, "uj.txt"], &l).unwrap_or(false));
+
+        // Leaving the archive forgets the password.
+        t.k(K::Home).k(K::Enter);
+        t.a.tick();
+        assert!(t.a.panels[0].arc.is_none() && secret::get(&l.join(name)).is_none());
+        // Without the password nothing is unpacked, and there is no other question.
+        fs::remove_dir_all(t.d.path().join("r/docs")).unwrap();
+        t.key(Key::alt(K::F(6))).k(K::Enter);
+        assert!(t.screen().contains(ask), "{}", t.screen());
+        t.k(K::Esc);
+        assert!(t.a.modals.is_empty() && !t.has("r/docs/nagy.bin"), "{}", t.screen());
+    }
+}
+
+/// Archives of the original program, with each kind of encryption.
+#[test]
+fn reads_archives_of_7_zip() {
+    for (name, args) in [
+        ("aes.zip", vec!["-mem=AES256"]),
+        ("old.zip", vec!["-mem=ZipCrypto"]),
+        ("clear.7z", vec![]),
+        ("hidden.7z", vec!["-mhe=on"]),
+    ] {
+        let mut t = start();
+        let l = t.d.path().join("l");
+        let args = [&["a", "-ptitok"], &args[..], &[name, "alma.txt", "beta.rs"]].concat();
+        if seven_zip(&args, &l) != Some(true) {
+            return;
+        }
+        t.key(Key::ctrl(K::Char('r')));
+        t.a.panels[0].goto(&name.into());
+        t.key(Key::alt(K::F(6))).k(K::Enter).typed("titok").k(K::Enter);
+        assert!(t.a.modals.is_empty(), "{name} {}", t.screen());
+        assert_eq!(fs::read_to_string(t.d.path().join("r/alma.txt")).unwrap(), "piros", "{name}");
+        // Adding to it keeps the encryption, too.
+        t.k(K::Enter);
+        if name == "hidden.7z" {
+            t.typed("titok").k(K::Enter);
+        }
+        fs::write(t.d.path().join("r/uj.txt"), "új").unwrap();
+        t.k(K::Tab).key(Key::ctrl(K::Char('r')));
+        t.a.panels[1].goto(&"uj.txt".into());
+        t.k(K::F(5)).k(K::Enter);
+        if name != "hidden.7z" {
+            t.typed("titok").k(K::Enter);
+        }
+        assert!(t.a.modals.is_empty(), "{name} {}", t.screen());
+        assert_eq!(seven_zip(&["t", "-ptitok", name], &l), Some(true), "{name}");
+        assert_eq!(seven_zip(&["t", "-prossz", name, "uj.txt"], &l), Some(false), "{name}");
+        // Names are hidden only if they were.
+        let open = seven_zip(&["l", "-prossz", name], &l);
+        assert_eq!(open, Some(name != "hidden.7z"), "{name}");
+    }
+}
+
+/// Logs in on the left panel to a server that shows `far`.
+fn on_server(asks: bool) -> (T, crate::sftp_server::Server) {
+    let mut t = start();
+    std::env::set_var("HC_SSH", std::env::temp_dir().join(format!("hc-test-ssh-{}", std::process::id())));
+    std::env::remove_var("SSH_AUTH_SOCK");
+    let far = t.d.path().join("far");
+    fs::create_dir_all(far.join("home/kint")).unwrap();
+    fs::write(far.join("home/kint/mély.txt"), "mélyen").unwrap();
+    fs::write(far.join("home/távoli.txt"), "messziről").unwrap();
+    let s = crate::sftp_server::start(&far, asks);
+    t.key(Key::ctrl(K::F(9)));
+    if matches!(t.a.modals.last(), Some(Modal::List(..))) {
+        t.k(K::End).k(K::Enter);
+    }
+    t.typed(&format!("joe@localhost:{}", s.port)).k(K::Enter);
+    assert!(t.screen().contains("SHA256:"), "{}", t.screen());
+    t.typed("y");
+    (t, s)
+}
+
+#[test]
+fn works_on_a_server() {
+    let (mut t, s) = on_server(false);
+    assert!(t.screen().contains("Password of joe"), "{}", t.screen());
+    t.typed("rossz").k(K::Enter);
+    assert!(t.screen().contains("did not accept"), "{}", t.screen());
+    t.typed("titok").k(K::Enter);
+    let names = |t: &T, i: usize| t.a.panels[i].all.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&t, 0), ["..", "kint", "távoli.txt"], "{}", t.screen());
+    let base = format!("sftp://joe@localhost:{}", s.port);
+    assert_eq!(t.a.base().to_str().unwrap(), format!("{base}/home"));
+    assert_eq!(t.a.cfg.hosts[0], format!("joe@localhost:{}", s.port));
+
+    // Down and up; the cursor comes back.
+    t.k(K::Down).k(K::Enter);
+    assert_eq!(names(&t, 0), ["..", "mély.txt"]);
+    t.k(K::Enter);
+    assert_eq!(t.on(), "kint");
+    // A directory comes here, with its content and time.
+    t.k(K::F(5)).k(K::Enter);
+    assert_eq!(fs::read_to_string(t.d.path().join("r/kint/mély.txt")).unwrap(), "mélyen", "{}", t.screen());
+    let time = |p: &str| {
+        let m = fs::metadata(t.d.path().join(p)).unwrap().modified().unwrap();
+        m.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+    };
+    assert_eq!(time("r/kint/mély.txt"), time("far/home/kint/mély.txt"));
+
+    // A big one goes there, over a name that is taken.
+    let big: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    fs::write(t.d.path().join("r/távoli.txt"), &big).unwrap();
+    t.k(K::Tab).key(Key::ctrl(K::Char('r')));
+    t.a.panels[1].goto(&"távoli.txt".into());
+    t.k(K::F(5)).k(K::Enter);
+    assert!(t.screen().contains("The following file exists"), "{}", t.screen());
+    t.typed("o");
+    assert!(fs::read(t.d.path().join("far/home/távoli.txt")).unwrap() == big, "{}", t.screen());
+    assert!(t.a.panels[0].all.iter().any(|e| e.size == 3_000_000));
+    // Moving there takes the source away.
+    t.a.panels[1].goto(&"kint".into());
+    t.k(K::F(6)).key(Key::ctrl(K::Char('y'))).typed(&format!("{base}/home/új/ág")).k(K::Enter);
+    assert!(t.has("far/home/új/ág/mély.txt") && !t.has("r/kint"), "{}", t.screen());
+
+    // On the server: rename, new directory, edit, view, delete.
+    t.k(K::Tab);
+    t.a.panels[0].goto(&"távoli.txt".into());
+    t.key(Key::shift(K::F(6))).typed("kicsi.txt").k(K::Enter);
+    assert!(t.has("far/home/kicsi.txt") && !t.has("far/home/távoli.txt"), "{}", t.screen());
+    assert_eq!(t.on(), "kicsi.txt");
+    t.k(K::F(7)).typed("mappa").k(K::Enter);
+    assert!(t.has("far/home/mappa"));
+    assert_eq!(t.on(), "mappa");
+    t.a.panels[0].goto(&"kicsi.txt".into());
+    fs::write(t.d.path().join("far/home/kicsi.txt"), "egy").unwrap();
+    t.key(Key::ctrl(K::Char('r'))).k(K::F(4)).typed("kettő ").k(K::F(2)).k(K::F(10));
+    assert!(t.a.modals.is_empty(), "{}", t.screen());
+    assert_eq!(fs::read_to_string(t.d.path().join("far/home/kicsi.txt")).unwrap(), "kettő egy");
+    // Somebody else changes it while it is being edited.
+    t.k(K::F(4)).typed("x").k(K::F(2));
+    fs::write(t.d.path().join("far/home/kicsi.txt"), "más írta közben").unwrap();
+    t.k(K::F(10));
+    assert!(t.screen().contains("The following file exists"), "{}", t.screen());
+    t.k(K::Enter);
+    assert!(t.screen().contains("Your edited file"), "{}", t.screen());
+    t.k(K::Enter);
+    assert_eq!(fs::read_to_string(t.d.path().join("far/home/kicsi.txt")).unwrap(), "más írta közben");
+    t.k(K::F(3));
+    assert!(t.screen().contains("más írta közben"), "{}", t.screen());
+    t.k(K::Esc);
+
+    // The connection breaks and comes back by itself.
+    s.cut.store(true, std::sync::atomic::Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(100));
+    t.key(Key::shift(K::F(8))).k(K::Enter);
+    assert!(!t.has("far/home/kicsi.txt"), "{}", t.screen());
+    assert!(!names(&t, 0).contains(&"kicsi.txt".to_string()));
+
+    // Commands go on in the local directory, and above the root is the way back.
+    t.typed("cd /").k(K::Enter);
+    assert_eq!(names(&t, 0), ["..", "home"], "{}", t.screen());
+    t.k(K::Home).k(K::Enter);
+    assert!(t.a.panels[0].remote.is_none() && t.a.cwd().ends_with("l"));
+}
+
+#[test]
+fn servers_and_archives() {
+    let (mut t, _s) = on_server(true);
+    assert!(t.screen().contains("Two answers") && t.screen().contains("Code:"), "{}", t.screen());
+    t.typed("titok").k(K::Tab).typed("123").k(K::Enter);
+    assert!(t.a.on_server(), "{}", t.screen());
+    // From an archive to the server.
+    let r = t.d.path().join("r");
+    fs::write(r.join("alma.txt"), "piros").unwrap();
+    let job = Job::pack(vec![r.join("alma.txt")], r.join("x.zip"), None);
+    t.a.push_job(job);
+    t.settle();
+    t.k(K::Tab);
+    t.a.panels[1].goto(&"x.zip".into());
+    t.k(K::Enter).k(K::End);
+    assert_eq!(t.on(), "alma.txt");
+    t.k(K::F(6)).k(K::Enter);
+    assert_eq!(fs::read_to_string(t.d.path().join("far/home/alma.txt")).unwrap(), "piros", "{}", t.screen());
+    assert_eq!(t.a.panels[1].all.len(), 1);
+    // And from the server into the archive.
+    t.k(K::Tab);
+    t.a.panels[0].goto(&"kint".into());
+    t.k(K::F(5)).k(K::Enter);
+    assert!(t.a.panels[1].all.iter().any(|e| e.name == "kint"), "{}", t.screen());
+    // What cannot work says so.
+    t.key(Key::alt(K::F(5)));
+    assert!(t.screen().contains("does not work on a server"));
+}
+
+/// Compares left and right, checks the window and starts the work.
+fn sync(t: &mut T, content: bool) {
+    t.key(Key::ctrl(K::F(8)));
+    if content {
+        t.k(K::Tab).k(K::Tab).k(K::Char(' '));
+    }
+    t.k(K::Enter);
+}
+
+#[test]
+fn synchronizes_directories() {
+    let mut t = start();
+    let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+    let put = |t: &T, p: &str, s: &str, time: Option<std::time::SystemTime>| {
+        let p = t.d.path().join(p);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, s).unwrap();
+        if let Some(x) = time {
+            platform::set_time(&p, x).unwrap();
+        }
+    };
+    fs::remove_dir(t.d.path().join("l/src")).unwrap();
+    put(&t, "l/docs/a/új.txt", "új", None);
+    put(&t, "r/alma.txt", "régi piros", Some(old));
+    put(&t, "r/beta.rs", "fn main() {}", None);
+    platform::set_time(&t.d.path().join("l/beta.rs"), old).unwrap();
+    put(&t, "r/csak jobb.txt", "jobb", None);
+    put(&t, "l/egyforma", "x", Some(old));
+    put(&t, "r/egyforma", "x", Some(old));
+    put(&t, "l/ütközik", "x", None);
+    fs::create_dir_all(t.d.path().join("r/ütközik")).unwrap();
+    fs::create_dir_all(t.d.path().join("r/üres")).unwrap();
+    sync(&mut t, false);
+    let s = t.a.draw(110, 25).dump();
+    let line = |n: &str| s.lines().find(|l| l.contains(n)).unwrap_or_else(|| panic!("{n}\n{s}")).to_string();
+    assert!(line("docs/a/új.txt").contains("──»") && line("alma.txt").contains("──»"), "{s}");
+    assert!(line("beta.rs").contains("«──") && line("csak jobb").contains("«──") && line("üres").contains("«──"));
+    assert!(line("ütközik").contains(" ! ") && !s.contains("egyforma"));
+    for (w, h) in [(80, 25), (30, 9), (1, 1)] {
+        t.a.draw(w, h);
+    }
+    t.k(K::F(2));
+    assert!(t.screen().contains("egyforma"));
+    // One file is deleted instead of copied; one stays as it is.
+    let Some(Modal::Sync(v)) = t.a.modals.last() else { panic!() };
+    let at = |n: &str| v.rows.iter().position(|r| r.name == n).unwrap();
+    let (jobb, beta) = (at("csak jobb.txt"), at("beta.rs"));
+    t.k(K::Home);
+    (0..jobb).for_each(|_| { t.k(K::Down); });
+    t.k(K::Right).k(K::Home);
+    (0..beta).for_each(|_| { t.k(K::Down); });
+    t.k(K::Char(' ')).k(K::F(5));
+    assert!(t.screen().contains("1 FILES WILL BE DELETED"), "{}", t.screen());
+    t.a.cfg.trash = false;
+    // The cursor is on Cancel.
+    t.k(K::Enter).k(K::F(5)).k(K::Left).k(K::Enter);
+    assert!(t.a.modals.is_empty(), "{}", t.screen());
+    let read = |p: &str| fs::read_to_string(t.d.path().join(p)).unwrap();
+    assert_eq!((&read("r/docs/a/új.txt")[..], &read("r/alma.txt")[..]), ("új", "piros"));
+    assert_eq!((&read("l/beta.rs")[..], &read("r/beta.rs")[..]), ("fn main", "fn main() {}"));
+    assert!(t.has("l/üres") && !t.has("r/csak jobb.txt") && !t.has("l/csak jobb.txt"));
+    fs::remove_file(t.d.path().join("l/beta.rs")).unwrap();
+    fs::remove_file(t.d.path().join("l/ütközik")).unwrap();
+    fs::remove_dir(t.d.path().join("r/ütközik")).unwrap();
+    fs::remove_file(t.d.path().join("r/beta.rs")).unwrap();
+    sync(&mut t, false);
+    assert!(t.screen().contains("directories are the same"), "{}", t.screen());
+    t.k(K::Enter);
+    // The time can differ if the content does not, and the other way round.
+    platform::set_time(&t.d.path().join("r/alma.txt"), old).unwrap();
+    put(&t, "r/egyforma", "y", Some(old));
+    sync(&mut t, true);
+    let Some(Modal::Sync(v)) = t.a.modals.last() else { panic!("{}", t.screen()) };
+    let v: Vec<_> = v.rows.iter().filter(|r| !r.same).map(|r| (&r.name[..], r.way)).collect();
+    assert_eq!(v, [("egyforma", ops::Way::Stay)]);
+}
+
+#[test]
+fn synchronizing_deletes_only_what_was_seen() {
+    let mut t = start();
+    for n in ["docs", "src"] {
+        fs::remove_dir(t.d.path().join("l").join(n)).unwrap();
+    }
+    fs::create_dir(t.d.path().join("r/empty")).unwrap();
+    fs::write(t.d.path().join("r/old.txt"), "old").unwrap();
+    #[cfg(unix)]
+    {
+        fs::create_dir(t.d.path().join("r/links")).unwrap();
+        std::os::unix::fs::symlink("/nowhere", t.d.path().join("r/links/x")).unwrap();
+    }
+    t.a.cfg.trash = false;
+    sync(&mut t, false);
+    let Some(Modal::Sync(v)) = t.a.modals.last_mut() else { panic!() };
+    assert!(v.rows.iter().all(|r| r.name != "links"));
+    v.rows.iter_mut().for_each(|r| r.way = ops::Way::Right);
+    // Something arrives while the window is open.
+    fs::write(t.d.path().join("r/empty/new.txt"), "new").unwrap();
+    fs::write(t.d.path().join("r/old.txt"), "newer").unwrap();
+    t.k(K::F(5)).k(K::Left).k(K::Enter);
+    assert!(t.screen().contains("has changed since"), "{}", t.screen());
+    for _ in 0..2 {
+        t.k(K::Right).k(K::Enter);
+    }
+    assert!(t.a.modals.is_empty(), "{}", t.screen());
+    assert!(t.has("r/empty/new.txt") && t.has("r/old.txt") && t.has("r/alma.txt"));
+}
+
+#[test]
+fn synchronizes_with_a_server() {
+    let (mut t, _s) = on_server(false);
+    t.typed("titok").k(K::Enter);
+    fs::write(t.d.path().join("r/innen.txt"), "innen").unwrap();
+    sync(&mut t, false);
+    t.k(K::F(5)).k(K::Enter);
+    assert!(t.a.modals.is_empty(), "{}", t.screen());
+    assert_eq!(fs::read_to_string(t.d.path().join("r/kint/mély.txt")).unwrap(), "mélyen");
+    assert_eq!(fs::read_to_string(t.d.path().join("far/home/innen.txt")).unwrap(), "innen");
+    sync(&mut t, false);
+    assert!(t.screen().contains("directories are the same"), "{}", t.screen());
+}
+
+#[test]
+fn plugins_open_and_show() {
+    let mut t = start();
+    fs::write(t.d.path().join("l/x.box"), "QW").unwrap();
+    fs::write(t.d.path().join("l/a.show"), "abc").unwrap();
+    t.a.reload_all();
+    t.goto("a.show").k(K::F(3));
+    assert!(t.screen().contains("aabbcc"), "{}", t.screen());
+    t.k(K::Esc).key(Key::alt(K::F(3)));
+    assert!(t.screen().contains("abc") && !t.screen().contains("aabb"));
+    t.k(K::Esc).goto("x.box").k(K::Enter);
+    assert!(t.screen().contains("1 files are not shown"), "{}", t.screen());
+    t.k(K::Enter);
+    assert!(t.screen().contains("empty") && t.screen().contains("big"));
+    t.goto("bad").k(K::F(5)).k(K::Enter);
+    assert!(t.screen().contains("this one is broken"), "{}", t.screen());
+    t.k(K::Esc);
+    while !t.a.modals.is_empty() {
+        t.k(K::Esc);
+    }
+    for n in ["dir", "big"] {
+        t.goto(n).k(K::Ins);
+    }
+    t.k(K::F(5)).k(K::Enter);
+    assert!(t.a.modals.is_empty(), "{}", t.screen());
+    assert_eq!(fs::read(t.d.path().join("r/dir/aa")).unwrap(), b"Q");
+    assert_eq!(fs::read(t.d.path().join("r/big")).unwrap().len(), 900_000);
+    t.goto("big").k(K::F(8)).k(K::Enter);
+    assert!(t.screen().contains("Archives of a plugin can only"), "{}", t.screen());
+    while !t.a.modals.is_empty() {
+        t.k(K::Esc);
+    }
+    t.a.exec(Cmd::Plugins);
+    assert!(t.screen().contains("Toy (toy.wasm)") && t.screen().contains("does not answer"), "{}", t.screen());
 }

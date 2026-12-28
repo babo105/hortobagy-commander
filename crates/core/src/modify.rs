@@ -2,17 +2,20 @@
 //!
 //! No format allows safe changes in place, so a new archive is written beside the old one and takes
 //! its name at the end. Entries that stay are copied as they are, without compressing them again.
-use super::archive::{key_of, list, stream, tar_text, zip_name, Format, Listing, Metered, UNKNOWN};
-use super::pack::{Done, GzOut, Node, BLOCK};
+use super::archive::{is_locked, key_of, list, stream, tar_text, zip_name, Fail, Format, Listing, Metered, Seven, UNKNOWN};
+use super::pack::{seven_methods, Done, GzOut, Key, Node, BLOCK};
 use super::{exists, mask_name, resolve, Ask, Answer, Res, Stop, Worker};
 use crate::platform::{self, TempDir};
 use crate::pool::{cores, Pool};
+use crate::secret;
 use sevenz_rust2::{encoder_options::Lzma2Options, ArchiveEntry, BlockDecoder, Error, PreparedBlock, SourceReader};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+const NO_PASSWORD: &str = "it needs a password";
 
 /// A place in an archive.
 pub struct Dest {
@@ -36,6 +39,9 @@ pub fn archive_target(dir: &Path, to: &str) -> Option<Dest> {
     let to = to.trim();
     let slash = to.ends_with('/') || (cfg!(windows) && to.ends_with('\\'));
     let path = resolve(dir, to);
+    if crate::remote::is(&path) {
+        return None;
+    }
     let archive = path.ancestors().find(|a| exists(a))?;
     if !archive.is_file() || (archive == path && !slash) {
         return None;
@@ -188,14 +194,20 @@ impl Worker {
     }
 
     fn names(&mut self, archive: &Path) -> Result<Option<Names>, Stop> {
-        match list(archive, &self.cancel) {
-            Ok(l) if l.damage.is_none() => Ok(Some(Names::new(l))),
-            r => {
-                let e = r.map_or_else(|e| e, |l| l.damage.unwrap_or_default());
-                self.broken(archive, format!("The archive cannot be changed: {e}"))?;
-                Ok(None)
+        let e = loop {
+            match list(archive, &self.cancel) {
+                Ok(l) if l.damage.is_none() => return Ok(Some(Names::new(l))),
+                Ok(l) => break l.damage.unwrap_or_default(),
+                Err(Fail::Password { wrong }) => {
+                    if self.password(archive, wrong)?.is_none() {
+                        return Ok(None);
+                    }
+                }
+                Err(e) => break e.to_string(),
             }
-        }
+        };
+        self.broken(archive, format!("The archive cannot be changed: {e}"))?;
+        Ok(None)
     }
 
     /// A name typed by the user must come out of the archive as the same name.
@@ -405,6 +417,7 @@ impl Worker {
 
     fn write_changed(&mut self, src: &Path, tmp: &Path, edits: &Edits) -> Result<io::Result<bool>, Stop> {
         let r = match Format::detect(src) {
+            _ if Format::plugin(src).is_some() => Err(io::Error::other("Archives of a plugin can only be read")),
             Ok(Some(Format::Zip)) => self.change_zip(src, tmp, edits)?,
             Ok(Some(Format::SevenZ)) => self.change_7z(src, tmp, edits)?,
             Ok(Some(Format::Gz)) => Err(io::Error::other("A .gz file holds only one file")),
@@ -420,12 +433,38 @@ impl Worker {
         Ok(Metered { inner: File::open(p)?, count: self.counter_all(), cancel: self.cancel.clone() })
     }
 
+    /// New files in an archive with encrypted ones are encrypted with the same password.
+    fn unlock_zip(&mut self, src: &Path) -> Result<zip::result::ZipResult<bool>, Stop> {
+        let mut z = match File::open(src).map_err(Into::into).and_then(|f| zip::ZipArchive::new(BufReader::new(f))) {
+            Ok(z) => z,
+            Err(e) => return Ok(Err(e)),
+        };
+        let Some(i) = (0..z.len()).find(|i| z.by_index_raw(*i).is_ok_and(|e| e.encrypted())) else { return Ok(Ok(true)) };
+        let mut key = secret::get(src);
+        loop {
+            let good = key.as_ref().is_some_and(|k| z.by_index_decrypt(i, k.as_bytes()).is_ok());
+            if good {
+                self.key = key.map(Key::new);
+                return Ok(Ok(true));
+            }
+            key = self.password(src, key.is_some())?;
+            if key.is_none() {
+                return Ok(Ok(false));
+            }
+        }
+    }
+
     fn change_zip(&mut self, src: &Path, tmp: &Path, edits: &Edits) -> Result<io::Result<bool>, Stop> {
         let mut whole = true;
         // The new files are compressed to an archive of their own first.
         let Some(dir) = self.retry(src, |_| TempDir::new_beside(tmp))? else { return Ok(Ok(false)) };
         let part = dir.path().join("new.zip");
         if !edits.add.is_empty() {
+            match self.unlock_zip(src)? {
+                Ok(true) => {}
+                Ok(false) => return Ok(Err(io::Error::other(NO_PASSWORD))),
+                Err(e) => return Ok(Err(io::Error::other(e))),
+            }
             let f = match File::options().read(true).write(true).create_new(true).open(&part) {
                 Ok(f) => f,
                 Err(e) => return Ok(Err(e)),
@@ -492,18 +531,33 @@ impl Worker {
     }
 
     fn change_7z(&mut self, src: &Path, tmp: &Path, edits: &Edits) -> Result<io::Result<bool>, Stop> {
+        let mut seven = match self.open_seven(src)? {
+            Ok(s) => s,
+            Err(Fail::Password { .. }) => return Ok(Err(io::Error::other(NO_PASSWORD))),
+            Err(e) => return Ok(Err(io::Error::other(e.to_string()))),
+        };
+        if let Some(b) = seven.archive.blocks.iter().position(is_locked) {
+            if !self.unlock_7z(src, &mut seven, b)? {
+                return Ok(Err(io::Error::other(NO_PASSWORD)));
+            }
+        }
+        let locked = seven.hidden || seven.archive.blocks.iter().any(is_locked);
+        self.key = secret::get(src).filter(|_| locked).map(Key::new);
+        let key = self.key.clone();
+        let Seven { archive: a, pass, hidden } = seven;
         let copy = || -> Result<sevenz_rust2::ArchiveWriter<File>, Error> {
-            let a = sevenz_rust2::Archive::open(src)?;
             let mut src = BufReader::with_capacity(1 << 20, self.metered(src)?);
             let mut out = sevenz_rust2::ArchiveWriter::new(File::create_new(tmp)?)?;
+            out.set_encrypt_header(hidden);
+            let methods = Arc::new(seven_methods(&key, Lzma2Options::from_level(6)));
             let renamed = |e: &ArchiveEntry| match edits.fate(e.name()) {
                 Fate::Rename(n) => ArchiveEntry { name: n, ..e.clone() },
                 _ => e.clone(),
             };
             let kept = |e: &ArchiveEntry| !matches!(edits.fate(e.name()), Fate::Drop);
-            let pool: Pool<Batch, Result<PreparedBlock, Error>> = Pool::new(cores().min(16), |(entries, data): Batch| {
+            let pool: Pool<Batch, Result<PreparedBlock, Error>> = Pool::new(cores().min(16), move |(entries, data): Batch| {
                 let readers = data.into_iter().map(|d| SourceReader::new(io::Cursor::new(d))).collect();
-                sevenz_rust2::prepare_block(Arc::new(vec![Lzma2Options::from_level(6).into()]), entries, readers)
+                sevenz_rust2::prepare_block(methods.clone(), entries, readers)
             });
             let mut packer = Packer { pool, batch: Batch::default(), size: 0 };
             for i in 0..a.blocks.len() {
@@ -517,14 +571,13 @@ impl Worker {
                     continue;
                 }
                 // Files packed together with a deleted one have to be compressed again.
-                let pass = sevenz_rust2::Password::empty();
                 BlockDecoder::new(cores() as u32, i, &a, &pass, &mut src).for_each_entries(&mut |e, rd| {
                     if !e.has_stream || !kept(e) {
                         return Ok(true);
                     }
                     if e.size > BLOCK {
                         let mt = Lzma2Options::from_level_mt(6, cores().min(16) as u32, BLOCK);
-                        out.set_content_methods(vec![mt.into()]);
+                        out.set_content_methods(seven_methods(&key, mt));
                         out.push_archive_entry(renamed(e), Some(rd))?;
                         return Ok(true);
                     }
@@ -544,7 +597,7 @@ impl Worker {
             for e in a.files.iter().filter(|e| !e.has_stream && kept(e)) {
                 out.push_archive_entry(renamed(e), None::<io::Empty>)?;
             }
-            out.set_content_methods(vec![Lzma2Options::from_level(6).into()]);
+            out.set_content_methods(seven_methods(&key, Lzma2Options::from_level(6)));
             Ok(out)
         };
         let mut out = match copy() {
