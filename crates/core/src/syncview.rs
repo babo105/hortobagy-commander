@@ -149,8 +149,8 @@ impl SyncView {
                 Way::Stay => (" ≠ ", 0x1E),
                 Way::Right if row.deletes() => (" ×»", 0x1C),
                 Way::Left if row.deletes() => ("«× ", 0x1C),
-                Way::Right => (" ──»", 0x1F),
-                Way::Left => ("«── ", 0x1F),
+                Way::Right => (" ──»", 0x1B),
+                Way::Left => ("«── ", 0x1B),
             };
             let x = 1 + name;
             for (j, x) in [(0, x), (1, x + info + 5)] {

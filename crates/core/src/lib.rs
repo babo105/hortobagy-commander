@@ -27,12 +27,14 @@ mod sftp_server;
 mod ssh;
 mod syncview;
 pub mod text;
-pub mod viewer;
+pub mod theme;
+mod viewer;
 pub mod app;
 pub mod config;
 pub mod find;
 pub mod tree;
 mod vfs;
+mod window;
 mod zipout;
 
 #[cfg(test)]

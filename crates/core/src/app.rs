@@ -14,8 +14,10 @@ use crate::peek::{self, Peek};
 use crate::picture::{self, Picture};
 use crate::platform::{self, TempDir};
 use crate::secret;
+use crate::window::{Window, Wish};
 use crate::{plugin, remote, ssh, vfs};
 use crate::syncview::{SyncOut, SyncView};
+use crate::theme::{self, Colors};
 use crate::tree::Tree;
 use crate::viewer::Viewer;
 use crate::{NAME, VERSION};
@@ -96,6 +98,7 @@ pub enum Cmd {
     AutoSave,
     Trash,
     SaveSetup,
+    Colors,
 }
 
 /// What an open dialog was asking about.
@@ -225,6 +228,7 @@ enum Modal {
     Job(Job, Instant),
     Reading(Reading),
     Sync(Box<SyncView>),
+    Window(Box<dyn Window>),
 }
 
 pub struct App {
@@ -500,6 +504,7 @@ impl App {
                 Modal::Find(s) => s.find.is_some(),
                 Modal::Picture(p) => p.reading(),
                 Modal::Music => self.music.as_ref().is_some_and(|m| m.moving()),
+                Modal::Window(v) => v.busy(),
                 _ => false,
             })
             || self.peek.as_ref().is_some_and(|p| p.busy())
@@ -542,6 +547,7 @@ impl App {
         match self.modals.last_mut() {
             Some(Modal::Dialog(d, _)) => d.paste(s),
             Some(Modal::Edit(e)) => e.insert(s, false),
+            Some(Modal::Window(v)) => v.paste(s),
             Some(_) => {}
             // Line ends are dropped: pasted text never starts a command by itself.
             None => self.line.insert(s.lines().next().unwrap_or("")),
@@ -1208,6 +1214,7 @@ impl App {
         for (i, m) in self.modals.iter_mut().enumerate() {
             match m {
                 Modal::Picture(p) => p.poll(),
+                Modal::Window(v) => v.tick(),
                 Modal::Reading(r) if read.is_none() => match r.result.try_recv() {
                     Ok(l) => read = Some((i, l)),
                     Err(TryRecvError::Empty) => {}
@@ -1678,6 +1685,7 @@ impl App {
             Cmd::Connect => self.connect(self.active),
             Cmd::Sync => self.ask_sync(),
             Cmd::Plugins => self.show_plugins(),
+            Cmd::Colors => self.modals.push(Modal::Window(Box::new(Colors::new(&self.cfg.theme, self.cfg.colors)))),
             Cmd::Music => {
                 if self.music.is_some() {
                     self.modals.push(Modal::Music);
@@ -2158,6 +2166,7 @@ impl App {
             ck("Clock", "", Cmd::Clock, c.clock),
             ck(if cfg!(windows) { "delete to Recycle Bin" } else { "delete to Trash" }, "", Cmd::Trash, c.trash),
             sep(),
+            it("cOlors", "", Cmd::Colors),
             ck("Auto save setup", "", Cmd::AutoSave, c.auto_save),
             it("Save setup", "Shift-F9", Cmd::SaveSetup),
         ];
@@ -2289,6 +2298,14 @@ impl App {
                 }
             }
             Modal::Sync(_) => self.sync_key(key),
+            Modal::Window(v) => {
+                if (key.ctrl && key.k == K::Char('v')) || (key.shift && key.k == K::Ins) {
+                    let s = self.clipboard();
+                    return self.paste(&s);
+                }
+                let wish = v.key(key);
+                self.grant(wish);
+            }
             Modal::Job(j, _) => {
                 if matches!(key.k, K::Esc | K::F(10)) {
                     j.stop();
@@ -2309,6 +2326,24 @@ impl App {
                     }
                 }
             }
+        }
+    }
+
+    /// Does what a window asked for.
+    fn grant(&mut self, w: Wish) {
+        match w {
+            Wish::Nothing => {}
+            Wish::Close => drop(self.modals.pop()),
+            Wish::Help => self.exec(Cmd::Help),
+            Wish::Message(t, s) => self.message(&t, &s),
+            Wish::Colors(name, own) => {
+                self.modals.pop();
+                (self.cfg.theme, self.cfg.colors) = (name, own);
+                if let Err(e) = self.cfg.save() {
+                    self.error(e);
+                }
+            }
+            Wish::Rename(..) => {}
         }
     }
 
@@ -2719,7 +2754,7 @@ impl App {
         }
         let (w, h) = self.size;
         let bar = self.key_bar_shown() && y == h - 1;
-        let is_text = matches!(self.modals.last(), None | Some(Modal::View(_) | Modal::Edit(_) | Modal::Sync(_) | Modal::Picture(_)));
+        let is_text = self.modals.last().is_none_or(full);
         if bar && m == Mouse::Left && is_text {
             let n = (0..10).rev().find(|i| x >= w * i / 10).unwrap_or(0) as u8 + 1;
             let (c, a, s) = self.mods;
@@ -2849,6 +2884,10 @@ impl App {
             },
             Modal::Edit(e) => e.mouse(m, x, y),
             Modal::Sync(v) => v.mouse(m, x, y),
+            Modal::Window(v) => {
+                let wish = v.mouse(m, x, y);
+                self.grant(wish);
+            }
             Modal::Job(..) | Modal::Reading(_) => {}
         }
     }
@@ -2856,18 +2895,20 @@ impl App {
     // ---------------------------------------------------------------- drawing
 
     fn key_bar_shown(&self) -> bool {
-        self.cfg.key_bar || matches!(self.modals.last(), Some(Modal::View(_) | Modal::Edit(_) | Modal::Sync(_) | Modal::Picture(_)))
+        self.cfg.key_bar || self.modals.last().is_some_and(full)
     }
 
     pub fn draw(&mut self, w: i32, h: i32) -> Buf {
         self.size = (w, h);
         let mut b = Buf::new(w, h);
+        let shown = self.modals.iter().find_map(|m| if let Modal::Window(v) = m { v.colors() } else { None });
+        b.colors = shown.unwrap_or_else(|| theme::colors(&self.cfg.theme, &self.cfg.colors));
         // Very short commands do not make the panels flicker.
         if self.console.running() && self.run_since.is_some_and(|t| t.elapsed() > Duration::from_millis(120)) {
             self.console.draw_running(&mut b);
             return b;
         }
-        let full = self.modals.iter().rposition(|m| matches!(m, Modal::View(_) | Modal::Edit(_) | Modal::Sync(_) | Modal::Picture(_)));
+        let full = self.modals.iter().rposition(full);
         if full.is_none() {
             self.draw_main(&mut b);
         }
@@ -3054,6 +3095,7 @@ impl App {
             }
             Modal::Menu(m) => m.draw(b),
             Modal::Sync(v) => v.draw(b),
+            Modal::Window(v) => v.draw(b),
             Modal::Tree(t) => {
                 let r = Rect::centered((w - 16).clamp(30.min(w), 70), (h - 6).max(8), w, h - 1);
                 b.shadow(r);
@@ -3204,7 +3246,16 @@ fn panel_box(b: &mut Buf, a: Rect, title: &str, active: bool) {
     }
 }
 
-fn title_line(b: &mut Buf, what: &str, path: &str, right: &str) {
+/// Covers the whole screen.
+fn full(m: &Modal) -> bool {
+    match m {
+        Modal::View(_) | Modal::Edit(_) | Modal::Sync(_) | Modal::Picture(_) => true,
+        Modal::Window(v) => v.full(),
+        _ => false,
+    }
+}
+
+pub fn title_line(b: &mut Buf, what: &str, path: &str, right: &str) {
     let w = b.w;
     b.fill(Rect::new(0, 0, w, 1), ' ', 0x30);
     let rw = width(right);

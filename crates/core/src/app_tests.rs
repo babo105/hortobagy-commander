@@ -174,6 +174,7 @@ fn every_modal_draws_at_any_size() {
         vec![Key::ctrl(K::Char('q')), Key::plain(K::End)],
         vec![Key::ctrl(K::Char('o'))],
         vec![Key::alt(K::Char('a'))],
+        vec![Key::plain(K::F(9)), Key::plain(K::Right), Key::plain(K::Right), Key::plain(K::Right), Key::plain(K::Char('o'))],
     ];
     for ks in keys {
         let mut t = start();

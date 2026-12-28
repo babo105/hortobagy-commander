@@ -516,7 +516,7 @@ impl Music {
         let title = if about.title.is_empty() { name.clone() } else { about.title.clone() };
         b.text(x, r.y + 1, w, &cut(&title, w), 0x1E);
         let by: Vec<_> = [&about.artist, &about.album, &about.year].into_iter().filter(|s| !s.is_empty()).cloned().collect();
-        b.text(x, r.y + 2, w, &cut(&by.join(" · "), w), 0x1F);
+        b.text(x, r.y + 2, w, &cut(&by.join(" · "), w), 0x1B);
         if let Some(e) = &*self.s.error.lock().unwrap() {
             for (i, l) in crate::app::wrap(e, w.max(1)).iter().take(5).enumerate() {
                 b.text(x, r.y + 4 + i as i32, w, l, 0x1C);
@@ -556,10 +556,10 @@ impl Music {
             b.put(x + i, y, if i < full { '█' } else { '░' }, 0x1B);
         }
         let state = if self.s.ended.load(Relaxed) { "Stopped" } else if self.s.paused.load(Relaxed) { "Paused" } else { "" };
-        b.text(x, y + 1, w, &clock(self.at()), 0x1F);
+        b.text(x, y + 1, w, &clock(self.at()), 0x1B);
         b.text(x + (w - width(state)) / 2, y + 1, w, state, 0x1E);
         let end = if about.length > 0.0 { clock(about.length) } else { String::new() };
-        b.text(x + w - width(&end), y + 1, w, &end, 0x1F);
+        b.text(x + w - width(&end), y + 1, w, &end, 0x1B);
         crate::app::key_bar(b, &["Help", "", "Quit", "", "", "Hide", "Prev", "Next", "", "Quit"]);
     }
 }

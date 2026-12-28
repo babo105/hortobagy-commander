@@ -1,6 +1,8 @@
 //! Settings, the user menu (hc.mnu) and the extension file (hc.ext).
+use crate::cell::{Palette, VGA};
 use crate::panel::{Mode, Sort};
 use crate::platform;
+use crate::theme;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -24,6 +26,9 @@ pub struct Config {
     pub active: usize,
     /// Of the music, from 0 to 100.
     pub volume: u32,
+    pub theme: String,
+    /// The user's own colours, kept while another theme is in use.
+    pub colors: Palette,
 }
 
 const MODES: [(&str, Mode); 5] = [
@@ -68,6 +73,8 @@ impl Config {
             hosts: text("servers").split_whitespace().map(String::from).collect(),
             active: (m.get("active") == Some(&"right")) as usize,
             volume: text("volume").parse().unwrap_or(80).min(100),
+            theme: text("theme"),
+            colors: theme::parse(&text("colors")).unwrap_or(VGA),
         }
     }
     fn format(&self) -> String {
@@ -76,7 +83,7 @@ impl Config {
         format!(
             "show_hidden={}\nalign_extensions={}\nkey_bar={}\nclock={}\nins_moves_down={}\nauto_save={}\ndelete_to_trash={}\n\
              editor={}\nviewer={}\nleft_mode={}\nright_mode={}\nleft_sort={}\nright_sort={}\n\
-             left_dir={}\nright_dir={}\nservers={}\nactive={}\nvolume={}\n",
+             left_dir={}\nright_dir={}\nservers={}\nactive={}\nvolume={}\ntheme={}\ncolors={}\n",
             b(self.hidden),
             b(self.align_ext),
             b(self.key_bar),
@@ -95,6 +102,8 @@ impl Config {
             self.hosts.join(" "),
             if self.active == 1 { "right" } else { "left" },
             self.volume,
+            self.theme,
+            theme::format(&self.colors),
         )
     }
     pub fn save(&self) -> std::io::Result<()> {
