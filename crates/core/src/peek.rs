@@ -1,0 +1,258 @@
+//! The quick view panel: shows the file under the cursor of the other panel without any key.
+use crate::cell::*;
+use crate::key::Key;
+use crate::ops::{self, Job};
+use crate::picture::{self, Picture};
+use crate::platform::TempDir;
+use crate::viewer::Viewer;
+use crate::{music, plugin};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Passing over a file with the cursor must not start slow work.
+const REST: Duration = Duration::from_millis(100);
+/// Larger files are not taken out of an archive or from a server unasked.
+const LIMIT: u64 = 32 << 20;
+
+pub enum Source {
+    /// A file or directory of this computer.
+    Here(PathBuf),
+    /// Name in an archive, and size.
+    Inside(PathBuf, String, u64),
+    Far(PathBuf, u64),
+    Note(&'static str),
+}
+
+enum State {
+    Rest(Instant, Source),
+    /// A thread writes a text about the file.
+    Text(Receiver<Result<String, String>>),
+    /// The file is on its way to the temporary directory, under this name.
+    Fetch(Job, TempDir, String),
+    View(Box<Viewer>),
+    Picture(Box<Picture>),
+    Note(String),
+}
+
+pub struct Peek {
+    pub path: Option<PathBuf>,
+    state: State,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for Peek {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        if let State::Fetch(j, ..) = &self.state {
+            j.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+fn name_of(p: &Path) -> String {
+    p.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+/// Adds up a directory tree. Links are not followed.
+fn about_dir(p: &Path, stop: &AtomicBool) -> Result<String, String> {
+    let (mut files, mut dirs, mut bytes, mut bad) = (0u64, 0u64, 0u64, 0u64);
+    let mut large: Vec<(u64, PathBuf)> = vec![];
+    let mut todo = vec![p.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        let Ok(list) = std::fs::read_dir(&d) else {
+            bad += 1;
+            continue;
+        };
+        for e in list.flatten() {
+            if stop.load(Ordering::Relaxed) {
+                return Err(String::new());
+            }
+            let Ok(m) = e.metadata() else {
+                bad += 1;
+                continue;
+            };
+            if m.is_dir() {
+                dirs += 1;
+                todo.push(e.path());
+            } else {
+                files += 1;
+                bytes += m.len();
+                if large.len() < 10 || large[9].0 < m.len() {
+                    let at = large.partition_point(|x| x.0 >= m.len());
+                    large.insert(at, (m.len(), e.path()));
+                    large.truncate(10);
+                }
+            }
+        }
+    }
+    let mut s = format!("Directory\n\n{:>16} files\n{:>16} directories\n{:>16} bytes\n", commas(files), commas(dirs), commas(bytes));
+    if bad > 0 {
+        s += &format!("{:>16} could not be read\n", commas(bad));
+    }
+    if !large.is_empty() {
+        s += "\nThe largest files:\n\n";
+        for (n, f) in large {
+            s += &format!("{:>16} {}\n", commas(n), f.strip_prefix(p).unwrap_or(&f).display());
+        }
+    }
+    Ok(s)
+}
+
+fn about_archive(p: &Path, stop: &Arc<AtomicBool>) -> Result<String, String> {
+    let l = ops::list(p, stop).map_err(|e| e.to_string())?;
+    let files = l.items.iter().filter(|i| !i.dir);
+    let (n, bytes) = files.fold((0, 0), |a, i| (a.0 + 1, a.1 + i.size));
+    let mut s = format!("Archive\n\n{:>16} files\n{:>16} bytes unpacked\n\n", commas(n), commas(bytes));
+    for i in l.items.iter().take(5000) {
+        let size = if i.dir { "SUB-DIR".into() } else { commas(i.size) };
+        s += &format!("{size:>16} {}\n", i.name);
+    }
+    if l.items.len() > 5000 {
+        s += "...\n";
+    }
+    Ok(s)
+}
+
+impl Peek {
+    pub fn new(path: Option<PathBuf>, source: Source) -> Peek {
+        let mut p = Peek { path, state: State::Rest(Instant::now(), source), cancel: Arc::default() };
+        // Plain files open at once, so that they appear without a flicker.
+        if let State::Rest(_, Source::Here(f)) = &p.state {
+            let n = name_of(f);
+            if f.is_file() && plugin::viewer(&n).is_none() && !picture::shows(&n) && !music::plays(&n) && !ops::Format::opens(&n) {
+                p.state = view(f, None);
+            }
+        } else if let State::Rest(_, Source::Note(n)) = &p.state {
+            p.state = State::Note(n.to_string());
+        }
+        p
+    }
+
+    pub fn busy(&self) -> bool {
+        match &self.state {
+            State::Rest(..) | State::Text(_) | State::Fetch(..) => true,
+            State::Picture(p) => p.reading(),
+            _ => false,
+        }
+    }
+
+    fn text(&self, f: impl FnOnce(&Arc<AtomicBool>) -> Result<String, String> + Send + 'static) -> State {
+        let (tx, rx) = channel();
+        let c = self.cancel.clone();
+        std::thread::spawn(move || drop(tx.send(f(&c))));
+        State::Text(rx)
+    }
+
+    fn fetch(&self, name: &str, job: impl FnOnce(PathBuf) -> Job) -> State {
+        let name: String = ops::local_name(name.as_ref()).to_string_lossy().into_owned();
+        match TempDir::new() {
+            Ok(d) => State::Fetch(job(d.path().join(&name)), d, name),
+            Err(e) => State::Note(e.to_string()),
+        }
+    }
+
+    fn start(&self, s: &Source) -> State {
+        match s {
+            Source::Note(n) => State::Note(n.to_string()),
+            Source::Inside(_, _, n) | Source::Far(_, n) if *n > LIMIT => State::Note("A large file: press F3 to view".into()),
+            Source::Inside(a, key, _) => {
+                let (a, k) = (a.clone(), key.clone());
+                self.fetch(key.rsplit('/').next().unwrap_or(key), |to| Job::extract(a, vec![(k, to)], false, false))
+            }
+            Source::Far(p, _) => self.fetch(&name_of(p), |to| Job::fetch(p.clone(), to)),
+            Source::Here(p) => {
+                let (n, f) = (name_of(p), p.clone());
+                if p.is_dir() {
+                    self.text(move |c| about_dir(&f, c))
+                } else if plugin::viewer(&n).is_some() {
+                    self.fetch("text", |to| Job::render(f, to))
+                } else if music::plays(&n) {
+                    self.text(move |_| music::describe(&f))
+                } else if picture::shows(&n) {
+                    State::Picture(Box::new(Picture::open(p, Duration::ZERO)))
+                } else if ops::Format::opens(&n) {
+                    self.text(move |c| about_archive(&f, c))
+                } else {
+                    view(p, None)
+                }
+            }
+        }
+    }
+
+    pub fn tick(&mut self) {
+        let next = match &mut self.state {
+            State::Rest(t, _) if t.elapsed() < REST => return,
+            State::Rest(_, s) => {
+                let s = std::mem::replace(s, Source::Note(""));
+                self.start(&s)
+            }
+            State::Text(rx) => match rx.try_recv() {
+                Err(TryRecvError::Empty) => return,
+                Ok(Ok(s)) => match TempDir::new().and_then(|d| std::fs::write(d.path().join("text"), s).map(|_| d)) {
+                    Ok(d) => view(&d.path().join("text"), Some(d)),
+                    Err(e) => State::Note(e.to_string()),
+                },
+                Ok(Err(e)) => State::Note(e),
+                Err(_) => State::Note("The file cannot be read".into()),
+            },
+            State::Fetch(j, ..) => {
+                // A question, for example for a password, belongs to a key of the user.
+                let asks = j.asks.try_recv().is_ok();
+                if !asks && !j.finished() {
+                    return;
+                }
+                let good = !asks && j.succeeded();
+                j.cancel.store(true, Ordering::Relaxed);
+                let State::Fetch(_, d, name) = std::mem::replace(&mut self.state, State::Note(String::new())) else { return };
+                let f = d.path().join(&name);
+                if !good || !f.is_file() {
+                    State::Note("Press F3 to view".into())
+                } else if picture::shows(&name) {
+                    let mut p = Picture::open(&f, Duration::ZERO);
+                    p.temp = Some(d);
+                    State::Picture(Box::new(p))
+                } else {
+                    view(&f, Some(d))
+                }
+            }
+            State::Picture(p) => return p.poll(),
+            _ => return,
+        };
+        self.state = next;
+    }
+
+    pub fn key(&mut self, k: Key) -> bool {
+        self.wheel().is_some_and(|v| v.key(k))
+    }
+
+    pub fn wheel(&mut self) -> Option<&mut Viewer> {
+        if let State::View(v) = &mut self.state { Some(v) } else { None }
+    }
+
+    pub fn draw(&mut self, b: &mut Buf, r: Rect, cell: (i32, i32)) {
+        match &mut self.state {
+            State::Rest(t, _) if t.elapsed() < Duration::from_millis(300) => {}
+            State::Rest(..) | State::Text(_) | State::Fetch(..) => drop(b.text(r.x + 1, r.y + 1, r.w - 2, "Reading...", 0x1B)),
+            State::View(v) => v.draw(b, r, 0x1B),
+            State::Picture(p) => p.draw_in(b, r, cell, 0x1B),
+            State::Note(s) => {
+                for (i, l) in crate::app::wrap(s, (r.w - 2).max(1)).iter().take(r.h.max(1) as usize - 1).enumerate() {
+                    b.text(r.x + 1, r.y + 1 + i as i32, r.w - 2, l, 0x1E);
+                }
+            }
+        }
+    }
+}
+
+fn view(p: &Path, temp: Option<TempDir>) -> State {
+    match Viewer::open(p) {
+        Ok(mut v) => {
+            v.temp = temp;
+            State::View(Box::new(v))
+        }
+        Err(e) => State::Note(e.to_string()),
+    }
+}

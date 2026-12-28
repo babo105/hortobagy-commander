@@ -911,3 +911,85 @@ fn plugins_open_and_show() {
     t.a.exec(Cmd::Plugins);
     assert!(t.screen().contains("Toy (toy.wasm)") && t.screen().contains("does not answer"), "{}", t.screen());
 }
+
+/// A PNG of one red pixel.
+fn dot() -> Vec<u8> {
+    let mut b = std::io::Cursor::new(vec![]);
+    image::RgbImage::from_pixel(1, 1, image::Rgb([255, 0, 0])).write_to(&mut b, image::ImageFormat::Png).unwrap();
+    b.into_inner()
+}
+
+#[test]
+fn pictures_and_music() {
+    let mut t = start();
+    for n in ["a.png", "b.png", "c.png"] {
+        fs::write(t.d.path().join("l").join(n), dot()).unwrap();
+    }
+    fs::write(t.d.path().join("l/x.mp3"), "nothing").unwrap();
+    t.a.reload_all();
+    t.goto("a.png").k(K::F(3));
+    let b = t.a.draw(80, 25);
+    assert_eq!(b.pics.len(), 1);
+    assert!(b.row(0).contains("PNG  1 x 1  100%"), "{}", b.row(0));
+    assert_eq!(b.get(40, 12).ch, PICTURE);
+    for (w, h) in [(30, 9), (7, 3), (1, 1)] {
+        t.a.draw(w, h).half_blocks();
+    }
+    // Help lies above the picture.
+    t.k(K::F(1));
+    assert_ne!(t.a.draw(80, 25).get(40, 12).ch, PICTURE);
+    t.k(K::Esc).k(K::Right).k(K::Char(' ')).k(K::Char(' '));
+    assert!(t.screen().contains("c.png"));
+    t.k(K::Esc);
+    assert_eq!(t.on(), "c.png");
+    t.key(Key::alt(K::F(3)));
+    assert!(t.screen().contains("PNG") && t.a.draw(80, 25).pics.is_empty());
+    t.k(K::Esc).key(Key::ctrl(K::Char('q')));
+    t.goto("a.png");
+    t.a.draw(80, 25);
+    t.settle();
+    assert_eq!(t.a.draw(80, 25).pics.len(), 1);
+    t.goto("x.mp3").k(K::F(3));
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(t.screen().contains("Music"));
+    for (w, h) in [(30, 9), (7, 3), (1, 1)] {
+        t.a.draw(w, h);
+    }
+    t.k(K::Esc);
+    assert!(t.a.music.is_none() && t.a.modals.is_empty());
+}
+
+#[test]
+fn quick_view_of_everything() {
+    let mut t = start();
+    fs::write(t.d.path().join("l/docs/hat.txt"), "123456").unwrap();
+    fs::write(t.d.path().join("l/x.box"), "QW").unwrap();
+    fs::write(t.d.path().join("l/a.show"), "abc").unwrap();
+    fs::write(t.d.path().join("l/docs/a.png"), dot()).unwrap();
+    t.a.reload_all();
+    t.goto("docs").key(Key::alt(K::F(5))).k(K::Home);
+    for _ in 0..40 { t.k(K::Del); }
+    t.typed("a.zip").k(K::Enter);
+    t.key(Key::ctrl(K::Char('q')));
+    let mut look = |n: &str| {
+        t.goto(n).screen();
+        std::thread::sleep(Duration::from_millis(120));
+        t.settle();
+        t.screen()
+    };
+    let s = look("docs");
+    assert!(s.contains("2 files") && s.contains("hat.txt"), "{s}");
+    assert!(look("a.show").contains("aabbcc"));
+    let s = look("a.zip");
+    assert!(s.contains("Archive") && s.contains("docs/hat.txt"), "{s}");
+    assert!(look("..").contains("The directory above"));
+    t.goto("a.zip").k(K::Enter).goto("docs").k(K::Enter);
+    let mut look = |n: &str| {
+        t.goto(n).screen();
+        std::thread::sleep(Duration::from_millis(120));
+        t.settle();
+        (t.screen(), t.a.draw(80, 25).pics.len())
+    };
+    assert!(look("hat.txt").0.contains("123456"));
+    assert_eq!(look("a.png").1, 1);
+}

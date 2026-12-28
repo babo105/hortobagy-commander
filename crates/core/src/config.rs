@@ -22,6 +22,8 @@ pub struct Config {
     /// Servers used lately, the last one first.
     pub hosts: Vec<String>,
     pub active: usize,
+    /// Of the music, from 0 to 100.
+    pub volume: u32,
 }
 
 const MODES: [(&str, Mode); 5] = [
@@ -65,6 +67,7 @@ impl Config {
             dir: [dir("left_dir"), dir("right_dir")],
             hosts: text("servers").split_whitespace().map(String::from).collect(),
             active: (m.get("active") == Some(&"right")) as usize,
+            volume: text("volume").parse().unwrap_or(80).min(100),
         }
     }
     fn format(&self) -> String {
@@ -73,7 +76,7 @@ impl Config {
         format!(
             "show_hidden={}\nalign_extensions={}\nkey_bar={}\nclock={}\nins_moves_down={}\nauto_save={}\ndelete_to_trash={}\n\
              editor={}\nviewer={}\nleft_mode={}\nright_mode={}\nleft_sort={}\nright_sort={}\n\
-             left_dir={}\nright_dir={}\nservers={}\nactive={}\n",
+             left_dir={}\nright_dir={}\nservers={}\nactive={}\nvolume={}\n",
             b(self.hidden),
             b(self.align_ext),
             b(self.key_bar),
@@ -91,6 +94,7 @@ impl Config {
             d(1),
             self.hosts.join(" "),
             if self.active == 1 { "right" } else { "left" },
+            self.volume,
         )
     }
     pub fn save(&self) -> std::io::Result<()> {

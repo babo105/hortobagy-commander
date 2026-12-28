@@ -9,6 +9,9 @@ use crate::find::Find;
 use crate::key::*;
 use crate::ops::{self, Answer, Ask, Change, Dest, Fail, Job, Kind, Listing};
 use crate::panel::{self, *};
+use crate::music::{self, Music, MusicOut};
+use crate::peek::{self, Peek};
+use crate::picture::{self, Picture};
 use crate::platform::{self, TempDir};
 use crate::secret;
 use crate::{plugin, remote, ssh, vfs};
@@ -64,6 +67,7 @@ pub enum Cmd {
     /// Makes the two directories the same.
     Sync,
     Plugins,
+    Music,
     PullDown,
     Quit,
     Drive(usize),
@@ -214,6 +218,9 @@ enum Modal {
     Tree(Tree),
     Find(Search),
     View(Box<Viewer>),
+    Picture(Box<Picture>),
+    /// The window of `App::music`.
+    Music,
     Edit(Box<Editor>),
     Job(Job, Instant),
     Reading(Reading),
@@ -246,8 +253,10 @@ pub struct App {
     land: Option<OsString>,
     quick: Option<String>,
     trees: [Option<Tree>; 2],
-    peek: Option<Result<Viewer, String>>,
-    peek_path: Option<PathBuf>,
+    peek: Option<Peek>,
+    music: Option<Music>,
+    /// Pixels of a character in the window version; a terminal keeps the usual size.
+    pub cell: (i32, i32),
     drive_dirs: HashMap<PathBuf, PathBuf>,
     esc: bool,
     mods: (bool, bool, bool),
@@ -301,7 +310,8 @@ impl App {
             quick: None,
             trees: [None, None],
             peek: None,
-            peek_path: None,
+            music: None,
+            cell: (8, 16),
             drive_dirs: HashMap::new(),
             esc: false,
             mods: (false, false, false),
@@ -324,7 +334,7 @@ impl App {
     }
     fn reload_all(&mut self) {
         self.reload_panels();
-        self.peek_path = None;
+        self.peek = None;
         self.trees = [None, None];
     }
     fn reload_panels(&mut self) {
@@ -411,7 +421,7 @@ impl App {
         if let Some(n) = self.land.take() {
             self.cur().goto(&n);
         }
-        self.peek_path = None;
+        self.peek = None;
     }
 
     /// Lets the user choose a server for a panel.
@@ -488,8 +498,11 @@ impl App {
             || self.modals.iter().any(|m| match m {
                 Modal::Job(..) | Modal::Reading(_) => true,
                 Modal::Find(s) => s.find.is_some(),
+                Modal::Picture(p) => p.reading(),
+                Modal::Music => self.music.as_ref().is_some_and(|m| m.moving()),
                 _ => false,
             })
+            || self.peek.as_ref().is_some_and(|p| p.busy())
     }
 
     fn message(&mut self, title: &str, text: &str) {
@@ -801,7 +814,7 @@ impl App {
             Mode::Quick => {
                 let moves =
                     matches!(key.k, K::Up | K::Down | K::PgUp | K::PgDn | K::Home | K::End | K::Left | K::Right);
-                return moves && self.peek.as_mut().and_then(|p| p.as_mut().ok()).is_some_and(|v| v.key(key));
+                return moves && self.peek.as_mut().is_some_and(|p| p.key(key));
             }
             Mode::Info | Mode::Tree => return false,
             _ => {}
@@ -941,7 +954,7 @@ impl App {
             if let Some(n) = self.land.take_if(|_| r.panel == self.active) {
                 self.cur().goto(&n);
             }
-            self.peek_path = None;
+            self.peek = None;
             return;
         }
         let mut notes = vec![];
@@ -952,7 +965,7 @@ impl App {
             notes.push(format!("{} files are not shown: their names point outside the archive.", list.refused));
         }
         self.panels[r.panel].open_archive(r.path, list, r.stamp, look);
-        self.peek_path = None;
+        self.peek = None;
         if !notes.is_empty() {
             self.error(notes.join(" "));
         }
@@ -1052,6 +1065,20 @@ impl App {
         }
         if !v.raw && plugin::viewer(&v.name.to_string_lossy()).is_some() {
             return self.render(v.dir, file, v.shown);
+        }
+        if !v.raw && music::plays(&v.name.to_string_lossy()) {
+            self.play(&file, vec![]);
+            if let Some(m) = &mut self.music {
+                m.shown = v.shown;
+                m.temp = Some(v.dir);
+            }
+            return;
+        }
+        if !v.raw && picture::shows(&v.name.to_string_lossy()) {
+            let mut p = Picture::open(&file, Duration::ZERO);
+            p.path = v.shown;
+            p.temp = Some(v.dir);
+            return self.modals.push(Modal::Picture(Box::new(p)));
         }
         match Viewer::open(&file) {
             Ok(mut w) => {
@@ -1154,6 +1181,17 @@ impl App {
     /// Moves background work forward. Returns true if the screen has to be drawn again.
     pub fn tick(&mut self) -> bool {
         let mut dirty = self.busy();
+        let open = self.modals.iter().any(|m| matches!(m, Modal::Music));
+        if self.music.as_mut().is_some_and(|m| !m.tick()) && !open {
+            // The end of the last song. An open window shows it, or the error.
+            let failed = self.music.as_ref().is_some_and(|m| m.failed());
+            if failed && self.modals.is_empty() {
+                self.modals.push(Modal::Music);
+            } else if !failed {
+                self.music = None;
+            }
+            dirty = true;
+        }
         if self.console.running() && self.console.poll() {
             self.run_since = None;
             self.reload_all();
@@ -1164,8 +1202,12 @@ impl App {
         let mut read = None;
         let mut whole = false;
         let mut report = vec![];
+        if let Some(p) = &mut self.peek {
+            p.tick();
+        }
         for (i, m) in self.modals.iter_mut().enumerate() {
             match m {
+                Modal::Picture(p) => p.poll(),
                 Modal::Reading(r) if read.is_none() => match r.result.try_recv() {
                     Ok(l) => read = Some((i, l)),
                     Err(TryRecvError::Empty) => {}
@@ -1636,6 +1678,13 @@ impl App {
             Cmd::Connect => self.connect(self.active),
             Cmd::Sync => self.ask_sync(),
             Cmd::Plugins => self.show_plugins(),
+            Cmd::Music => {
+                if self.music.is_some() {
+                    self.modals.push(Modal::Music);
+                } else {
+                    self.message("Music", "Nothing is playing. F3 on a sound file starts it.");
+                }
+            }
             Cmd::PullDown => self.pull_down(),
             Cmd::Quit => {
                 let items = vec![Item::Text("Do you want to quit the Commander?".into())];
@@ -1673,7 +1722,7 @@ impl App {
                     p.list_mode = p.mode;
                 }
                 p.visible = true;
-                self.peek_path = None;
+                self.peek = None;
                 self.trees[i] = None;
                 if !self.panels[self.active].is_list() && self.panels[self.active].mode != Mode::Tree {
                     self.active = 1 - self.active;
@@ -1683,7 +1732,7 @@ impl App {
             Cmd::Reread(i) => {
                 self.reload_panel(i);
                 self.trees = [None, None];
-                self.peek_path = None;
+                self.peek = None;
             }
             Cmd::Filter(i) => {
                 let f = self.panels[i].filter.clone();
@@ -1810,6 +1859,14 @@ impl App {
         if !ext.is_empty() && self.modals.is_empty() {
             return self.external(&ext, p);
         }
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        if music::plays(&name) {
+            return self.play(p, self.like(p, music::plays));
+        }
+        if picture::shows(&name) {
+            let files = self.like(p, picture::shows);
+            return self.modals.push(Modal::Picture(Box::new(Picture::open(p, Duration::ZERO).among(files))));
+        }
         self.view_inside(p);
     }
 
@@ -1818,6 +1875,20 @@ impl App {
             Ok(v) => self.modals.push(Modal::View(Box::new(v))),
             Err(e) => self.error(format!("{}: {e}", p.display())),
         }
+    }
+
+    /// Files of the same kind in the directory of the active panel, in the order of the panel.
+    fn like(&self, p: &Path, kind: fn(&str) -> bool) -> Vec<PathBuf> {
+        let panel = &self.panels[self.active];
+        if panel.arc.is_some() || p.parent() != Some(&*panel.dir) {
+            return vec![];
+        }
+        panel.all.iter().filter(|e| !e.dir && kind(&e.name)).map(|e| panel.dir.join(&e.os)).collect()
+    }
+
+    fn play(&mut self, p: &Path, files: Vec<PathBuf>) {
+        self.music = Some(Music::play(p, files, self.cfg.volume));
+        self.modals.push(Modal::Music);
     }
 
     fn edit(&mut self, p: &Path) {
@@ -2066,6 +2137,7 @@ impl App {
             it("Panels on/off", "Ctrl-O", Cmd::BothOnOff),
             it("Compare directories", "", Cmd::Compare),
             it("sYnchronize directories", "Ctrl-F8", Cmd::Sync),
+            it("Music player", "", Cmd::Music),
             it("pluGins", "", Cmd::Plugins),
             it("connecT to SFTP server", "Ctrl-F9", Cmd::Connect),
             sep(),
@@ -2144,6 +2216,39 @@ impl App {
                     }
                 }
                 _ => drop(s.list.key(key)),
+            },
+            Modal::Music => {
+                let Some(m) = &mut self.music else { return drop(self.modals.pop()) };
+                if key.k == K::F(1) {
+                    return self.exec(Cmd::Help);
+                }
+                let out = m.key(key);
+                self.cfg.volume = m.volume();
+                match out {
+                    MusicOut::Open => {}
+                    MusicOut::Hide => drop(self.modals.pop()),
+                    MusicOut::Stop => {
+                        self.modals.pop();
+                        self.music = None;
+                    }
+                }
+            }
+            Modal::Picture(p) => match key.k {
+                K::Esc | K::F(10) | K::F(3) => {
+                    let Some(Modal::Picture(p)) = self.modals.pop() else { return };
+                    // The cursor goes to the picture seen last.
+                    if self.modals.is_empty() && p.temp.is_none() && p.path.parent() == Some(&*self.panels[self.active].dir) {
+                        if let Some(n) = p.path.file_name().map(OsString::from) {
+                            self.cur().goto(&n);
+                        }
+                    }
+                }
+                K::F(1) => self.exec(Cmd::Help),
+                K::F(4) if p.temp.is_none() => {
+                    let path = p.path.clone();
+                    self.view_inside(&path);
+                }
+                _ => drop(p.key(key, self.size, self.cell)),
             },
             Modal::View(v) => match key.k {
                 K::Esc | K::F(10) | K::F(3) => drop(self.modals.pop()),
@@ -2224,7 +2329,7 @@ impl App {
             return;
         }
         self.reload_panels();
-        self.peek_path = None;
+        self.peek = None;
     }
 
     fn edit_save(&mut self, force: bool) -> bool {
@@ -2614,7 +2719,7 @@ impl App {
         }
         let (w, h) = self.size;
         let bar = self.key_bar_shown() && y == h - 1;
-        let is_text = matches!(self.modals.last(), None | Some(Modal::View(_) | Modal::Edit(_) | Modal::Sync(_)));
+        let is_text = matches!(self.modals.last(), None | Some(Modal::View(_) | Modal::Edit(_) | Modal::Sync(_) | Modal::Picture(_)));
         if bar && m == Mouse::Left && is_text {
             let n = (0..10).rev().find(|i| x >= w * i / 10).unwrap_or(0) as u8 + 1;
             let (c, a, s) = self.mods;
@@ -2650,7 +2755,7 @@ impl App {
                 let k = Key::plain(if up { K::Up } else { K::Down });
                 match self.panels[i].mode {
                     Mode::Quick => {
-                        if let Some(Ok(v)) = &mut self.peek {
+                        if let Some(v) = self.peek.as_mut().and_then(|p| p.wheel()) {
                             (0..3).for_each(|_| { v.key(k); });
                         }
                     }
@@ -2721,6 +2826,22 @@ impl App {
                     }
                 }
             }
+            Modal::Music => {
+                if let Some(p) = &mut self.music {
+                    match m {
+                        Mouse::WheelUp => p.louder(5),
+                        Mouse::WheelDown => p.louder(-5),
+                        Mouse::Left => p.click(x, y, self.size),
+                        _ => {}
+                    }
+                    self.cfg.volume = p.volume();
+                }
+            }
+            Modal::Picture(p) => match m {
+                Mouse::WheelUp => p.wheel(true),
+                Mouse::WheelDown => p.wheel(false),
+                _ => {}
+            },
             Modal::View(v) => match m {
                 Mouse::WheelUp => (0..3).for_each(|_| { v.key(Key::plain(K::Up)); }),
                 Mouse::WheelDown => (0..3).for_each(|_| { v.key(Key::plain(K::Down)); }),
@@ -2735,7 +2856,7 @@ impl App {
     // ---------------------------------------------------------------- drawing
 
     fn key_bar_shown(&self) -> bool {
-        self.cfg.key_bar || matches!(self.modals.last(), Some(Modal::View(_) | Modal::Edit(_) | Modal::Sync(_)))
+        self.cfg.key_bar || matches!(self.modals.last(), Some(Modal::View(_) | Modal::Edit(_) | Modal::Sync(_) | Modal::Picture(_)))
     }
 
     pub fn draw(&mut self, w: i32, h: i32) -> Buf {
@@ -2746,7 +2867,7 @@ impl App {
             self.console.draw_running(&mut b);
             return b;
         }
-        let full = self.modals.iter().rposition(|m| matches!(m, Modal::View(_) | Modal::Edit(_) | Modal::Sync(_)));
+        let full = self.modals.iter().rposition(|m| matches!(m, Modal::View(_) | Modal::Edit(_) | Modal::Sync(_) | Modal::Picture(_)));
         if full.is_none() {
             self.draw_main(&mut b);
         }
@@ -2792,6 +2913,9 @@ impl App {
             if self.cfg.clock && self.panels[1].visible {
                 let t = chrono::Local::now().format("%H:%M").to_string();
                 b.text(w - 5, 0, 5, &t, 0x30);
+                if self.music.is_some() {
+                    b.text(w - 7, 0, 2, "♪ ", 0x30);
+                }
             }
         }
         let p = self.prompt();
@@ -2887,29 +3011,27 @@ impl App {
         let p = &self.panels[1 - i];
         let e = p.current().filter(|_| p.is_list());
         let path = e.map(|e| p.location().join(&e.os));
-        let dir = e.is_some_and(|e| e.dir);
-        let packed = p.arc.is_some();
-        let far = p.remote.is_some();
-        if path != self.peek_path || self.peek.is_none() {
-            self.peek = path.as_ref().map(|x| {
-                if dir {
-                    Err("Directory".into())
-                } else if packed {
-                    Err("In an archive: press F3 to view".into())
-                } else if far {
-                    Err("On a server: press F3 to view".into())
-                } else {
-                    Viewer::open(x).map_err(|e| e.to_string())
+        if self.peek.as_ref().is_none_or(|x| x.path != path) {
+            let source = match (&path, e) {
+                (Some(_), Some(e)) if e.name == ".." => peek::Source::Note("The directory above"),
+                (Some(_), Some(e)) if p.arc.is_some() || p.remote.is_some() => {
+                    if e.dir {
+                        peek::Source::Note("Directory")
+                    } else if let Some(a) = &p.arc {
+                        peek::Source::Inside(a.path.clone(), a.key(&e.name), e.size)
+                    } else {
+                        peek::Source::Far(vfs::join(&p.base(), &e.os), e.size)
+                    }
                 }
-            });
-            self.peek_path = path.clone();
+                (Some(x), _) => peek::Source::Here(x.clone()),
+                _ => peek::Source::Note(""),
+            };
+            self.peek = Some(Peek::new(path.clone(), source));
         }
         panel_box(b, a, "Quick view", i == self.active);
         let r = Rect::new(a.x + 1, a.y + 1, a.w - 2, a.h - 4);
-        match &mut self.peek {
-            Some(Ok(v)) => v.draw(b, r, 0x1B),
-            Some(Err(e)) => drop(b.text(r.x + 1, r.y + 1, r.w - 2, e, 0x1E)),
-            None => {}
+        if let Some(p) = &mut self.peek {
+            p.draw(b, r, self.cell);
         }
         if let Some(n) = path.as_ref().and_then(|p| p.file_name()) {
             b.text(r.x, a.y + a.h - 2, r.w, &cut(&n.to_string_lossy(), r.w), 0x1B);
@@ -2959,6 +3081,12 @@ impl App {
                 }
                 if self.cfg.key_bar {
                     key_bar(b, &["", "", "View", "", "", "", "", "", "", "Quit"]);
+                }
+            }
+            Modal::Picture(p) => p.draw(b, self.cell),
+            Modal::Music => {
+                if let Some(m) = &mut self.music {
+                    m.draw(b);
                 }
             }
             Modal::View(v) => {
@@ -3099,7 +3227,7 @@ pub fn key_bar(b: &mut Buf, labels: &[&str; 10]) {
 }
 
 /// Breaks a message into lines of at most `w` columns.
-fn wrap(s: &str, w: i32) -> Vec<String> {
+pub fn wrap(s: &str, w: i32) -> Vec<String> {
     let mut v = vec![String::new()];
     for word in s.split_whitespace() {
         let l = v.last_mut().unwrap();
