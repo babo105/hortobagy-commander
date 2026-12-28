@@ -1,6 +1,6 @@
 //! Decompressing and looking into archives. A part of the job worker.
 use super::{exists, is_link, Ask, Res, Stop, Worker};
-use crate::platform;
+use crate::{platform, plugin};
 use crate::secret::{self, Secret};
 use crate::text::Enc;
 use std::collections::HashMap;
@@ -32,9 +32,19 @@ impl Format {
             .map(|x| x.1)
     }
 
+    fn built_in(name: &str) -> bool {
+        Format::of_name(name).is_some() || name.to_lowercase().ends_with(".gz")
+    }
+
     /// Does Enter look into a file with this name?
     pub fn opens(name: &str) -> bool {
-        Format::of_name(name).is_some() || name.to_lowercase().ends_with(".gz")
+        Format::built_in(name) || plugin::opener(name).is_some()
+    }
+
+    /// The plugin that reads this archive.
+    pub(super) fn plugin(p: &Path) -> Option<Arc<plugin::Plugin>> {
+        let name = p.file_name()?.to_string_lossy();
+        if Format::built_in(&name) { None } else { plugin::opener(&name) }
     }
 
     /// Format of an existing file, by its content.
@@ -247,6 +257,13 @@ pub(super) fn is_locked(b: &sevenz_rust2::Block) -> bool {
 pub fn list(p: &Path, cancel: &Arc<AtomicBool>) -> Result<Listing, Fail> {
     let text = |e: &dyn std::fmt::Display| Fail::Other(e.to_string());
     let mut l = Listing::default();
+    if let Some(pl) = Format::plugin(p) {
+        let mut s = pl.open(p, cancel.clone()).map_err(Fail::Other)?;
+        for e in pl.list(&mut s).map_err(|e| text(&e))? {
+            l.add(&e.name, e.dir, false, e.size, e.time);
+        }
+        return Ok(l);
+    }
     let format = Format::detect(p).map_err(|e| text(&e))?.ok_or(UNKNOWN)?;
     match format {
         Format::Zip => {
@@ -483,7 +500,8 @@ impl Worker {
             g.from = archive.to_string_lossy().into_owned();
             g.to = dir.to_string_lossy().into_owned();
         }
-        let format = match self.retry(archive, |_| Format::detect(archive))? {
+        let plugin = Format::plugin(archive);
+        let format = match self.retry(archive, |_| if plugin.is_some() { Ok(Some(Format::Tar)) } else { Format::detect(archive) })? {
             Some(Some(f)) => f,
             Some(None) => {
                 self.broken(archive, UNKNOWN)?;
@@ -497,6 +515,7 @@ impl Worker {
         let zone = if cfg!(windows) { std::fs::read(stream(archive)).ok() } else { None };
         let mut t = Target { archive, dir, links: vec![], dirs: vec![], zone, picks, found: 0 };
         let mut all = match format {
+            _ if plugin.is_some() => self.unpack_plugin(&mut t, &plugin.unwrap())?,
             Format::Zip => self.unzip(&mut t)?,
             Format::SevenZ => self.un7z(&mut t)?,
             _ => self.untar(&mut t, format)?,
@@ -524,6 +543,59 @@ impl Worker {
             let _ = (path, item);
         }
         Ok(all)
+    }
+
+    fn unpack_plugin(&mut self, t: &mut Target, p: &plugin::Plugin) -> Res {
+        let opened = p.open(t.archive, self.cancel.clone()).map_err(io::Error::other);
+        let (mut s, names) = match opened.and_then(|mut s| p.list(&mut s).map(|l| (s, l))) {
+            Ok(x) => x,
+            Err(e) => {
+                self.broken(t.archive, e)?;
+                return Ok(false);
+            }
+        };
+        let names: Vec<_> = names.into_iter().enumerate().filter(|(_, e)| t.wants(&e.name)).collect();
+        {
+            let mut g = self.progress.lock().unwrap();
+            g.total += names.iter().map(|e| e.1.size).sum::<u64>();
+            g.files_total += names.iter().filter(|e| !e.1.dir).count() as u64;
+        }
+        let mut all = true;
+        for (i, e) in names {
+            let what = if e.dir { What::Dir } else { What::File };
+            let item = Item { name: e.name, what, size: e.size, time: e.time, mode: None };
+            all &= if e.dir {
+                self.extract(t, item, &mut io::empty(), true)?
+            } else {
+                match s.call("hc_extract", Some(i as u32)) {
+                    Ok(mut run) => self.extract(t, item, &mut run, true)?,
+                    Err(e) => {
+                        self.broken(t.archive, e)?;
+                        return Ok(false);
+                    }
+                }
+            };
+        }
+        Ok(all)
+    }
+
+    /// Writes what the plugin shows of a file.
+    pub(super) fn render(&mut self, file: &Path, to: &Path) -> Res {
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        let Some(p) = plugin::viewer(&name) else { return Ok(false) };
+        self.progress.lock().unwrap().from = file.to_string_lossy().into_owned();
+        let cancel = self.cancel.clone();
+        let write = || -> io::Result<()> {
+            let mut s = p.open(file, cancel).map_err(io::Error::other)?;
+            let mut run = s.call("hc_view", None).map_err(io::Error::other)?;
+            io::copy(&mut run, &mut File::create(to)?).map(drop)
+        };
+        if let Err(e) = write() {
+            let _ = std::fs::remove_file(to);
+            self.broken(file, format!("{e} ({}; Alt-F3 shows the file without a plugin)", p.name))?;
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     fn unzip(&mut self, t: &mut Target) -> Res {

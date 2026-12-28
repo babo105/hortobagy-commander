@@ -13,6 +13,7 @@ pub mod key;
 pub mod ops;
 pub mod panel;
 pub mod platform;
+mod plugin;
 mod pool;
 pub mod dialog;
 pub mod editor;

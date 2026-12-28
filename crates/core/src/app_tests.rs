@@ -52,6 +52,12 @@ impl T {
     fn has(&self, p: &str) -> bool {
         self.d.path().join(p).exists()
     }
+    /// Moves the cursor to a name.
+    fn goto(&mut self, n: &str) -> &mut T {
+        self.a.cur().goto(&n.into());
+        assert_eq!(self.on(), n);
+        self
+    }
     fn on(&self) -> String {
         self.a.panels[self.a.active].current().unwrap().name.clone()
     }
@@ -838,4 +844,40 @@ fn synchronizes_with_a_server() {
     assert_eq!(fs::read_to_string(t.d.path().join("far/home/innen.txt")).unwrap(), "innen");
     sync(&mut t, false);
     assert!(t.screen().contains("directories are the same"), "{}", t.screen());
+}
+
+#[test]
+fn plugins_open_and_show() {
+    let mut t = start();
+    fs::write(t.d.path().join("l/x.box"), "QW").unwrap();
+    fs::write(t.d.path().join("l/a.show"), "abc").unwrap();
+    t.a.reload_all();
+    t.goto("a.show").k(K::F(3));
+    assert!(t.screen().contains("aabbcc"), "{}", t.screen());
+    t.k(K::Esc).key(Key::alt(K::F(3)));
+    assert!(t.screen().contains("abc") && !t.screen().contains("aabb"));
+    t.k(K::Esc).goto("x.box").k(K::Enter);
+    assert!(t.screen().contains("1 files are not shown"), "{}", t.screen());
+    t.k(K::Enter);
+    assert!(t.screen().contains("empty") && t.screen().contains("big"));
+    t.goto("bad").k(K::F(5)).k(K::Enter);
+    assert!(t.screen().contains("this one is broken"), "{}", t.screen());
+    t.k(K::Esc);
+    while !t.a.modals.is_empty() {
+        t.k(K::Esc);
+    }
+    for n in ["dir", "big"] {
+        t.goto(n).k(K::Ins);
+    }
+    t.k(K::F(5)).k(K::Enter);
+    assert!(t.a.modals.is_empty(), "{}", t.screen());
+    assert_eq!(fs::read(t.d.path().join("r/dir/aa")).unwrap(), b"Q");
+    assert_eq!(fs::read(t.d.path().join("r/big")).unwrap().len(), 900_000);
+    t.goto("big").k(K::F(8)).k(K::Enter);
+    assert!(t.screen().contains("Archives of a plugin can only"), "{}", t.screen());
+    while !t.a.modals.is_empty() {
+        t.k(K::Esc);
+    }
+    t.a.exec(Cmd::Plugins);
+    assert!(t.screen().contains("Toy (toy.wasm)") && t.screen().contains("does not answer"), "{}", t.screen());
 }

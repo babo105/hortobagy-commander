@@ -11,7 +11,7 @@ use crate::ops::{self, Answer, Ask, Change, Dest, Fail, Job, Kind, Listing};
 use crate::panel::{self, *};
 use crate::platform::{self, TempDir};
 use crate::secret;
-use crate::{remote, ssh, vfs};
+use crate::{plugin, remote, ssh, vfs};
 use crate::syncview::{SyncOut, SyncView};
 use crate::tree::Tree;
 use crate::viewer::Viewer;
@@ -63,6 +63,7 @@ pub enum Cmd {
     Connect,
     /// Makes the two directories the same.
     Sync,
+    Plugins,
     PullDown,
     Quit,
     Drive(usize),
@@ -190,6 +191,8 @@ struct Viewing {
     shown: PathBuf,
     /// Set if the file will be edited.
     edit: Option<Home>,
+    /// No plugin is asked.
+    raw: bool,
 }
 
 /// A file of an archive or a server that is being edited in a temporary directory.
@@ -231,6 +234,8 @@ pub struct App {
     run_since: Option<Instant>,
     modals: Vec<Modal>,
     viewing: Option<Viewing>,
+    /// The next file is shown without a plugin (Alt-F3).
+    raw: bool,
     visiting: Option<Visit>,
     /// The comparison of two directories, when it is ready.
     comparing: Option<(ops::Rows, [PathBuf; 2])>,
@@ -287,6 +292,7 @@ impl App {
             run_since: None,
             modals: vec![],
             viewing: None,
+            raw: false,
             visiting: None,
             comparing: None,
             editing: None,
@@ -985,7 +991,7 @@ impl App {
         let there = a.has_file(&key);
         let picks = vec![(key.clone(), dir.path().join(&name))];
         let job = Job::extract(a.path.clone(), picks, false, false);
-        let v = Viewing { dir, name, shown: a.path.join(&key), edit: edit.then(|| Home::Archive(a.path.clone(), key)) };
+        let v = Viewing { dir, name, shown: a.path.join(&key), edit: edit.then(|| Home::Archive(a.path.clone(), key)), raw: self.raw };
         if edit && !there {
             return self.view_ready(v, true);
         }
@@ -1008,12 +1014,20 @@ impl App {
         };
         let name = ops::local_name(name.as_ref());
         let file = dir.path().join(&name);
-        let v = Viewing { dir, name, shown: path.clone(), edit: edit.then(|| Home::Server(path.clone(), old)) };
+        let v = Viewing { dir, name, shown: path.clone(), edit: edit.then(|| Home::Server(path.clone(), old)), raw: self.raw };
         if old.is_none() {
             return self.view_ready(v, true);
         }
         self.viewing = Some(v);
         self.push_job(Job::fetch(path, file));
+    }
+
+    /// A plugin turns `file` into something that the viewer can show.
+    fn render(&mut self, dir: TempDir, file: PathBuf, shown: PathBuf) {
+        let name = OsString::from(".view");
+        let to = dir.path().join(&name);
+        self.viewing = Some(Viewing { dir, name, shown, edit: None, raw: true });
+        self.push_job(Job::render(file, to));
     }
 
     /// The temporary file is ready, unless unpacking failed or was stopped.
@@ -1035,6 +1049,9 @@ impl App {
         }
         if std::fs::symlink_metadata(&file).is_err() {
             return;
+        }
+        if !v.raw && plugin::viewer(&v.name.to_string_lossy()).is_some() {
+            return self.render(v.dir, file, v.shown);
         }
         match Viewer::open(&file) {
             Ok(mut w) => {
@@ -1522,6 +1539,7 @@ impl App {
             }
             Cmd::UserMenu => self.user_menu(),
             Cmd::View => {
+                self.raw = false;
                 if let Some(p) = self.file_under_cursor() {
                     self.view(&p);
                 }
@@ -1532,9 +1550,12 @@ impl App {
                 }
             }
             Cmd::ViewIn => {
+                self.raw = true;
                 if let Some(p) = self.file_under_cursor() {
                     self.view_inside(&p);
                 }
+                // An archive or a server has taken it over by now.
+                self.raw = false;
             }
             Cmd::EditIn => {
                 if let Some(p) = self.file_under_cursor() {
@@ -1610,6 +1631,7 @@ impl App {
             }
             Cmd::Connect => self.connect(self.active),
             Cmd::Sync => self.ask_sync(),
+            Cmd::Plugins => self.show_plugins(),
             Cmd::PullDown => self.pull_down(),
             Cmd::Quit => {
                 let items = vec![Item::Text("Do you want to quit the Commander?".into())];
@@ -1774,6 +1796,12 @@ impl App {
     }
 
     fn view(&mut self, p: &Path) {
+        if p.is_file() && plugin::viewer(&p.file_name().unwrap_or_default().to_string_lossy()).is_some() {
+            return match TempDir::new() {
+                Ok(dir) => self.render(dir, p.into(), p.into()),
+                Err(e) => self.error(e),
+            };
+        }
         let ext = self.cfg.viewer.clone();
         if !ext.is_empty() && self.modals.is_empty() {
             return self.external(&ext, p);
@@ -1900,6 +1928,33 @@ impl App {
         }
     }
 
+    fn show_plugins(&mut self) {
+        let mut lines = vec![format!("Directory: {}", plugin::dir().display()), String::new()];
+        for (path, p) in plugin::all() {
+            let file = path.file_name().unwrap_or_default().to_string_lossy();
+            match p {
+                Ok(p) => {
+                    lines.push(format!("{} ({file})", p.name));
+                    for (what, masks) in [("opens", &p.archives), ("shows", &p.views)] {
+                        if !masks.is_empty() {
+                            lines.push(format!("    {what} {masks}"));
+                        }
+                    }
+                }
+                Err(e) => {
+                    lines.push(format!("{file} cannot be used:"));
+                    lines.extend(wrap(&e, 60).into_iter().map(|l| format!("    {l}")));
+                }
+            }
+        }
+        if lines.len() == 2 {
+            lines.push("There are no plugins. Copy .wasm files to this directory.".into());
+        }
+        let mut l = ListBox::new("Plugins", lines);
+        l.plain = true;
+        self.modals.push(Modal::List(l, ListAct::Help));
+    }
+
     fn ask_sync(&mut self) {
         if self.panels.iter().any(|p| p.arc.is_some()) {
             return self.message("Synchronize", NOT_INSIDE);
@@ -2007,6 +2062,7 @@ impl App {
             it("Panels on/off", "Ctrl-O", Cmd::BothOnOff),
             it("Compare directories", "", Cmd::Compare),
             it("sYnchronize directories", "Ctrl-F8", Cmd::Sync),
+            it("pluGins", "", Cmd::Plugins),
             it("connecT to SFTP server", "Ctrl-F9", Cmd::Connect),
             sep(),
             it("splIt file", "", Cmd::Split),
@@ -2957,6 +3013,7 @@ impl App {
                     Kind::Change => "Update archive",
                     Kind::Trash => "Delete",
                     Kind::Visit => "SFTP",
+                    Kind::Render => "View",
                     Kind::Compare => "Compare",
                     Kind::Sync => "Synchronize",
                     Kind::Attrs => "Attributes",
@@ -2965,7 +3022,7 @@ impl App {
                     Kind::Sums | Kind::Verify => "Checksums",
                 };
                 // These have no target and no bytes to show.
-                let short = matches!(j.kind, Kind::Delete | Kind::Trash | Kind::Attrs | Kind::Visit | Kind::Compare);
+                let short = matches!(j.kind, Kind::Delete | Kind::Trash | Kind::Attrs | Kind::Visit | Kind::Compare | Kind::Render);
                 let r = Rect::centered(60.min(w), if short { 7 } else { 12 }, w, h - 2);
                 b.shadow(r);
                 b.fill(r, ' ', 0x70);
@@ -2990,7 +3047,7 @@ impl App {
                     put("");
                     put(&bar(g.done + if g.file_done < g.file_total { g.file_done } else { 0 }, g.total));
                 }
-                if !matches!(j.kind, Kind::Visit | Kind::Compare) {
+                if !matches!(j.kind, Kind::Visit | Kind::Compare | Kind::Render) {
                     put(&format!("{} of {} files, {} bytes", commas(g.files), commas(g.files_total), commas(g.total)));
                 }
                 put("");

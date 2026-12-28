@@ -417,6 +417,7 @@ impl Worker {
 
     fn write_changed(&mut self, src: &Path, tmp: &Path, edits: &Edits) -> Result<io::Result<bool>, Stop> {
         let r = match Format::detect(src) {
+            _ if Format::plugin(src).is_some() => Err(io::Error::other("Archives of a plugin can only be read")),
             Ok(Some(Format::Zip)) => self.change_zip(src, tmp, edits)?,
             Ok(Some(Format::SevenZ)) => self.change_7z(src, tmp, edits)?,
             Ok(Some(Format::Gz)) => Err(io::Error::other("A .gz file holds only one file")),

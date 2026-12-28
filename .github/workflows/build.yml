@@ -49,6 +49,8 @@ jobs:
           version=$(sed -n 's/.*VERSION: &str = "\(.*\)";/\1/p' crates/core/src/lib.rs)
           name="hortobagy-commander-$version-windows-x64"
           mkdir -p "out/$name"
+          mkdir "out/$name/plugins"
+          cp plugins/*.wasm docs/plugins.md "out/$name/plugins"
           cp target/release/hc.exe target/release/hc-gui.exe LICENSE README.md README.hu.md "out/$name"
           python scripts/third-party.py x86_64-pc-windows-msvc > "out/$name/THIRD-PARTY.txt"
           cd out

@@ -48,6 +48,8 @@ pub enum Kind {
     Verify,
     /// Connects to servers and reads directories there.
     Visit,
+    /// A plugin prepares a file for the viewer.
+    Render,
     /// Compares directory trees.
     Compare,
     /// Makes them the same.
@@ -171,6 +173,10 @@ impl Job {
     /// Writes an edited file back to its server, unless it has changed there.
     pub fn send_back(file: PathBuf, to: PathBuf, old: Option<Info>) -> Job {
         Job::spawn(Kind::Copy, false, move |w| w.send_back(&file, &to, old))
+    }
+
+    pub fn render(file: PathBuf, to: PathBuf) -> Job {
+        Job::spawn(Kind::Render, false, move |w| w.render(&file, &to))
     }
 
     pub fn compare(sides: [PathBuf; 2], rules: Rules, out: Rows) -> Job {
