@@ -1002,7 +1002,8 @@ fn quick_view_of_everything() {
         (t.screen(), t.a.draw(80, 25).pics.len())
     };
     assert!(look("hat.txt").0.contains("123456"));
-    assert_eq!(look("a.png").1, 1);
+    let (s, n) = look("a.png");
+    assert_eq!(n, 1, "{s}");
 }
 
 #[test]

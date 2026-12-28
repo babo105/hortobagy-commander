@@ -369,10 +369,10 @@ mod tests {
 
     #[test]
     fn patterns() {
-        let v = [file("Árvíztűrő kép.JPG", false), file("b.c.txt", false), file("dir.x", true)];
+        let v = [file("Árvíztűrő kép.JPG", false), file("b.c.txt", false), file("dirs.x", true)];
         let go = |r: Rules| r.names(&v, "szülő", &HashSet::new()).into_iter().map(|n| n.unwrap_or_else(|e| format!("!{e}"))).collect::<Vec<_>>();
-        assert_eq!(go(rules("[N]")), ["Árvíztűrő kép.JPG", "b.c.txt", "dir.x"]);
-        assert_eq!(go(Rules { start: 8, step: 5, ..rules("[P] [C3] [N2-4]") }), ["szülő 008 rví.JPG", "szülő 013 .c.txt", "szülő 018 ir."]);
+        assert_eq!(go(rules("[N]")), ["Árvíztűrő kép.JPG", "b.c.txt", "dirs.x"]);
+        assert_eq!(go(Rules { start: 8, step: 5, ..rules("[P] [C3] [N2-4]") }), ["szülő 008 rví.JPG", "szülő 013 .c.txt", "szülő 018 irs"]);
         assert_eq!(go(Rules { case: 3, ..rules("[N]") })[0], "Árvíztűrő Kép.jpg");
         assert_eq!(go(Rules { case: 1, ..rules("[h][m][s][[]x][N1]") })[0], "040506[x]á.jpg");
         assert_eq!(go(Rules { search: "KÉP".into(), replace: "$1".into(), ..rules("[N]") })[0], "Árvíztűrő $1.JPG");
