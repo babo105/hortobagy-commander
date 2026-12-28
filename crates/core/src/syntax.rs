@@ -400,7 +400,7 @@ impl Scan {
                 i += l.inside[n].open.len();
                 self.enter(n);
                 Kind::Directive
-            } else if let Some(n) = Some(()).filter(|_| opens).and_then(|_| self.opened(s, i)) {
+            } else if let Some(n) = opens.then(|| self.opened(s, i)).flatten() {
                 let r = &l.rules[n];
                 i += r.open.len();
                 if let (Mode::Tag(_), Some(close)) = (self.mode, &r.close) {
@@ -487,7 +487,7 @@ impl Scan {
                 kind = Kind::Word;
             }
         } else if let Some((q, esc)) = l.quote.filter(|q| q.0 == c) {
-            let close = if next(*i + 1) == esc { (3..13).find(|k| next(*i + k) == q) } else { Some(2).filter(|_| next(*i + 2) == q) };
+            let close = if next(*i + 1) == esc { (3..13).find(|k| next(*i + k) == q) } else { (next(*i + 2) == q).then_some(2) };
             *i += close.map_or(1, |k| k + 1);
             if close.is_some() {
                 return Kind::Str;
