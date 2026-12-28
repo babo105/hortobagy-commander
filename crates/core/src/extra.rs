@@ -1,9 +1,10 @@
 //! Trash, attributes, splitting, joining and checksums. A part of the job worker.
 use super::archive::Metered;
-use super::{exists, Res, Stop, Worker};
-use crate::{platform, vfs};
+use super::{exists, Renamed, Res, Stop, Worker};
+use crate::{platform, remote, vfs};
 use crate::pool::{cores, Pool};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -191,6 +192,80 @@ impl Worker {
         g.from = from.to_string_lossy().into_owned();
         g.to = to.to_string_lossy().into_owned();
         (g.file_done, g.file_total) = (0, size);
+    }
+
+    pub(super) fn rename_all(&mut self, dir: &Path, pairs: Vec<(OsString, OsString)>, done: &Renamed) -> Res {
+        if remote::is(dir) && !self.reach(&[dir])? {
+            return Ok(false);
+        }
+        self.progress.lock().unwrap().files_total = pairs.len() as u64;
+        // Also one name in another case is an old name, where the system does not tell them apart.
+        let low = |n: &OsString| n.to_string_lossy().to_lowercase();
+        let old: HashSet<String> = pairs.iter().map(|p| low(&p.0)).collect();
+        // Files that take the name of another one step aside first.
+        let mut steps: Vec<(PathBuf, PathBuf, (OsString, OsString))> = vec![];
+        let mut all = true;
+        for (a, b) in pairs {
+            let mut from = vfs::join(dir, &a);
+            let to = vfs::join(dir, &b);
+            if old.contains(&low(&b)) {
+                let aside = vfs::temp_beside(&from);
+                self.show(&from, &to, 0);
+                match self.move_name(&from, &aside) {
+                    Ok(true) => from = aside,
+                    Ok(false) => {
+                        all = false;
+                        continue;
+                    }
+                    Err(Stop) => {
+                        self.step_back(dir, steps);
+                        return Err(Stop);
+                    }
+                }
+            }
+            steps.push((from, to, (a, b)));
+        }
+        // Those leave their old names before the others take them.
+        steps.sort_by_key(|s| s.0 != vfs::join(dir, &s.2.0));
+        while !steps.is_empty() {
+            let (from, to, names) = steps.remove(0);
+            self.show(&vfs::join(dir, &names.0), &to, 0);
+            match self.move_name(&from, &to) {
+                Ok(true) => done.lock().unwrap().push(names),
+                Ok(false) => {
+                    all = false;
+                    self.step_back(dir, vec![(from, to, names)]);
+                }
+                Err(Stop) => {
+                    steps.insert(0, (from, to, names));
+                    self.step_back(dir, steps);
+                    return Err(Stop);
+                }
+            }
+            self.progress.lock().unwrap().files += 1;
+        }
+        Ok(all)
+    }
+
+    fn move_name(&mut self, from: &Path, to: &Path) -> Res {
+        let r = self.retry(from, |_| {
+            let taken = exists(to) || !vfs::rename(from, to, false)?;
+            if taken { Err(io::Error::other(format!("{} exists already", to.display()))) } else { Ok(()) }
+        });
+        Ok(r?.is_some())
+    }
+
+    /// Files that stepped aside get their old names again.
+    fn step_back(&self, dir: &Path, steps: Vec<(PathBuf, PathBuf, (OsString, OsString))>) {
+        for (from, _, (a, _)) in steps {
+            let home = vfs::join(dir, &a);
+            if from != home {
+                let mut other = a.clone();
+                other.push(".old");
+                let home = if exists(&home) { vfs::join(dir, &other) } else { home };
+                let _ = vfs::rename(&from, &home, false);
+            }
+        }
     }
 
     pub(super) fn throw_away(&mut self, paths: &[PathBuf]) -> Res {

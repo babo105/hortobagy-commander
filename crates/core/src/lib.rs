@@ -23,6 +23,7 @@ mod pool;
 pub mod dialog;
 pub mod editor;
 mod remote;
+mod rename;
 mod secret;
 #[cfg(test)]
 mod sftp_server;

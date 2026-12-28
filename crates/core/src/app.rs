@@ -15,6 +15,7 @@ use crate::music::{self, Music, MusicOut};
 use crate::peek::{self, Peek};
 use crate::picture::{self, Picture};
 use crate::platform::{self, TempDir};
+use crate::rename::Rename;
 use crate::secret;
 use crate::window::{Window, Wish};
 use crate::{plugin, remote, ssh, vfs};
@@ -72,6 +73,8 @@ pub enum Cmd {
     Plugins,
     Music,
     Jobs,
+    /// Many files by a pattern.
+    Rename,
     PullDown,
     Quit,
     Drive(usize),
@@ -268,6 +271,8 @@ pub struct App {
     reports: Vec<Vec<String>>,
     /// A background job has ended: the panels are read again when no window is open.
     stale: bool,
+    /// Directory and names of the last renaming.
+    renamed: Option<(PathBuf, ops::Renamed)>,
     /// Pixels of a character in the window version; a terminal keeps the usual size.
     pub cell: (i32, i32),
     drive_dirs: HashMap<PathBuf, PathBuf>,
@@ -327,6 +332,7 @@ impl App {
             jobs: Jobs::default(),
             reports: vec![],
             stale: false,
+            renamed: None,
             cell: (8, 16),
             drive_dirs: HashMap::new(),
             esc: false,
@@ -675,6 +681,7 @@ impl App {
                 _ => return None,
             },
             (false, false, true, K::F(n)) => match n {
+                2 => Cmd::Rename,
                 4 => Cmd::EditNew,
                 5 => Cmd::CopyHere,
                 6 => Cmd::MoveHere,
@@ -1459,6 +1466,21 @@ impl App {
         self.ask(title, items, &[title, "Queue", "Cancel"], Act::Transfer(kind, source));
     }
 
+    fn ask_rename(&mut self) {
+        if self.panels[self.active].arc.is_some() {
+            return self.message("Rename", "Many files at once can be renamed only outside of archives.");
+        }
+        let names = self.names();
+        if names.is_empty() {
+            return;
+        }
+        let p = &self.panels[self.active];
+        let dir = p.location();
+        let files = p.all.iter().filter(|e| names.contains(&e.os)).cloned().collect();
+        let undo = self.renamed.as_ref().is_some_and(|(d, v)| *d == dir && !v.lock().unwrap().is_empty());
+        self.modals.push(Modal::Window(Box::new(Rename::new(dir, files, &p.all, undo))));
+    }
+
     /// Directory offered as a target: the other panel's.
     fn other_dir(&self) -> PathBuf {
         self.panels[1 - self.active].dir.clone()
@@ -1744,6 +1766,7 @@ impl App {
             Cmd::Sync => self.ask_sync(),
             Cmd::Plugins => self.show_plugins(),
             Cmd::Colors => self.modals.push(Modal::Window(Box::new(Colors::new(&self.cfg.theme, self.cfg.colors)))),
+            Cmd::Rename => self.ask_rename(),
             Cmd::Jobs => self.modals.push(Modal::Jobs),
             Cmd::Music => {
                 if self.music.is_some() {
@@ -2185,6 +2208,7 @@ impl App {
             it("Edit", "F4", Cmd::Edit),
             it("Copy", "F5", Cmd::Copy),
             it("Rename or move", "F6", Cmd::Move),
+            it("rename many files", "Shift-F2", Cmd::Rename),
             it("Make directory", "F7", Cmd::Mkdir),
             it("Delete", "F8", Cmd::Delete),
             it("file Attributes", "", Cmd::Attrs),
@@ -2416,7 +2440,19 @@ impl App {
                     self.error(e);
                 }
             }
-            Wish::Rename(..) => {}
+            Wish::Rename(dir, pairs) => {
+                self.modals.pop();
+                let done = ops::Renamed::default();
+                self.renamed = Some((dir.clone(), done.clone()));
+                self.push_job(Job::rename(dir, pairs, done));
+            }
+            Wish::Undo => {
+                self.modals.pop();
+                if let Some((dir, done)) = self.renamed.take() {
+                    let back = done.lock().unwrap().iter().map(|(a, b)| (b.clone(), a.clone())).collect();
+                    self.push_job(Job::rename(dir, back, ops::Renamed::default()));
+                }
+            }
         }
     }
 
@@ -3078,7 +3114,7 @@ impl App {
                     "Lines",
                     "Tree",
                 ],
-                (false, false, true) => ["", "", "", "Edit..", "Copy..", "RenMov..", "", "Wipe", "Save", ""],
+                (false, false, true) => ["", "Names", "", "Edit..", "Copy..", "RenMov..", "", "Wipe", "Save", ""],
                 _ => ["Help", "Menu", "View", "Edit", "Copy", "RenMov", "Mkdir", "Delete", "PullDn", "Quit"],
             };
             key_bar(b, &labels);

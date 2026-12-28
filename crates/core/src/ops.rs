@@ -2,6 +2,7 @@
 use crate::brake::Brake;
 use crate::secret::Secret;
 use crate::{platform, remote, vfs};
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -197,6 +198,12 @@ impl Job {
         Job::spawn(Kind::Trash, false, move |w| w.throw_away(&paths))
     }
 
+    /// Renames files in their directory, also when they swap names. Existing files are never replaced.
+    /// `done` gets the pairs that were really renamed.
+    pub fn rename(dir: PathBuf, pairs: Vec<(OsString, OsString)>, done: Renamed) -> Job {
+        Job::spawn(Kind::Move, false, move |w| w.rename_all(&dir, pairs, &done))
+    }
+
     pub fn attrs(paths: Vec<PathBuf>, a: Attrs) -> Job {
         Job::spawn(Kind::Attrs, false, move |w| {
             let mut all = true;
@@ -284,6 +291,9 @@ impl Job {
         let _ = self.answers.send(Answer::Cancel);
     }
 }
+
+/// Old and new names.
+pub type Renamed = Arc<Mutex<Vec<(OsString, OsString)>>>;
 
 struct Stop;
 /// Size and time.

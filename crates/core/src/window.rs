@@ -14,6 +14,8 @@ pub enum Wish {
     Colors(String, Palette),
     /// Old and new names in a directory.
     Rename(PathBuf, Vec<(OsString, OsString)>),
+    /// Takes the last renaming back.
+    Undo,
 }
 
 pub trait Window {

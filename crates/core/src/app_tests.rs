@@ -1041,3 +1041,42 @@ fn a_waiting_job_can_be_stopped() {
     t.k(K::Esc);
     assert!(t.a.modals.is_empty());
 }
+
+#[test]
+fn renames_many_files() {
+    let mut t = start();
+    let l = t.d.path().join("l");
+    for (n, s) in [("1.t", "one"), ("2.t", "two"), ("3.t", "three")] {
+        fs::write(l.join(n), s).unwrap();
+    }
+    t.a.reload_all();
+    let read = |n: &str| fs::read_to_string(l.join(n)).unwrap_or_default();
+    for n in ["1.t", "2.t", "3.t"] {
+        t.goto(n).k(K::Ins);
+    }
+    // 1 -> 2, 2 -> 3, 3 -> 4: each takes the name of the next one.
+    t.key(Key::shift(K::F(2))).key(Key::ctrl(K::Char('y'))).typed("[C]");
+    for _ in 0..4 { t.k(K::Tab); }
+    t.key(Key::ctrl(K::Char('y'))).typed("2");
+    let s = t.screen();
+    assert!(s.contains("3 files") && s.contains("4.t"), "{s}");
+    t.k(K::Enter);
+    assert!(t.a.modals.is_empty());
+    assert_eq!((read("1.t"), read("2.t"), read("3.t"), read("4.t")), ("".into(), "one".into(), "two".into(), "three".into()));
+    // And back.
+    t.goto("2.t").key(Key::shift(K::F(2))).k(K::F(8));
+    assert_eq!((read("1.t"), read("2.t"), read("3.t"), read("4.t")), ("one".into(), "two".into(), "three".into(), "".into()));
+    // A name in use is refused.
+    t.goto("1.t").key(Key::shift(K::F(2))).key(Key::ctrl(K::Char('y'))).typed("2");
+    assert!(t.screen().contains("Exists: 2.t"));
+    t.k(K::Enter);
+    assert!(t.screen().contains("cannot be used"));
+    t.k(K::Esc).k(K::Esc);
+    // A cycle, as the job itself sees it.
+    let p = |a: &str, b: &str| (OsString::from(a), OsString::from(b));
+    let done = ops::Renamed::default();
+    t.a.push_job(Job::rename(l.clone(), vec![p("1.t", "2.t"), p("2.t", "1.t"), p("3.t", "3.T")], done.clone()));
+    t.settle();
+    assert_eq!((read("1.t"), read("2.t"), read("3.T")), ("two".into(), "one".into(), "three".into()));
+    assert_eq!(done.lock().unwrap().len(), 3);
+}
