@@ -32,8 +32,13 @@ pub enum Cmd {
     Help,
     UserMenu,
     View,
+    /// F3 and F4 with the built-in viewer and editor, whatever is set in the configuration.
+    ViewIn,
     Edit,
+    EditIn,
     EditNew,
+    Pack,
+    Unpack,
     Copy,
     CopyHere,
     Move,
@@ -75,6 +80,8 @@ enum Act {
     Quit,
     Transfer(Kind, PathBuf, Vec<OsString>),
     Delete(PathBuf, Vec<OsString>),
+    Pack(PathBuf, Vec<OsString>),
+    Unpack(PathBuf, Vec<OsString>),
     Mkdir,
     EditNew,
     Select(bool),
@@ -379,6 +386,10 @@ impl App {
             (false, true, _, K::F(n)) => match n {
                 1 => Cmd::Drive(0),
                 2 => Cmd::Drive(1),
+                3 => Cmd::ViewIn,
+                4 => Cmd::EditIn,
+                5 => Cmd::Pack,
+                6 => Cmd::Unpack,
                 7 => Cmd::Find,
                 8 => Cmd::History,
                 9 => Cmd::Lines,
@@ -732,25 +743,32 @@ impl App {
 
     fn job_question(&mut self, q: Ask) {
         let name = |p: &Path| Item::Text(cut_left(&p.to_string_lossy(), 60));
-        let info = |p: &Path| {
-            let m = std::fs::metadata(p).ok();
-            let t = m.as_ref().and_then(|m| m.modified().ok()).map(|t| {
+        let info = |size: u64, time: Option<std::time::SystemTime>| {
+            let t = time.map(|t| {
                 chrono::DateTime::<chrono::Local>::from(t).format("%Y-%m-%d %H:%M").to_string()
             });
-            Item::Text(format!("{} bytes  {}", commas(m.map_or(0, |m| m.len())), t.unwrap_or_default()))
+            Item::Text(format!("{} bytes  {}", commas(size), t.unwrap_or_default()))
         };
+        let packing = self.modals.iter().any(|m| matches!(m, Modal::Job(j, _) if j.kind == Kind::Pack));
         use Answer::*;
         let (title, items, buttons, answers): (_, _, &[&str], &'static [Answer]) = match &q {
-            Ask::Exists { src, dst } => (
+            Ask::Exists { src, dst, size, time } => (
                 "Overwrite",
-                vec![
-                    Item::Text("The following file exists:".into()),
-                    name(dst),
-                    info(dst),
-                    Item::Text("Do you wish to write over it with:".into()),
-                    name(src),
-                    info(src),
-                ],
+                {
+                    let old = std::fs::metadata(dst).ok();
+                    let mut v = vec![
+                        Item::Text("The following file exists:".into()),
+                        name(dst),
+                        info(old.as_ref().map_or(0, |m| m.len()), old.and_then(|m| m.modified().ok())),
+                    ];
+                    if packing {
+                        v.push(Item::Text("Do you wish to replace it with the new archive?".into()));
+                    } else {
+                        v.push(Item::Text("Do you wish to write over it with:".into()));
+                        v.extend([name(src), info(*size, *time)]);
+                    }
+                    v
+                },
                 &["Overwrite", "All", "Skip", "No to all", "Cancel"],
                 &[Yes, All, Skip, SkipAll, Cancel],
             ),
@@ -770,6 +788,11 @@ impl App {
                 let mut v = vec![name(path)];
                 v.extend(wrap(what, 60).into_iter().map(Item::Text));
                 ("Error", v, &["Retry", "Skip", "No to all", "Cancel"], &[Yes, Skip, SkipAll, Cancel])
+            }
+            Ask::Broken { path, what } => {
+                let mut v = vec![name(path)];
+                v.extend(wrap(what, 60).into_iter().map(Item::Text));
+                ("Error", v, &["Continue", "Skip all errors", "Cancel"], &[Skip, SkipAll, Cancel])
             }
         };
         let mut d = Dialog::new(title, items, buttons).red();
@@ -811,6 +834,50 @@ impl App {
         self.ask(title, items, &[title, "Cancel"], Act::Transfer(kind, dir, names));
     }
 
+    /// Directory offered as a target: the other panel's.
+    fn other_dir(&self) -> PathBuf {
+        self.panels[1 - self.active].dir.clone()
+    }
+
+    fn ask_pack(&mut self) {
+        let names = self.names();
+        if names.is_empty() {
+            return;
+        }
+        let dir = self.cwd();
+        // One file gives its name to the archive, more files the name of their directory.
+        let base = match &names[..] {
+            [n] => {
+                let e = self.cur().all.iter().find(|e| e.os == *n);
+                e.map(|e| e.split().0.to_string()).unwrap_or_default()
+            }
+            _ => dir.file_name().map_or("archive".into(), |n| n.to_string_lossy().into_owned()),
+        };
+        let to = self.other_dir().join(format!("{base}.zip"));
+        let items = vec![
+            Item::Text(format!("Compress {} to the archive", quoted(&names))),
+            Item::Input(LineEdit::new(&to.to_string_lossy())),
+            Item::Text(String::new()),
+            Item::Text("The name sets the type: .zip  .7z  .tar.gz  .tar".into()),
+        ];
+        self.ask("Compress", items, &["Compress", "Cancel"], Act::Pack(dir, names));
+    }
+
+    fn ask_unpack(&mut self) {
+        let names = self.names();
+        if names.is_empty() {
+            return;
+        }
+        let items = vec![
+            Item::Text(format!("Decompress {} to the directory", quoted(&names))),
+            Item::Input(LineEdit::new(&self.other_dir().to_string_lossy())),
+            Item::Text(String::new()),
+            Item::Check("Make a directory with the name of the archive".into(), false),
+        ];
+        let dir = self.cwd();
+        self.ask("Decompress", items, &["Decompress", "Cancel"], Act::Unpack(dir, names));
+    }
+
     pub fn exec(&mut self, c: Cmd) {
         let look = self.look();
         match c {
@@ -830,6 +897,18 @@ impl App {
                     self.edit(&p);
                 }
             }
+            Cmd::ViewIn => {
+                if let Some(p) = self.file_under_cursor() {
+                    self.view_inside(&p);
+                }
+            }
+            Cmd::EditIn => {
+                if let Some(p) = self.file_under_cursor() {
+                    self.edit_inside(&p);
+                }
+            }
+            Cmd::Pack => self.ask_pack(),
+            Cmd::Unpack => self.ask_unpack(),
             Cmd::EditNew => {
                 let n = self.cur().current().filter(|e| !e.dir).map(|e| e.name.clone()).unwrap_or_default();
                 let items = vec![Item::Text("Edit the file:".into()), Item::Input(LineEdit::new(&n))];
@@ -1018,6 +1097,10 @@ impl App {
         if !ext.is_empty() && self.modals.is_empty() {
             return self.external(&ext, p);
         }
+        self.view_inside(p);
+    }
+
+    fn view_inside(&mut self, p: &Path) {
         match Viewer::open(p) {
             Ok(v) => self.modals.push(Modal::View(Box::new(v))),
             Err(e) => self.error(format!("{}: {e}", p.display())),
@@ -1029,6 +1112,10 @@ impl App {
         if !ext.is_empty() {
             return self.external(&ext, p);
         }
+        self.edit_inside(p);
+    }
+
+    fn edit_inside(&mut self, p: &Path) {
         match Editor::open(p) {
             Ok(v) => self.modals.push(Modal::Edit(Box::new(v))),
             Err(e) => self.error(format!("{}: {e}", p.display())),
@@ -1161,6 +1248,9 @@ impl App {
             it("Rename or move", "F6", Cmd::Move),
             it("Make directory", "F7", Cmd::Mkdir),
             it("Delete", "F8", Cmd::Delete),
+            sep(),
+            it("comPress", "Alt-F5", Cmd::Pack),
+            it("decOmpress", "Alt-F6", Cmd::Unpack),
             sep(),
             it("select Group", "Gray +", Cmd::Select(true)),
             it("deselecT group", "Gray -", Cmd::Select(false)),
@@ -1408,6 +1498,38 @@ impl App {
             Act::Delete(dir, names) => {
                 let items = names.iter().map(|n| (dir.join(n), PathBuf::new())).collect();
                 self.modals.push(Modal::Job(Job::start(Kind::Delete, items, false), Instant::now()));
+            }
+            Act::Pack(dir, names) => {
+                let text = text.trim();
+                if text.is_empty() {
+                    return self.error("No archive name was given");
+                }
+                let mut dst = ops::resolve(&dir, text);
+                let name = dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                if text.ends_with(['/', '\\']) || dst.is_dir() {
+                    return self.error("This is a directory; an archive name is needed");
+                }
+                if ops::Format::of_name(&name).is_none() {
+                    // Without an extension it is a ZIP; an unknown one would be misleading.
+                    if name.contains('.') {
+                        return self.error("The archive name must end in .zip, .7z, .tar.gz, .tgz or .tar");
+                    }
+                    dst.set_file_name(format!("{name}.zip"));
+                }
+                let items = names.iter().map(|n| (dir.join(n), dst.clone())).collect();
+                self.modals.push(Modal::Job(Job::start(Kind::Pack, items, false), Instant::now()));
+            }
+            Act::Unpack(dir, names) => {
+                if text.trim().is_empty() {
+                    return self.error("No target was given");
+                }
+                let to = ops::resolve(&dir, text.trim());
+                let items = names.iter().map(|n| {
+                    let own = d.check(0);
+                    let base = ops::base_name(&n.to_string_lossy()).to_string();
+                    (dir.join(n), if own { to.join(base) } else { to.clone() })
+                });
+                self.modals.push(Modal::Job(Job::start(Kind::Unpack, items.collect(), false), Instant::now()));
             }
             Act::Mkdir => {
                 let name = text.trim();
@@ -1691,7 +1813,19 @@ impl App {
         if bar == 1 {
             let labels = match self.mods {
                 (true, false, _) => ["Left", "Right", "Name", "Extens", "Time", "Size", "Unsort", "", "", ""],
-                (false, true, _) => ["Left", "Right", "", "", "", "", "Find", "History", "Lines", "Tree"],
+                // Windows itself closes the window on Alt-F4.
+                (false, true, _) => [
+                    "Left",
+                    "Right",
+                    "View..",
+                    if cfg!(windows) { "" } else { "Edit.." },
+                    "Comp",
+                    "DeComp",
+                    "Find",
+                    "Histry",
+                    "Lines",
+                    "Tree",
+                ],
                 (false, false, true) => ["", "", "", "Edit..", "Copy..", "RenMov..", "", "", "Save", ""],
                 _ => ["Help", "Menu", "View", "Edit", "Copy", "RenMov", "Mkdir", "Delete", "PullDn", "Quit"],
             };
@@ -1849,6 +1983,8 @@ impl App {
                     Kind::Copy => "Copy",
                     Kind::Move => "Rename/Move",
                     Kind::Delete => "Delete",
+                    Kind::Pack => "Compress",
+                    Kind::Unpack => "Decompress",
                 };
                 let r = Rect::centered(60.min(w), if j.kind == Kind::Delete { 7 } else { 12 }, w, h - 2);
                 b.shadow(r);

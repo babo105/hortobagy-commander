@@ -5,12 +5,21 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+
+#[path = "archive.rs"]
+mod archive;
+pub use archive::{base_name, Format};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Copy,
     Move,
     Delete,
+    /// All sources go into one archive: every item has the same target.
+    Pack,
+    /// Each source is an archive, each target a directory.
+    Unpack,
 }
 
 #[derive(Clone, Default)]
@@ -28,11 +37,13 @@ pub struct Progress {
 #[derive(Clone, Debug)]
 pub enum Ask {
     /// The target file exists.
-    Exists { src: PathBuf, dst: PathBuf },
+    Exists { src: PathBuf, dst: PathBuf, size: u64, time: Option<SystemTime> },
     /// A directory that is not empty is about to be deleted.
     DelDir(PathBuf),
     ReadOnly(PathBuf),
     Error { path: PathBuf, what: String },
+    /// An error that trying again cannot help.
+    Broken { path: PathBuf, what: String },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -200,6 +211,22 @@ impl Worker {
     }
 
     fn run(&mut self, items: Vec<(PathBuf, PathBuf)>) -> Result<(), Stop> {
+        match self.kind {
+            Kind::Pack => {
+                let sources: Vec<PathBuf> = items.iter().map(|i| i.0.clone()).collect();
+                if let Some((_, dst)) = items.first() {
+                    self.pack(&sources, dst)?;
+                }
+                return Ok(());
+            }
+            Kind::Unpack => {
+                for (s, d) in &items {
+                    self.unpack(s, d)?;
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
         // Renames on one volume need no byte counts, but the scan is cheap compared to a copy.
         for (s, _) in &items {
             self.count(s)?;
@@ -207,7 +234,7 @@ impl Worker {
         for (s, d) in &items {
             match self.kind {
                 Kind::Delete => self.delete(s, true)?,
-                Kind::Copy | Kind::Move => self.transfer_top(s, d)?,
+                _ => self.transfer_top(s, d)?,
             };
         }
         Ok(())
@@ -254,7 +281,7 @@ impl Worker {
         }
         let mut approved = false;
         if exists(dst) {
-            match self.may_replace(src, dst, &m)? {
+            match self.may_replace(src, dst, m.len(), m.modified().ok())? {
                 true => approved = true,
                 false => {
                     self.passed(m.len());
@@ -298,13 +325,13 @@ impl Worker {
         g.file_done = g.file_total;
     }
 
-    fn may_replace(&mut self, src: &Path, dst: &Path, m: &std::fs::Metadata) -> Result<bool, Stop> {
+    fn may_replace(&mut self, src: &Path, dst: &Path, size: u64, time: Option<SystemTime>) -> Result<bool, Stop> {
         let Ok(dm) = std::fs::symlink_metadata(dst) else { return Ok(true) };
         if dm.is_dir() {
             return self.refuse(dst, "A directory with this name already exists");
         }
         if self.newer_only {
-            if let (Ok(a), Ok(b)) = (m.modified(), dm.modified()) {
+            if let (Some(a), Ok(b)) = (time, dm.modified()) {
                 if a <= b {
                     return Ok(false);
                 }
@@ -312,7 +339,7 @@ impl Worker {
         }
         let ok = match self.exists {
             Some(x) => x,
-            None => match self.question(Ask::Exists { src: src.into(), dst: dst.into() })? {
+            None => match self.question(Ask::Exists { src: src.into(), dst: dst.into(), size, time })? {
                 Answer::All => {
                     self.exists = Some(true);
                     true
@@ -536,20 +563,25 @@ pub fn mask_name(mask: &str, name: &str) -> String {
     }
 }
 
+/// Path typed by the user, relative to `dir`; `~` is the home directory.
+pub fn resolve(dir: &Path, to: &str) -> PathBuf {
+    let p = match to.strip_prefix('~') {
+        Some(r) if r.is_empty() || r.starts_with(['/', '\\']) => {
+            platform::home().join(r.trim_start_matches(['/', '\\']))
+        }
+        _ => PathBuf::from(to),
+    };
+    platform::normalize(&dir.join(p))
+}
+
 /// Works out the target of every source from what the user typed.
 pub fn plan(dir: &Path, names: &[std::ffi::OsString], to: &str) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     let to = to.trim();
     if to.is_empty() {
         return Err("No target was given".into());
     }
-    let expanded = match to.strip_prefix('~') {
-        Some(r) if r.is_empty() || r.starts_with(['/', '\\']) => {
-            platform::home().join(r.trim_start_matches(['/', '\\']))
-        }
-        _ => PathBuf::from(to),
-    };
+    let target = resolve(dir, to);
     let slash = to.ends_with('/') || (cfg!(windows) && to.ends_with(['\\', ':']));
-    let target = platform::normalize(&dir.join(&expanded));
     let last = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     // On Unix a file can really be called `*`; an existing name wins over the mask.
     let masked = last.contains(['*', '?']) && !exists(&target);
@@ -584,12 +616,12 @@ fn same_name_only_case(src: &Path, target: &Path) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::fs;
 
     /// Runs a job to its end, answering every question from the list in turn.
-    fn run(kind: Kind, items: Vec<(PathBuf, PathBuf)>, answers: &[Answer]) -> Vec<Ask> {
+    pub fn run(kind: Kind, items: Vec<(PathBuf, PathBuf)>, answers: &[Answer]) -> Vec<Ask> {
         let j = Job::start(kind, items, false);
         let mut asked = vec![];
         while let Ok(a) = j.asks.recv() {
@@ -598,7 +630,7 @@ mod tests {
         }
         asked
     }
-    fn leftovers(d: &Path) -> usize {
+    pub fn leftovers(d: &Path) -> usize {
         fs::read_dir(d).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".nc2-")).count()
     }
 

@@ -21,7 +21,7 @@ cat > "$app/Info.plist" <<'P'
 <key>CFBundleIdentifier</key><string>local.nc2</string>
 <key>CFBundleExecutable</key><string>nc2-gui</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>CFBundleShortVersionString</key><string>0.2.0</string>
 <key>LSMinimumSystemVersion</key><string>11.0</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>

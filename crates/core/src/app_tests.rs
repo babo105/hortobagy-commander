@@ -259,3 +259,34 @@ fn mouse_works() {
     t.a.event(Event::Mouse(Mouse::Left, 20, 0));
     assert!(t.screen().contains("Rename or move"));
 }
+
+#[test]
+fn compresses_and_decompresses() {
+    let mut t = start();
+    t.k(K::Char('+')).typed("*.txt").k(K::Enter).key(Key::alt(K::F(5)));
+    assert!(t.screen().contains("Compress 2 files to the archive"));
+    t.k(K::Enter);
+    assert!(t.has("r/l.zip"), "{}", t.screen());
+    t.k(K::Tab).k(K::End);
+    assert_eq!(t.on(), "l.zip");
+    t.key(Key::alt(K::F(6))).k(K::Tab).k(K::Char(' ')).k(K::Enter);
+    assert_eq!(fs::read_to_string(t.d.path().join("l/l/level.txt")).unwrap(), "kedves");
+    // Something that is not an archive.
+    t.k(K::Tab).key(Key::alt(K::Char('b'))).k(K::Esc).key(Key::alt(K::F(6))).k(K::Enter);
+    assert!(t.screen().contains("not an archive"));
+    t.k(K::Enter);
+    assert!(t.a.modals.is_empty());
+}
+
+#[test]
+fn key_bar_follows_modifiers() {
+    let mut t = start();
+    let mut bar = |c, a, s| {
+        t.a.event(Event::Mods(c, a, s));
+        t.a.draw(80, 25).row(24)
+    };
+    assert!(bar(false, true, false).contains("5Comp   6DeComp 7Find"));
+    assert!(bar(true, false, false).contains("3Name   4Extens 5Time"));
+    assert!(bar(false, false, true).contains("5Copy.. 6RenMov"));
+    assert!(bar(false, false, false).contains("5Copy   6RenMov"));
+}

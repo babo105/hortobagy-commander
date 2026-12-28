@@ -49,6 +49,28 @@ fn key(k: event::KeyEvent) -> Option<Key> {
     Some(Key::new(code, c, a, s))
 }
 
+/// State of Ctrl, Alt and Shift. Terminals do not report these keys alone, so the system is asked.
+#[cfg(windows)]
+fn modifiers() -> (bool, bool, bool) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
+    let down = |k: u16| unsafe { GetAsyncKeyState(k as i32) } < 0;
+    (down(VK_CONTROL), down(VK_MENU), down(VK_SHIFT))
+}
+#[cfg(target_os = "macos")]
+fn modifiers() -> (bool, bool, bool) {
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn CGEventSourceFlagsState(state: i32) -> u64;
+    }
+    // 0: kCGEventSourceStateCombinedSessionState
+    let f = unsafe { CGEventSourceFlagsState(0) };
+    (f & 0x40000 != 0, f & 0x80000 != 0, f & 0x20000 != 0)
+}
+#[cfg(not(any(windows, target_os = "macos")))]
+fn modifiers() -> (bool, bool, bool) {
+    (false, false, false)
+}
+
 fn convert(e: event::Event) -> Option<Event> {
     Some(match e {
         event::Event::Key(k) if k.kind != KeyEventKind::Release => Event::Key(key(k)?),
@@ -179,11 +201,13 @@ fn run(app: &mut App) -> io::Result<()> {
     let mut screen = Screen::new()?;
     let mut size = terminal::size()?;
     let mut dirty = true;
+    let mut mods = (false, false, false);
+    let asks = cfg!(any(windows, target_os = "macos"));
     loop {
         if dirty {
             screen.show(app.draw(size.0 as i32, size.1 as i32))?;
         }
-        let wait = if app.busy() { 15 } else { 500 };
+        let wait = if app.busy() { 15 } else if asks { 60 } else { 500 };
         dirty = false;
         if event::poll(Duration::from_millis(wait))? {
             // Take everything that is waiting, so that a held key never lags behind the drawing.
@@ -202,6 +226,12 @@ fn run(app: &mut App) -> io::Result<()> {
                     break;
                 }
             }
+        }
+        let now = modifiers();
+        if now != mods {
+            mods = now;
+            app.event(Event::Mods(now.0, now.1, now.2));
+            dirty = true;
         }
         dirty |= app.tick();
         if app.requests.drain(..).any(|r| r == Request::Quit) {

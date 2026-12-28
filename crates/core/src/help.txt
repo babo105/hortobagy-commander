@@ -1,3 +1,5 @@
+Hold down Alt, Ctrl or Shift: the bottom line shows what F1-F10 do then.
+
 PANELS
   Tab              other panel
   Up Down          move; Left Right: column, or page in the full view
@@ -27,7 +29,9 @@ FILES
   F5   copy                      Shift-F5  copy to another name here
   F6   rename or move            Shift-F6  rename here
   F7   make directory            F8   delete
-  Alt-F7  find file              Alt-F10  directory tree
+  Alt-F5  compress: zip, 7z, tar.gz, tar
+  Alt-F6  decompress             Alt-F7   find file
+  Alt-F10 directory tree         Alt-F3   built-in viewer
   In the target name * and ? work as in DOS: *.txt to *.bak
 
 SORTING

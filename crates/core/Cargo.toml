@@ -7,11 +7,15 @@ edition.workspace = true
 arboard = { version = "3", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 encoding_rs = "0.8"
+flate2 = "1"
 portable-pty = "0.9"
 same-file = "1"
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["bzip2", "compress", "util"] }
+tar = { version = "0.4", default-features = false }
 unicode-normalization = "0.1"
 unicode-width = "0.2"
 vt100 = "0.16"
+zip = { version = "9", default-features = false, features = ["bzip2", "deflate", "deflate64", "lzma"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

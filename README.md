@@ -35,11 +35,15 @@ F1 mutatja az összes billentyűt. Amit érdemes tudni:
 - Beállítások, felhasználói menü (`nc.mnu`) és kiterjesztések (`nc.ext`): Windowson `%APPDATA%\NC2`,
   Macen `~/Library/Application Support/NC2`. Az `nc.mnu` és az `nc.ext` az F9 Commands menüből szerkeszthető.
 - Az `nc2.ini` `editor=` és `viewer=` sorában külső program adható meg, például `editor=code`.
+- Tömörítés: Alt-F5 (zip, 7z, tar.gz, tar; a típust a név végződése adja). Kibontás: Alt-F6 (ezek és az önálló gz).
+  Jelszóval védett archívumot és rar fájlt nem kezel.
+- Az Alt, a Ctrl és a Shift nyomva tartására az alsó sor az F1-F10 akkori jelentését mutatja
+  (Linuxon csak az ablakos változatban).
 - A törlés végleges, nem a Lomtárba kerül, mint az eredetiben.
 
 ## Ami az eredetiből még hiányzik
 
-Tömörített fájlok (Alt-F5, Alt-F9), könyvtárak szinkronizálása, fájlattribútumok, darabolás és egyesítés,
+Könyvtárak szinkronizálása, fájlattribútumok, darabolás és egyesítés,
 az egész lemez előre beolvasott NCD fája.
 
 ## Betűkészlet
