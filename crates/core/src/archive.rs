@@ -311,6 +311,106 @@ pub fn list(p: &Path, cancel: &Arc<Brake>) -> Result<Listing, Fail> {
     }
 }
 
+/// Hands the files that `wanted` picks to `each`, which returns false to stop. Asks for no password.
+pub fn each_file(
+    p: &Path,
+    cancel: &Arc<Brake>,
+    wanted: &mut dyn FnMut(&str) -> bool,
+    each: &mut dyn FnMut(&str, &mut dyn Read) -> bool,
+) -> io::Result<()> {
+    let other = |e: &dyn std::fmt::Display| io::Error::other(e.to_string());
+    if let Some(pl) = Format::plugin(p) {
+        let mut s = pl.open(p, cancel.clone()).map_err(io::Error::other)?;
+        for (i, e) in pl.list(&mut s)?.into_iter().enumerate() {
+            let Some(name) = key_of(&e.name).filter(|n| !e.dir && wanted(n)) else { continue };
+            let mut run = s.call("hc_extract", Some(i as u32)).map_err(|e| other(&e))?;
+            if !each(&name, &mut run) {
+                break;
+            }
+        }
+        return Ok(());
+    }
+    let format = Format::detect(p)?.ok_or_else(|| other(&UNKNOWN))?;
+    let src = || File::open(p).map(|f| Metered { inner: f, count: Arc::new(|_| ()), cancel: cancel.clone() }).map(BufReader::new);
+    match format {
+        Format::Zip => {
+            let mut z = zip::ZipArchive::new(src()?)?;
+            let key = secret::get(p);
+            let mut locked = false;
+            for i in 0..z.len() {
+                let name = z.by_index_data(i).ok().filter(|e| !e.is_dir() && !e.is_symlink()).and_then(|e| key_of(&zip_name(e.name_raw())));
+                let Some(name) = name.filter(|n| wanted(n)) else { continue };
+                let e = match &key {
+                    Some(k) => z.by_index_decrypt(i, k.as_bytes()),
+                    None => z.by_index(i),
+                };
+                match e {
+                    Ok(mut e) => {
+                        if !each(&name, &mut e) {
+                            return Ok(());
+                        }
+                    }
+                    Err(_) => locked = true,
+                }
+            }
+            if locked { Err(other(&"Some files could not be opened")) } else { Ok(()) }
+        }
+        Format::SevenZ => {
+            let Seven { archive: a, pass, .. } = open_7z(p).map_err(|e| other(&e))?;
+            let mut src = src()?;
+            let mut needed = vec![false; a.blocks.len()];
+            for (f, b) in a.files.iter().zip(&a.stream_map.file_block_index) {
+                if let Some(b) = b.filter(|_| !f.is_anti_item && key_of(f.name()).is_some_and(|n| wanted(&n))) {
+                    needed[b] = true;
+                }
+            }
+            for i in (0..needed.len()).filter(|i| needed[*i]) {
+                let mut on = true;
+                sevenz_rust2::BlockDecoder::new(1, i, &a, &pass, &mut src)
+                    .for_each_entries(&mut |e: &sevenz_rust2::ArchiveEntry, rd: &mut dyn Read| {
+                        if let Some(n) = key_of(e.name()).filter(|n| !e.is_directory() && wanted(n)) {
+                            on = each(&n, rd);
+                        }
+                        // The next file starts where this one ends.
+                        if on {
+                            io::copy(rd, &mut io::sink())?;
+                        }
+                        Ok(on)
+                    })
+                    .map_err(|e| other(&e))?;
+                if !on {
+                    break;
+                }
+            }
+            Ok(())
+        }
+        Format::Gz => {
+            let name = base_name(&p.file_name().unwrap_or_default().to_string_lossy()).to_string();
+            if wanted(&name) {
+                each(&name, &mut flate2::bufread::MultiGzDecoder::new(src()?));
+            }
+            Ok(())
+        }
+        Format::Tar | Format::TarGz => {
+            let rd: Box<dyn Read> = if format == Format::Tar { Box::new(src()?) } else { Box::new(flate2::bufread::MultiGzDecoder::new(src()?)) };
+            for e in tar::Archive::new(rd).entries()? {
+                let mut e = e?;
+                let kind = e.header().entry_type();
+                if !matches!(kind, tar::EntryType::Regular | tar::EntryType::Continuous | tar::EntryType::GNUSparse) {
+                    continue;
+                }
+                let name = key_of(&tar_text(&e.path_bytes()));
+                if let Some(n) = name.filter(|n| wanted(n)) {
+                    if !each(&n, &mut e) {
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 fn list_tar<R: Read>(entries: tar::Entries<R>, l: &mut Listing, cancel: &Brake) -> io::Result<()> {
     for e in entries {
         if cancel.stopped() {

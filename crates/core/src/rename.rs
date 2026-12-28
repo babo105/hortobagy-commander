@@ -8,7 +8,7 @@ use chrono::{DateTime, Local};
 use regex::{NoExpand, Regex, RegexBuilder};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Letter case of the new names.
 const CASES: [&str; 4] = ["as it is", "lower", "UPPER", "First Letters"];
@@ -121,6 +121,14 @@ fn problem(n: &str) -> Option<&'static str> {
     (n.len() > 255).then_some("Too long")
 }
 
+/// The new name in the directory of the old one.
+fn beside(e: &Entry, n: &str) -> OsString {
+    match Path::new(&e.os).parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(p) => p.join(n).into(),
+        None => n.into(),
+    }
+}
+
 impl Rules {
     fn finder(&self) -> Result<Option<Regex>, String> {
         if self.search.is_empty() {
@@ -164,12 +172,16 @@ impl Rules {
         };
         let mut v: Vec<Result<String, String>> = files.iter().enumerate().map(one).collect();
         let mut seen: HashMap<String, usize> = HashMap::new();
-        for n in v.iter().flatten() {
-            *seen.entry(n.to_lowercase()).or_default() += 1;
+        // In a list of found files the names can be in different directories.
+        let place = |e: &Entry, n: &str| beside(e, n).to_string_lossy().to_lowercase();
+        for (e, n) in files.iter().zip(&v) {
+            if let Ok(n) = n {
+                *seen.entry(place(e, n)).or_default() += 1;
+            }
         }
-        for r in &mut v {
+        for (e, r) in files.iter().zip(&mut v) {
             let Ok(n) = r else { continue };
-            let low = n.to_lowercase();
+            let low = place(e, n);
             if seen[&low] > 1 {
                 *r = Err(format!("Twice: {n}"));
             } else if others.contains(&low) {
@@ -243,7 +255,7 @@ impl Rename {
             return Wish::Message("Rename".into(), format!("{bad} of the new names cannot be used. They are marked in the list."));
         }
         let pairs = self.files.iter().zip(&self.new).filter_map(|(e, n)| Some((e, n.as_ref().ok()?))).filter(|(e, n)| e.name != **n);
-        let pairs: Vec<_> = pairs.map(|(e, n)| (e.os.clone(), OsString::from(n))).collect();
+        let pairs: Vec<_> = pairs.map(|(e, n)| (e.os.clone(), beside(e, n))).collect();
         if pairs.is_empty() { Wish::Message("Rename".into(), "The new names are the same as the old ones.".into()) } else { Wish::Rename(self.dir.clone(), pairs) }
     }
 }

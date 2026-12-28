@@ -6,7 +6,7 @@ use crate::console::Console;
 use crate::dialog::*;
 use crate::edit::LineEdit;
 use crate::editor::{EdOut, Editor};
-use crate::find::Find;
+use crate::find::{Find, Hit, Query};
 use crate::jobs::{self, Jobs, JobsOut, Work};
 use crate::key::*;
 use crate::ops::{self, Answer, Ask, Change, Dest, Fail, Job, Kind, Listing};
@@ -24,7 +24,7 @@ use crate::theme::{self, Colors};
 use crate::tree::Tree;
 use crate::viewer::Viewer;
 use crate::{NAME, VERSION};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
@@ -164,7 +164,11 @@ enum ListAct {
 
 struct Search {
     find: Option<Find>,
-    paths: Vec<PathBuf>,
+    root: PathBuf,
+    query: Query,
+    hits: Vec<Hit>,
+    /// Files that could not be read.
+    unread: u64,
     list: ListBox,
 }
 
@@ -271,6 +275,12 @@ pub struct App {
     reports: Vec<Vec<String>>,
     /// A background job has ended: the panels are read again when no window is open.
     stale: bool,
+    /// The last search; its settings are offered again.
+    query: Query,
+    /// The next viewer starts at this text.
+    needle: Option<String>,
+    /// The cursor goes to this name in the next archive.
+    deep: Option<String>,
     /// Directory and names of the last renaming.
     renamed: Option<(PathBuf, ops::Renamed)>,
     /// Pixels of a character in the window version; a terminal keeps the usual size.
@@ -332,6 +342,9 @@ impl App {
             jobs: Jobs::default(),
             reports: vec![],
             stale: false,
+            query: Query::default(),
+            needle: None,
+            deep: None,
             renamed: None,
             cell: (8, 16),
             drive_dirs: HashMap::new(),
@@ -796,6 +809,12 @@ impl App {
         }
         if key.ctrl {
             match key.k {
+                // From a list of found files to the place of this one.
+                K::PgUp if self.cur().found.is_some() && self.cur().current().is_some_and(|e| !e.up()) => {
+                    if let Some(p) = self.cur().current_path() {
+                        self.go_file(&p);
+                    }
+                }
                 K::PgUp => self.chdir(Path::new("..")),
                 K::PgDn => {
                     let Some(e) = self.cur().current().cloned() else { return true };
@@ -814,7 +833,7 @@ impl App {
                     self.chdir(&r);
                 }
                 K::Enter | K::Char('j') => {
-                    if let Some(n) = self.cur().current().map(|e| platform::quote(&e.name)) {
+                    if let Some(n) = self.cur().current().map(|e| platform::quote(&e.os.to_string_lossy())) {
                         self.line.insert(&format!("{n} "));
                     }
                 }
@@ -941,7 +960,7 @@ impl App {
             return self.open_archive(path);
         }
         if e.exec && !platform::is_gui_program(&path) {
-            let n = platform::quote(&e.name);
+            let n = platform::quote(&e.os.to_string_lossy());
             return self.run(&if cfg!(windows) { n } else { format!("./{n}") });
         }
         if let Err(e) = platform::open(&path) {
@@ -951,6 +970,7 @@ impl App {
 
     /// Reads the names in an archive, then shows them in the active panel.
     fn open_archive(&mut self, path: PathBuf) {
+        self.deep = None;
         self.read_archive(self.active, path, false);
     }
 
@@ -993,6 +1013,13 @@ impl App {
             notes.push(format!("{} files are not shown: their names point outside the archive.", list.refused));
         }
         self.panels[r.panel].open_archive(r.path, list, r.stamp, look);
+        if let Some(k) = self.deep.take() {
+            let (dir, name) = k.rsplit_once('/').unwrap_or(("", &k));
+            if !dir.is_empty() {
+                let _ = self.panels[r.panel].chdir(Path::new(dir), look);
+            }
+            self.panels[r.panel].goto(&name.into());
+        }
         self.peek = None;
         if !notes.is_empty() {
             self.error(notes.join(" "));
@@ -1024,15 +1051,21 @@ impl App {
         }
         let p = &self.panels[self.active];
         let Some(a) = &p.arc else { return };
-        let (key, name) = (a.key(name), OsString::from(name.rsplit('/').next().unwrap_or(name)));
+        let key = a.key(name);
+        let (archive, there) = (a.path.clone(), a.has_file(&key));
+        self.open_from(archive, key, there, edit);
+    }
+
+    /// `there`: the file is in the archive; a new one can only be edited.
+    fn open_from(&mut self, archive: PathBuf, key: String, there: bool, edit: bool) {
+        let name = OsString::from(key.rsplit('/').next().unwrap_or(&key));
         let dir = match TempDir::new() {
             Ok(d) => d,
             Err(e) => return self.error(e),
         };
-        let there = a.has_file(&key);
         let picks = vec![(key.clone(), dir.path().join(&name))];
-        let job = Job::extract(a.path.clone(), picks, false, false);
-        let v = Viewing { dir, name, shown: a.path.join(&key), edit: edit.then(|| Home::Archive(a.path.clone(), key)), raw: self.raw };
+        let job = Job::extract(archive.clone(), picks, false, false);
+        let v = Viewing { dir, name, shown: archive.join(&key), edit: edit.then(|| Home::Archive(archive, key)), raw: self.raw };
         if edit && !there {
             return self.view_ready(v, true);
         }
@@ -1113,6 +1146,7 @@ impl App {
                 w.path = v.shown;
                 w.temp = Some(v.dir);
                 self.modals.push(Modal::View(Box::new(w)));
+                self.seek_needle();
             }
             Err(e) => self.error(format!("{}: {e}", v.shown.display())),
         }
@@ -1120,8 +1154,8 @@ impl App {
 
     fn run_macros(&mut self, cmds: &[String]) {
         let dir = self.cwd();
-        let name = self.cur().current().map(|e| e.name.clone()).unwrap_or_default();
-        let names: Vec<String> = self.cur().targets().iter().map(|e| e.name.clone()).collect();
+        let name = self.cur().current().map(|e| e.os.to_string_lossy().into_owned()).unwrap_or_default();
+        let names: Vec<String> = self.cur().targets().iter().map(|e| e.os.to_string_lossy().into_owned()).collect();
         let mut list = || {
             let p = platform::temp_beside(&std::env::temp_dir().join("list"));
             std::fs::write(&p, names.join("\n") + "\n").map(|()| p)
@@ -1274,11 +1308,12 @@ impl App {
                 Modal::Find(s) => {
                     let Some(f) = &s.find else { continue };
                     let done = f.finished();
-                    while let Ok(p) = f.hits.try_recv() {
-                        s.list.items.push(p.to_string_lossy().into_owned());
+                    while let Ok(h) = f.hits.try_recv() {
+                        s.list.items.push(h.text(&s.root));
                         s.list.hot.push(None);
-                        s.paths.push(p);
+                        s.hits.push(h);
                     }
+                    s.unread = f.unread.load(std::sync::atomic::Ordering::Relaxed);
                     if done {
                         s.find = None;
                     }
@@ -1443,7 +1478,7 @@ impl App {
             return;
         }
         let (p, o) = (&self.panels[self.active], &self.panels[1 - self.active]);
-        let to = if here || p.location() == o.location() {
+        let to = if here || p.location() == o.location() && p.found.is_none() {
             if let [n] = &names[..] { n.to_string_lossy().into_owned() } else { String::new() }
         } else if o.arc.is_some() {
             // The slash at the end tells an archive from a file to be overwritten.
@@ -1698,7 +1733,7 @@ impl App {
             Cmd::Pack => self.ask_pack(),
             Cmd::Unpack => self.ask_unpack(),
             Cmd::EditNew => {
-                let n = self.cur().current().filter(|e| !e.dir).map(|e| e.name.clone()).unwrap_or_default();
+                let n = self.cur().current().filter(|e| !e.dir).map(|e| e.os.to_string_lossy().into_owned()).unwrap_or_default();
                 let items = vec![Item::Text("Edit the file:".into()), Item::Input(LineEdit::new(&n))];
                 self.ask("Edit", items, &["Edit", "Cancel"], Act::EditNew);
             }
@@ -1841,13 +1876,18 @@ impl App {
                 self.active = 1 - self.active;
             }
             Cmd::Find => {
+                let q = &self.query;
                 let items = vec![
-                    Item::Text("File name (* and ? allowed)".into()),
-                    Item::Input(LineEdit::new("*")),
+                    Item::Text("File names, like *.rs;*.toml".into()),
+                    Item::Input(LineEdit::new(if q.mask.is_empty() { "*" } else { &q.mask })),
                     Item::Text("Containing text".into()),
-                    Item::Input(LineEdit::default()),
+                    Item::Input(LineEdit::new(&q.text)),
                     Item::Text(String::new()),
                     Item::Check("Search the entire disk".into(), false),
+                    Item::Check("Case sensitive".into(), q.case),
+                    Item::Check("Whole words".into(), q.words),
+                    Item::Check("Regular expression".into(), q.regex),
+                    Item::Check("Search in archives, too".into(), q.inside),
                 ];
                 self.ask("Find File", items, &["Find", "Cancel"], Act::Find);
             }
@@ -2308,10 +2348,18 @@ impl App {
                 },
                 K::Enter => self.go_found(),
                 K::F(3) => {
-                    if let Some(p) = s.paths.get(s.list.cur).cloned() {
-                        self.view(&p);
+                    if let Some(h) = s.hits.get(s.list.cur).cloned() {
+                        // The viewer opens at the text.
+                        let line = h.line.as_ref().map(|l| l.1.chars().take(80).collect());
+                        self.needle = if s.query.regex { line } else { Some(s.query.text.clone()) }.filter(|t| !t.is_empty());
+                        match h.inside {
+                            Some(key) => self.open_from(h.path, key, true, false),
+                            None => self.view(&h.path),
+                        }
+                        self.seek_needle();
                     }
                 }
+                K::F(5) => self.found_to_panel(),
                 _ => drop(s.list.key(key)),
             },
             Modal::Music => {
@@ -2500,14 +2548,53 @@ impl App {
 
     fn go_found(&mut self) {
         let Some(Modal::Find(s)) = self.modals.last() else { return };
-        let Some(p) = s.paths.get(s.list.cur).cloned() else { return };
+        let Some(h) = s.hits.get(s.list.cur).cloned() else { return };
         self.modals.pop();
+        self.go_file(&h.path);
+        if h.inside.is_some() {
+            self.deep = h.inside;
+            self.read_archive(self.active, h.path, false);
+        }
+    }
+
+    /// The directory of a file, with the cursor on it.
+    fn go_file(&mut self, p: &Path) {
         if let (Some(d), Some(n)) = (p.parent(), p.file_name()) {
             if !self.panels[self.active].is_list() {
                 self.panels[self.active].mode = self.panels[self.active].list_mode;
             }
             self.chdir(d);
             self.cur().goto(&n.to_os_string());
+        }
+    }
+
+    /// The files found become the contents of the active panel.
+    fn found_to_panel(&mut self) {
+        let Some(Modal::Find(s)) = self.modals.last() else { return };
+        let mut seen = HashSet::new();
+        let paths: Vec<PathBuf> = s.hits.iter().filter_map(|h| h.path.strip_prefix(&s.root).ok()).filter(|p| seen.insert(*p)).map(PathBuf::from).collect();
+        if paths.is_empty() {
+            return;
+        }
+        let what = [&s.query.mask, &s.query.text].into_iter().filter(|t| !t.is_empty()).cloned().collect::<Vec<_>>().join(" ");
+        let found = FoundView { title: format!("Found: {what}"), paths };
+        let (root, look) = (s.root.clone(), self.look());
+        self.modals.pop();
+        let p = self.cur();
+        if !p.is_list() {
+            p.mode = p.list_mode;
+        }
+        p.show_found(root, found, look);
+        p.step(1);
+        self.peek = None;
+    }
+
+    fn seek_needle(&mut self) {
+        if let Some(Modal::View(v)) = self.modals.last_mut() {
+            if let Some(n) = self.needle.take() {
+                v.needle = n;
+                v.search();
+            }
         }
     }
 
@@ -2816,10 +2903,17 @@ impl App {
                 self.panels[i].reload(look);
             }
             Act::Find => {
-                let dir = if d.check(0) { platform::root(&self.cwd()) } else { self.cwd() };
+                let root = if d.check(0) { platform::root(&self.cwd()) } else { self.cwd() };
                 let list = ListBox::new("Find File", vec![]);
-                let find = Some(Find::start(dir, text, d.input(1)));
-                self.modals.push(Modal::Find(Search { find, paths: vec![], list }));
+                let [_, case, words, regex, inside] = [0, 1, 2, 3, 4].map(|i| d.check(i));
+                self.query = Query { mask: text, text: d.input(1), case, words, regex, inside };
+                match Find::start(root.clone(), self.query.clone()) {
+                    Ok(f) => {
+                        let query = self.query.clone();
+                        self.modals.push(Modal::Find(Search { find: Some(f), root, query, hits: vec![], unread: 0, list }));
+                    }
+                    Err(e) => self.error(e),
+                }
             }
             Act::ViewSearch => {
                 if let Some(Modal::View(v)) = self.modals.last_mut() {
@@ -3239,8 +3333,9 @@ impl App {
             Modal::Find(s) => {
                 let r = Rect::centered((w - 8).max(30.min(w)), (h - 6).max(8), w, h - 1);
                 s.list.title = match &s.find {
-                    Some(_) => format!("Searching... {} found", s.paths.len()),
-                    None => format!("{} files found", s.paths.len()),
+                    Some(_) => format!("Searching... {} found", s.hits.len()),
+                    None if s.unread > 0 => format!("{} files found, {} could not be read", s.hits.len(), s.unread),
+                    None => format!("{} files found", s.hits.len()),
                 };
                 s.list.draw(b, Some(r));
                 if let Some(f) = &s.find {
@@ -3248,7 +3343,7 @@ impl App {
                     b.text(r.x + 2, r.y + r.h - 1, r.w - 4, &format!(" {now} "), 0x30);
                 }
                 if self.cfg.key_bar {
-                    key_bar(b, &["", "", "View", "", "", "", "", "", "", "Quit"]);
+                    key_bar(b, &["", "", "View", "", "Panel", "", "", "", "", "Quit"]);
                 }
             }
             Modal::Picture(p) => p.draw(b, self.cell),

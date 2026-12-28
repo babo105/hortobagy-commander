@@ -54,8 +54,7 @@ impl T {
     }
     /// Moves the cursor to a name.
     fn goto(&mut self, n: &str) -> &mut T {
-        self.a.cur().goto(&n.into());
-        assert_eq!(self.on(), n);
+        assert!(self.a.cur().goto(&n.into()), "{n}");
         self
     }
     fn on(&self) -> String {
@@ -1079,4 +1078,54 @@ fn renames_many_files() {
     t.settle();
     assert_eq!((read("1.t"), read("2.t"), read("3.T")), ("two".into(), "one".into(), "three".into()));
     assert_eq!(done.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn searches_into_a_panel() {
+    let mut t = start();
+    let l = t.d.path().join("l");
+    fs::write(l.join("docs/a.md"), "egy\nkulcs itt\n").unwrap();
+    fs::write(l.join("src/b.md"), "KULCS").unwrap();
+    t.a.reload_all();
+    t.goto("docs").key(Key::alt(K::F(5))).k(K::Home);
+    for _ in 0..40 { t.k(K::Del); }
+    t.typed("a.zip").k(K::Enter);
+    let find = |t: &mut T, inside: bool| {
+        t.key(Key::alt(K::F(7))).key(Key::ctrl(K::Char('y'))).typed("*.md").k(K::Tab).key(Key::ctrl(K::Char('y'))).typed("kulcs");
+        if inside {
+            for _ in 0..5 { t.k(K::Tab); }
+            t.k(K::Char(' '));
+        }
+        t.k(K::Enter);
+    };
+    find(&mut t, true);
+    let s = t.screen();
+    assert!(s.contains("3 files found") && s.contains("a.md:2: kulcs itt"), "{s}");
+    // F3 shows the text itself, also from an archive.
+    t.k(K::Home).k(K::F(3));
+    assert!(matches!(t.a.modals.last(), Some(Modal::View(_))));
+    assert!(t.screen().contains("kulcs itt"));
+    t.k(K::Esc).k(K::Enter);
+    let on = t.a.panels[0].location();
+    assert!(on.ends_with("a.zip/docs") || on.ends_with("docs"), "{on:?}");
+    assert_eq!(t.on(), "a.md");
+    t.a.chdir(&l);
+    // As a panel: copying and deleting work from several directories at once.
+    find(&mut t, false);
+    t.k(K::F(5));
+    let s = t.screen();
+    assert!(s.contains("Found: *.md kulcs") && t.a.panels[0].all.len() == 4, "{s}");
+    t.goto(&["docs", "a.md"].join(std::path::MAIN_SEPARATOR_STR)).k(K::Ins);
+    t.goto(&["src", "b.md"].join(std::path::MAIN_SEPARATOR_STR)).k(K::Ins);
+    t.k(K::F(5)).k(K::Enter);
+    let r = t.d.path().join("r");
+    assert!(r.join("a.md").is_file() && r.join("b.md").is_file());
+    // The cursor is on the last file: its directory.
+    t.goto(&["src", "b.md"].join(std::path::MAIN_SEPARATOR_STR)).key(Key::ctrl(K::PgUp));
+    assert_eq!((t.on(), t.a.panels[0].dir.clone()), ("b.md".into(), l.join("src")));
+    // `..` leaves the list.
+    t.a.chdir(&l);
+    find(&mut t, false);
+    t.k(K::F(5)).k(K::Home).k(K::Enter);
+    assert!(t.a.panels[0].found.is_none() && t.a.panels[0].dir == l);
 }

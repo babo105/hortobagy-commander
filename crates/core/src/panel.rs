@@ -74,25 +74,43 @@ pub fn read_dir(dir: &Path) -> std::io::Result<Vec<Entry>> {
     }
     for e in std::fs::read_dir(dir)? {
         let e = e?;
-        let os = e.file_name();
-        let name = os.to_string_lossy().into_owned();
-        let Ok(lm) = e.metadata() else { continue };
-        let link = lm.file_type().is_symlink();
-        let m = if link { std::fs::metadata(e.path()).unwrap_or_else(|_| lm.clone()) } else { lm.clone() };
-        v.push(Entry {
-            dir: m.is_dir(),
-            link,
-            hidden: platform::is_hidden(&lm, &name),
-            exec: !m.is_dir() && platform::is_exec(&e.path(), &m),
-            size: if m.is_dir() { 0 } else { m.len() },
-            time: m.modified().ok(),
-            mode: None,
-            sel: false,
-            name,
-            os,
-        });
+        if let Ok(lm) = e.metadata() {
+            v.push(entry(&e.path(), e.file_name(), lm));
+        }
     }
     Ok(v)
+}
+
+/// `os` is the name in the panel's directory, or a path below it.
+fn entry(p: &Path, os: OsString, lm: std::fs::Metadata) -> Entry {
+    let name = p.file_name().unwrap_or(&os).to_string_lossy().into_owned();
+    let link = lm.file_type().is_symlink();
+    let m = if link { std::fs::metadata(p).unwrap_or_else(|_| lm.clone()) } else { lm.clone() };
+    Entry {
+        dir: m.is_dir(),
+        link,
+        hidden: platform::is_hidden(&lm, &name),
+        exec: !m.is_dir() && platform::is_exec(p, &m),
+        size: if m.is_dir() { 0 } else { m.len() },
+        time: m.modified().ok(),
+        mode: None,
+        sel: false,
+        name,
+        os,
+    }
+}
+
+impl FoundView {
+    fn entries(&self, dir: &Path) -> Vec<Entry> {
+        let up = Entry { os: "..".into(), name: "..".into(), dir: true, link: false, hidden: false, exec: false, size: 0, time: None, mode: None, sel: false };
+        // Files deleted since then are left out.
+        let one = |r: &PathBuf| {
+            let p = dir.join(r);
+            let m = std::fs::symlink_metadata(&p).ok()?;
+            Some(Entry { hidden: false, ..entry(&p, r.clone().into(), m) })
+        };
+        std::iter::once(up).chain(self.paths.iter().filter_map(one)).collect()
+    }
 }
 
 /// Matches DOS wildcards without regard to case. `*.*` matches every name, as in DOS.
@@ -151,6 +169,13 @@ pub struct ArcView {
 pub struct RemoteView {
     pub dir: PathBuf,
     list: Vec<Entry>,
+}
+
+/// Files from many directories in one list: what a search has found.
+pub struct FoundView {
+    pub title: String,
+    /// Paths relative to the directory of the panel.
+    pub paths: Vec<PathBuf>,
 }
 
 pub type Stamp = (u64, Option<SystemTime>);
@@ -227,6 +252,8 @@ pub struct Panel {
     pub arc: Option<ArcView>,
     /// With a server open, `dir` is the last local directory.
     pub remote: Option<RemoteView>,
+    /// The entries have paths instead of names.
+    pub found: Option<FoundView>,
     pub all: Vec<Entry>,
     pub cur: usize,
     pub top: usize,
@@ -305,6 +332,7 @@ impl Panel {
             dir,
             arc: None,
             remote: None,
+            found: None,
             all: vec![],
             cur: 0,
             top: 0,
@@ -345,6 +373,7 @@ impl Panel {
     pub fn open_remote(&mut self, dir: PathBuf, list: Vec<Entry>, look: Look) {
         let from = self.location();
         self.arc = None;
+        self.found = None;
         self.remote = Some(RemoteView { dir, list });
         self.arrive(&from, look);
     }
@@ -357,7 +386,19 @@ impl Panel {
 
     /// Shows the contents of an archive in the current directory.
     pub fn open_archive(&mut self, path: PathBuf, list: Listing, stamp: Option<Stamp>, look: Look) {
+        self.found = None;
         self.arc = Some(ArcView { path, inner: String::new(), list, stamp });
+        self.all.clear();
+        self.cur = 0;
+        self.top = 0;
+        self.reload(look);
+    }
+
+    /// Shows files from anywhere below `dir`.
+    pub fn show_found(&mut self, dir: PathBuf, found: FoundView, look: Look) {
+        (self.arc, self.remote) = (None, None);
+        self.dir = dir;
+        self.found = Some(found);
         self.all.clear();
         self.cur = 0;
         self.top = 0;
@@ -403,7 +444,10 @@ impl Panel {
         let list = match (&self.arc, &self.remote) {
             (Some(a), _) => Ok(a.entries()),
             (None, Some(r)) => Ok(r.list.clone()),
-            (None, None) => read_dir(&self.dir),
+            (None, None) => match &self.found {
+                Some(f) => Ok(f.entries(&self.dir)),
+                None => read_dir(&self.dir),
+            },
         };
         match list {
             Ok(v) => {
@@ -502,10 +546,14 @@ impl Panel {
                 rest = parts.as_path().to_path_buf();
             }
         }
+        if self.found.is_some() && to == Path::new("..") {
+            rest = PathBuf::from(".");
+        }
         let to = platform::normalize(&self.dir.join(rest));
         std::fs::read_dir(&to)?;
         self.arc = None;
         self.remote = None;
+        self.found = None;
         self.dir = to;
         self.arrive(&from, look);
         Ok(())
@@ -627,7 +675,8 @@ impl Panel {
         self.cols = if self.mode == Mode::Full { 1 } else { ((inner + 1) / 13).clamp(1, 3) as usize };
         self.clamp();
 
-        let title = format!(" {} ", cut_left(&self.location().to_string_lossy(), inner - 4));
+        let title = self.found.as_ref().map_or_else(|| self.location().to_string_lossy().into_owned(), |f| f.title.clone());
+        let title = format!(" {} ", cut_left(&title, inner - 4));
         let tw = width(&title);
         b.text(a.x + (a.w - tw) / 2, a.y, inner, &title, if active { 0x30 } else { 0x1B });
 
@@ -745,7 +794,7 @@ impl Panel {
             let (d, t) = time_parts(e.time);
             let right = format!("{:>9} {d} {t:>6}", size_text(e));
             let nw = w - width(&right) - 1;
-            b.text(x, y, nw, &cut(&e.name, nw), 0x1B);
+            b.text(x, y, nw, &if self.found.is_some() { cut_left(&e.os.to_string_lossy(), nw) } else { cut(&e.name, nw) }, 0x1B);
             b.text(x + nw + 1, y, w, &right, 0x1B);
         }
     }

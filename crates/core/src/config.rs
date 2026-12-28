@@ -160,8 +160,9 @@ pub fn parse_ext(s: &str, name: &str) -> Option<String> {
 /// Expands the macros of the original menu file: `!.!` file name, `!` name without extension,
 /// `!:` drive, `!\` directory, `!@` list file of the selected files, `!!` a plain `!`.
 pub fn macros(cmd: &str, name: &str, dir: &Path, list: &mut dyn FnMut() -> std::io::Result<PathBuf>) -> std::io::Result<String> {
+    let at = name.rfind(std::path::is_separator).map_or(0, |i| i + 1);
     let base = match name.rfind('.') {
-        Some(i) if i > 0 => &name[..i],
+        Some(i) if i > at => &name[..i],
         _ => name,
     };
     let d = dir.to_string_lossy();

@@ -48,6 +48,13 @@ impl<T: Send + 'static, R: Send + 'static> Pool<T, R> {
         let _ = self.tasks.as_ref().unwrap().send((t, tx));
     }
 
+    /// The result of the oldest task if it is there already.
+    pub fn ready(&mut self) -> Option<R> {
+        let r = self.results.front()?.try_recv().ok()?;
+        self.results.pop_front();
+        Some(r)
+    }
+
     /// Waits for the oldest task. `None`: there is none.
     pub fn pop(&mut self) -> Option<R> {
         self.results.pop_front().map(|r| r.recv().expect("a worker thread has failed"))

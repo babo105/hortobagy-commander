@@ -24,7 +24,7 @@ mod login;
 #[path = "sync.rs"]
 mod sync;
 pub use extra::{joined_name, parse_size, Attrs, Hash};
-pub use archive::{base_name, list, local_name, Fail, Format, Inside, Listing};
+pub use archive::{base_name, each_file, list, local_name, Fail, Format, Inside, Listing};
 pub use login::{Arrivals, Reply};
 pub use sync::{Row, Rows, Rules, Way};
 pub use modify::{archive_target, Change, Dest};
@@ -842,6 +842,8 @@ fn plan_to(dir: &Path, names: &[std::ffi::OsString], target: PathBuf, slash: boo
         .iter()
         .map(|n| {
             let src = vfs::join(dir, n);
+            // Found files are given with their paths.
+            let n = &Path::new(n).file_name().unwrap_or(n).to_os_string();
             let dst = if masked {
                 beside(mask_name(&last, &n.to_string_lossy()))
             } else if into && !same_name_only_case(&src, &target) {
