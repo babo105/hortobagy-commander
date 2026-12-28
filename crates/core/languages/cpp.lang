@@ -1,0 +1,9 @@
+name = C++
+like = C
+files = *.cpp *.cc *.cxx *.c++ *.h *.hpp *.hh *.hxx *.inl *.ino *.cu
+digits = '
+string = R"( )" lines
+words = alignas alignof and catch class co_await co_return co_yield concept const_cast consteval constexpr constinit
+words = decltype delete dynamic_cast explicit export false final friend mutable namespace new noexcept not nullptr
+words = operator or override private protected public reinterpret_cast requires static_assert static_cast template
+words = this thread_local throw true try typeid typename using virtual wchar_t char8_t char16_t char32_t xor

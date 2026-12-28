@@ -1,0 +1,13 @@
+name = SQL
+files = *.sql *.ddl *.pls *.plsql *.pkb *.pks
+case = any
+comment = /* */
+comment = --
+string = ' ' lines
+words = add all alter and as asc begin between bigint blob boolean by case cast char check close column commit
+words = constraint create cross cursor database date declare decimal default delete desc distinct drop else elsif end
+words = exception exec execute exists fetch float for foreign from full function grant group having if in index inner
+words = insert int integer into is join key left like limit loop merge not null number numeric on open or order outer
+words = over package partition primary procedure references replace return returns revoke right rollback select set
+words = smallint table text then timestamp to transaction trigger truncate union unique update using values varchar
+words = varchar2 view when where while with

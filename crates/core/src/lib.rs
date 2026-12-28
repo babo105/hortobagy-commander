@@ -31,6 +31,7 @@ mod secret;
 mod sftp_server;
 mod ssh;
 mod syncview;
+mod syntax;
 pub mod text;
 pub mod theme;
 mod viewer;

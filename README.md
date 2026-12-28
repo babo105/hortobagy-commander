@@ -13,6 +13,9 @@ below, and nothing in the way. It runs on Windows and macOS, in two forms that s
 - Copy, move, rename, delete, select, compare; tree and info panels.
 - Copying goes on in the background while you work: a queue, pause and go on (Ctrl-F10).
 - Quick view (Ctrl-Q) of texts, pictures, sounds, archives and directories, also inside archives and on servers.
+- Source files in the colours of the old Borland editors, in quick view and in the viewer: 40 languages from Turbo Pascal
+  and Turbo C through COBOL, PL/I, JCL, RPG and TAL to Rust, React and Dart. [New ones](docs/languages.md) are small text
+  files.
 - Search for names and texts on all processor cores, in archives too, with regular expressions. The result opens as a
   panel, and its files can be copied, renamed or deleted together.
 - Renaming many files by a pattern, with counters, dates and regular expressions; you see the new names first, and can

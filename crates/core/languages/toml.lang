@@ -1,0 +1,12 @@
+name = TOML
+files = *.toml cargo.lock
+letters = -
+keys = =
+comment = #
+directive = [ ] first
+directive = [[ ]] first
+string = """ """ \ lines
+string = ''' ''' lines
+string = " " \
+string = ' '
+words = true false

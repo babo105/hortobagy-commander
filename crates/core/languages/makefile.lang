@@ -1,0 +1,7 @@
+name = Makefile
+files = makefile gnumakefile *.mk *.mak
+letters = - .
+keys = :
+comment = #
+string = " " \
+words = ifeq ifneq ifdef ifndef else endif include define endef export override .PHONY .SUFFIXES

@@ -1,0 +1,11 @@
+name = Java
+files = *.java
+comment = /* */
+comment = //
+string = """ """ \ lines
+string = " " \
+string = ' ' \
+words = abstract assert boolean break byte case catch char class const continue default do double else enum extends
+words = false final finally float for goto if implements import instanceof int interface long native new null package
+words = permits private protected public record return sealed short static strictfp super switch synchronized this
+words = throw throws transient true try var void volatile while yield

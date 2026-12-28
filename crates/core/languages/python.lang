@@ -1,0 +1,13 @@
+name = Python
+files = *.py *.pyw *.pyi
+scripts = python
+comment = #
+directive = @ first
+string = """ """ \ lines
+string = ''' ''' \ lines
+string = r" "
+string = r' '
+string = " " \
+string = ' ' \
+words = and as assert async await break case class continue def del elif else except False finally for from global if
+words = import in is lambda match None nonlocal not or pass raise return True try while with yield

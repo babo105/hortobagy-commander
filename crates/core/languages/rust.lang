@@ -1,0 +1,17 @@
+name = Rust
+files = *.rs
+comment = /* */ nested
+comment = //
+directive = #[ ]
+directive = #![ ]
+string = r#" "# lines
+string = br#" "# lines
+string = r##" "## lines
+string = r" " lines
+string = b" " \ lines
+string = c" " \ lines
+string = " " \ lines
+character = ' \
+words = as async await bool break char const continue crate dyn else enum extern f32 f64 false fn for i8 i16 i32 i64
+words = i128 if impl in isize let loop match mod move mut pub ref return self Self static str struct super trait true
+words = type u8 u16 u32 u64 u128 union unsafe use usize where while

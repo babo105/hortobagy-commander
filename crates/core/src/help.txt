@@ -112,6 +112,7 @@ COMMAND LINE
 
 VIEWER
   F2 wrap    F4 hex    F7 search    Shift-F7 next match
+  F5 colors of source files on and off, for 40 languages
   F8 next encoding: UTF-8, Win-1250, DOS-852, DOS-437, UTF-16
 
 PICTURES (F3: svg, ico, png, jpg, gif, bmp, webp)

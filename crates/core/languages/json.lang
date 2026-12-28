@@ -1,0 +1,6 @@
+name = JSON
+files = *.json *.jsonc *.webmanifest *.ipynb *.geojson
+comment = /* */
+comment = //
+string = " " \
+words = true false null

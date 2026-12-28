@@ -1,0 +1,11 @@
+name = REXX
+files = *.rex *.rexx *.rx *.exec *.xedit
+scripts = rexx regina
+case = any
+comment = /* */ nested
+comment = --
+string = " "
+string = ' '
+words = address arg by call do drop else end engineering exit expose external for forever forward if interpret iterate leave
+words = nop numeric off on options otherwise parse procedure pull push queue return say select signal source then to trace
+words = until upper value var version when while with digits form fuzz scientific halt error failure novalue syntax name

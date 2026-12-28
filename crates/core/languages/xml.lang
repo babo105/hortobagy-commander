@@ -1,0 +1,9 @@
+name = XML
+files = *.xml *.svg *.xsd *.xsl *.xslt *.rss *.plist *.csproj *.vcxproj *.props *.targets *.xaml *.config *.manifest *.wsdl *.resx
+markup = yes
+comment = <!-- -->
+comment = <![CDATA[ ]]>
+directive = <! > lines
+directive = <? ?> lines
+string = " "
+string = ' '

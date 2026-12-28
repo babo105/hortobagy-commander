@@ -1,0 +1,7 @@
+name = INI
+files = *.ini *.inf *.cfg *.conf *.properties *.desktop *.reg .gitconfig .editorconfig
+letters = - .
+keys = =
+comment = ; first
+comment = # first
+directive = [ ] first

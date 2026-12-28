@@ -1,0 +1,17 @@
+# Assembler of the IBM mainframes.
+name = Mainframe assembler
+files = *.hla *.hlasm *.mlc *.mac *.bal *.s370 *.s390
+case = any
+letters = # @ $ & .
+margins = 0 71
+comment = * @1
+comment = .* @1
+string = ' '
+words = csect dsect rsect start end entry extrn wxtrn using drop dc ds equ org ltorg copy macro mend mexit amode rmode
+words = title eject space print push pop aif ago anop gbla gblb gblc lcla lclb lclc seta setb setc mnote com ccw
+words = a ah al alr ap ar b bal balr bas basr bc bcr bct bctr be bh bl bm bne bnh bnl bnm bno bnp bnz bo bp br bz bxh bxle
+words = bassm bsm c ch cl clc clcl cli clm clr cp cr cs cvb cvd d dp dr ed edmk ex ic icm l la lcr ld le lh lm lnr lpr lr
+words = ltr m mh mp mr mvc mvcin mvcl mvi mvn mvo mvz n nc ni nop nopr nr o oc oi or pack s sh sl sla slda sldl sll slr sp
+words = spm sr sra srda srdl srl srp st stc stck stcm sth stm svc tm tr trt ts unpk x xc xi xr zap ahi lhi chi mhi j je jne
+words = jh jl jz jnz jo jno jct brc bras brasl larl open close get put read write check wto wtor abend getmain freemain
+words = link load return save call dcb dcbd time stimer attach detach wait post enq deq rdjfcb snap

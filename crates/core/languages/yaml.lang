@@ -1,0 +1,9 @@
+name = YAML
+files = *.yml *.yaml
+letters = - . /
+keys = :
+comment = # blank
+directive = --- first
+string = " " \
+string = ' '
+words = true false null

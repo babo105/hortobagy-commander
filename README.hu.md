@@ -64,6 +64,9 @@ F1 mutatja az összes billentyűt. Amit érdemes tudni:
 - Csoportos átnevezés: Shift-F2. Minta: `[N]` név, `[N2-5]` a név betűi, `[E]` kiterjesztés, `[C3]` háromjegyű számláló,
   `[P]` könyvtár, `[Y][M][D][h][m][s]` a fájl ideje. Az új nevek előre látszanak, F8 visszavonja az utolsó átnevezést.
 - Gyorsnézet: Ctrl-Q. Szöveget, képet, zenét, archívumot és könyvtárat is mutat, archívumon belül és szerveren is.
+- Színezett forráskód a gyorsnézetben és az F3 nézőben, a régi Borland szerkesztők színeivel: 40 nyelv a Turbo Pascaltól és
+  a Turbo C-től a COBOL-on, PL/I-on, JCL-en, RPG-n és TAL-on át a Rustig, a Reactig és a Dartig. F5 kapcsolja ki és be.
+  [Új nyelvet](docs/languages.md) egy kis szövegfájl ad hozzá.
 - Képek (svg, ico, png, jpg, gif, bmp, webp): F3. PgDn és PgUp lapoz, + és - nagyít, F2 valódi méret, F5 forgat, F6 az
   ikon másik mérete. Az ablakos változat képpontra pontosan rajzol, a terminálos fél karakterekkel.
 - Zene (mp3, flac, ogg, wav, m4a, aac, aiff): F3. Szóköz szünet, F6 becsukja az ablakot, és a zene tovább szól.

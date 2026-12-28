@@ -1,0 +1,14 @@
+name = PHP code
+files = *.phps
+case = any
+comment = /* */
+comment = //
+comment = #
+directive = #[ ]
+string = " " \ lines
+string = ' ' \ lines
+words = abstract and array as bool break callable case catch class clone const continue declare default do echo else
+words = elseif empty enddeclare endfor endforeach endif endswitch endwhile enum extends false final finally float fn
+words = for foreach function global goto if implements include include_once instanceof insteadof int interface isset
+words = list match mixed namespace new null or print private protected public readonly require require_once return
+words = static string switch throw trait true try unset use var void while xor yield

@@ -1,0 +1,21 @@
+# Natural of Software AG, with Adabas.
+name = Natural
+files = *.nsp *.nsn *.nss *.nsh *.nsc *.nsa *.nsl *.nsg *.nsd *.nsm
+case = any
+letters = # @ $ & + - *
+comment = * @1
+comment = /*
+string = ' '
+string = " "
+words = accept add all and any array ascending assign at backout before break by call callnat close compress compute const
+words = constant copy count data decide define delete delimiter descending display divide do doend dynamic edited eject else
+words = end end-all end-break end-data end-decide end-define end-enddata end-endfile end-endpage end-error end-file
+words = end-find end-for end-hist end-histogram end-if end-loop end-norec end-process end-read end-repeat end-result
+words = end-select end-sort end-start end-subroutine end-toppage end-work eq equal error escape every examine expand false
+words = fetch file find first for form from full ge get giving global gt histogram if ignore immediate in include independent
+words = init input insert into is isn le leave leaving left limit local logical loop lt map mark mask match move multiply ne
+words = newpage no none not notitle null number obtain occurrences of off on open or page parameter perform print process
+words = program read redefine reduce reinput release repeat replace reset resize result retry return right rounded routine
+words = select separate sequence set skip sort sorted stack starting stop store subroutine substring subtract suspend
+words = terminate than then through thru times to top transaction transfer true until update upload using value values
+words = view when where while with work write *date *datx *timx *time *user *program *isn *number *counter *error-nr *line-nr

@@ -3437,7 +3437,7 @@ impl App {
                         if v.wrap { "Unwrap" } else { "Wrap" },
                         "Quit",
                         if v.hex { "Text" } else { "Hex" },
-                        "",
+                        v.color_key(),
                         "",
                         "Search",
                         "Encode",

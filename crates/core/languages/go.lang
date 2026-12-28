@@ -1,0 +1,10 @@
+name = Go
+files = *.go
+comment = /* */
+comment = //
+string = " " \
+string = ' ' \
+string = ` ` lines
+words = any bool break byte case chan complex64 complex128 const continue default defer else error fallthrough false
+words = float32 float64 for func go goto if import int int8 int16 int32 int64 interface iota map nil package range
+words = return rune select string struct switch true type uint uint8 uint16 uint32 uint64 uintptr var
