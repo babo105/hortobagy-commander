@@ -616,3 +616,135 @@ fn reads_archives_of_7_zip() {
         assert_eq!(open, Some(name != "hidden.7z"), "{name}");
     }
 }
+
+/// Logs in on the left panel to a server that shows `far`.
+fn on_server(asks: bool) -> (T, crate::sftp_server::Server) {
+    let mut t = start();
+    std::env::set_var("HC_SSH", std::env::temp_dir().join(format!("hc-test-ssh-{}", std::process::id())));
+    std::env::remove_var("SSH_AUTH_SOCK");
+    let far = t.d.path().join("far");
+    fs::create_dir_all(far.join("home/kint")).unwrap();
+    fs::write(far.join("home/kint/mély.txt"), "mélyen").unwrap();
+    fs::write(far.join("home/távoli.txt"), "messziről").unwrap();
+    let s = crate::sftp_server::start(&far, asks);
+    t.key(Key::ctrl(K::F(9)));
+    if matches!(t.a.modals.last(), Some(Modal::List(..))) {
+        t.k(K::End).k(K::Enter);
+    }
+    t.typed(&format!("joe@localhost:{}", s.port)).k(K::Enter);
+    assert!(t.screen().contains("SHA256:"), "{}", t.screen());
+    t.typed("y");
+    (t, s)
+}
+
+#[test]
+fn works_on_a_server() {
+    let (mut t, s) = on_server(false);
+    assert!(t.screen().contains("Password of joe"), "{}", t.screen());
+    t.typed("rossz").k(K::Enter);
+    assert!(t.screen().contains("did not accept"), "{}", t.screen());
+    t.typed("titok").k(K::Enter);
+    let names = |t: &T, i: usize| t.a.panels[i].all.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&t, 0), ["..", "kint", "távoli.txt"], "{}", t.screen());
+    let base = format!("sftp://joe@localhost:{}", s.port);
+    assert_eq!(t.a.base().to_str().unwrap(), format!("{base}/home"));
+    assert_eq!(t.a.cfg.hosts[0], format!("joe@localhost:{}", s.port));
+
+    // Down and up; the cursor comes back.
+    t.k(K::Down).k(K::Enter);
+    assert_eq!(names(&t, 0), ["..", "mély.txt"]);
+    t.k(K::Enter);
+    assert_eq!(t.on(), "kint");
+    // A directory comes here, with its content and time.
+    t.k(K::F(5)).k(K::Enter);
+    assert_eq!(fs::read_to_string(t.d.path().join("r/kint/mély.txt")).unwrap(), "mélyen", "{}", t.screen());
+    let time = |p: &str| {
+        let m = fs::metadata(t.d.path().join(p)).unwrap().modified().unwrap();
+        m.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+    };
+    assert_eq!(time("r/kint/mély.txt"), time("far/home/kint/mély.txt"));
+
+    // A big one goes there, over a name that is taken.
+    let big: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    fs::write(t.d.path().join("r/távoli.txt"), &big).unwrap();
+    t.k(K::Tab).key(Key::ctrl(K::Char('r')));
+    t.a.panels[1].goto(&"távoli.txt".into());
+    t.k(K::F(5)).k(K::Enter);
+    assert!(t.screen().contains("The following file exists"), "{}", t.screen());
+    t.typed("o");
+    assert!(fs::read(t.d.path().join("far/home/távoli.txt")).unwrap() == big, "{}", t.screen());
+    assert!(t.a.panels[0].all.iter().any(|e| e.size == 3_000_000));
+    // Moving there takes the source away.
+    t.a.panels[1].goto(&"kint".into());
+    t.k(K::F(6)).key(Key::ctrl(K::Char('y'))).typed(&format!("{base}/home/új/ág")).k(K::Enter);
+    assert!(t.has("far/home/új/ág/mély.txt") && !t.has("r/kint"), "{}", t.screen());
+
+    // On the server: rename, new directory, edit, view, delete.
+    t.k(K::Tab);
+    t.a.panels[0].goto(&"távoli.txt".into());
+    t.key(Key::shift(K::F(6))).typed("kicsi.txt").k(K::Enter);
+    assert!(t.has("far/home/kicsi.txt") && !t.has("far/home/távoli.txt"), "{}", t.screen());
+    assert_eq!(t.on(), "kicsi.txt");
+    t.k(K::F(7)).typed("mappa").k(K::Enter);
+    assert!(t.has("far/home/mappa"));
+    assert_eq!(t.on(), "mappa");
+    t.a.panels[0].goto(&"kicsi.txt".into());
+    fs::write(t.d.path().join("far/home/kicsi.txt"), "egy").unwrap();
+    t.key(Key::ctrl(K::Char('r'))).k(K::F(4)).typed("kettő ").k(K::F(2)).k(K::F(10));
+    assert!(t.a.modals.is_empty(), "{}", t.screen());
+    assert_eq!(fs::read_to_string(t.d.path().join("far/home/kicsi.txt")).unwrap(), "kettő egy");
+    // Somebody else changes it while it is being edited.
+    t.k(K::F(4)).typed("x").k(K::F(2));
+    fs::write(t.d.path().join("far/home/kicsi.txt"), "más írta közben").unwrap();
+    t.k(K::F(10));
+    assert!(t.screen().contains("The following file exists"), "{}", t.screen());
+    t.k(K::Enter);
+    assert!(t.screen().contains("Your edited file"), "{}", t.screen());
+    t.k(K::Enter);
+    assert_eq!(fs::read_to_string(t.d.path().join("far/home/kicsi.txt")).unwrap(), "más írta közben");
+    t.k(K::F(3));
+    assert!(t.screen().contains("más írta közben"), "{}", t.screen());
+    t.k(K::Esc);
+
+    // The connection breaks and comes back by itself.
+    s.cut.store(true, std::sync::atomic::Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(100));
+    t.key(Key::shift(K::F(8))).k(K::Enter);
+    assert!(!t.has("far/home/kicsi.txt"), "{}", t.screen());
+    assert!(!names(&t, 0).contains(&"kicsi.txt".to_string()));
+
+    // Commands go on in the local directory, and above the root is the way back.
+    t.typed("cd /").k(K::Enter);
+    assert_eq!(names(&t, 0), ["..", "home"], "{}", t.screen());
+    t.k(K::Home).k(K::Enter);
+    assert!(t.a.panels[0].remote.is_none() && t.a.cwd().ends_with("l"));
+}
+
+#[test]
+fn servers_and_archives() {
+    let (mut t, _s) = on_server(true);
+    assert!(t.screen().contains("Two answers") && t.screen().contains("Code:"), "{}", t.screen());
+    t.typed("titok").k(K::Tab).typed("123").k(K::Enter);
+    assert!(t.a.on_server(), "{}", t.screen());
+    // From an archive to the server.
+    let r = t.d.path().join("r");
+    fs::write(r.join("alma.txt"), "piros").unwrap();
+    let job = Job::pack(vec![r.join("alma.txt")], r.join("x.zip"), None);
+    t.a.push_job(job);
+    t.settle();
+    t.k(K::Tab);
+    t.a.panels[1].goto(&"x.zip".into());
+    t.k(K::Enter).k(K::End);
+    assert_eq!(t.on(), "alma.txt");
+    t.k(K::F(6)).k(K::Enter);
+    assert_eq!(fs::read_to_string(t.d.path().join("far/home/alma.txt")).unwrap(), "piros", "{}", t.screen());
+    assert_eq!(t.a.panels[1].all.len(), 1);
+    // And from the server into the archive.
+    t.k(K::Tab);
+    t.a.panels[0].goto(&"kint".into());
+    t.k(K::F(5)).k(K::Enter);
+    assert!(t.a.panels[1].all.iter().any(|e| e.name == "kint"), "{}", t.screen());
+    // What cannot work says so.
+    t.key(Key::alt(K::F(5)));
+    assert!(t.screen().contains("does not work on a server"));
+}

@@ -1,12 +1,13 @@
 //! Copy, move and delete on a worker thread. The worker asks through a channel when it has to.
-use crate::platform;
 use crate::secret::Secret;
+use crate::{platform, remote, vfs};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
+use vfs::Meta;
 
 #[path = "archive.rs"]
 mod archive;
@@ -16,8 +17,11 @@ mod pack;
 mod modify;
 #[path = "extra.rs"]
 mod extra;
+#[path = "login.rs"]
+mod login;
 pub use extra::{joined_name, parse_size, Attrs, Hash};
-pub use archive::{base_name, list, Fail, Format, Inside, Listing};
+pub use archive::{base_name, list, local_name, Fail, Format, Inside, Listing};
+pub use login::{Arrivals, Reply};
 pub use modify::{archive_target, Change, Dest};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -39,6 +43,8 @@ pub enum Kind {
     Join,
     Sums,
     Verify,
+    /// Connects to servers and reads directories there.
+    Visit,
 }
 
 #[derive(Clone, Default)]
@@ -63,6 +69,10 @@ pub enum Ask {
     Error { path: PathBuf, what: String },
     /// The answer `Yes` means that `secret` now has a password for it.
     Password { path: PathBuf, wrong: bool },
+    /// Something to be read before going on: `Yes` or stop.
+    Confirm { title: String, text: String },
+    /// Questions of a server; `true` marks answers that can be shown.
+    Prompt { title: String, text: String, fields: Vec<(String, bool)>, reply: Reply },
     /// An error that trying again cannot help.
     Broken { path: PathBuf, what: String },
 }
@@ -91,7 +101,7 @@ pub struct Job {
 impl Job {
     /// Starts the work. `items` are pairs of source and target; the target is ignored when deleting.
     pub fn start(kind: Kind, items: Vec<(PathBuf, PathBuf)>, newer_only: bool) -> Job {
-        Job::spawn(kind, newer_only, move |w| w.run(items).map(|()| true))
+        Job::spawn(kind, newer_only, move |w| w.run(items))
     }
 
     /// Copies out of an archive. `picks` are pairs of a name in the archive and its target;
@@ -107,6 +117,57 @@ impl Job {
     /// Changes an archive. The old file stays until the new one is complete.
     pub fn change(c: Change, newer_only: bool) -> Job {
         Job::spawn(Kind::Change, newer_only, move |w| w.change(c))
+    }
+
+    /// Reads directories on servers for the panels.
+    pub fn visit(goals: Vec<(usize, PathBuf)>, again: bool, out: Arrivals) -> Job {
+        Job::spawn(Kind::Visit, false, move |w| w.visit(goals, again, &out))
+    }
+
+    /// Copies or moves files of the directory `dir` to or from a server.
+    pub fn far(kind: Kind, dir: PathBuf, names: Vec<std::ffi::OsString>, to: PathBuf, slash: bool, newer_only: bool) -> Job {
+        Job::spawn(kind, newer_only, move |w| w.far(kind, &dir, &names, &to, slash))
+    }
+
+    /// Copies out of an archive to a server; `packed` are the names in the archive.
+    pub fn unpack_far(
+        archive: PathBuf,
+        packed: Vec<String>,
+        names: Vec<std::ffi::OsString>,
+        (to, slash): (PathBuf, bool),
+        newer_only: bool,
+        delete: bool,
+    ) -> Job {
+        Job::spawn(Kind::Extract, newer_only, move |w| {
+            if !w.reach(&[&to])? {
+                return Ok(false);
+            }
+            let all = w.unpack_far(&archive, packed.clone(), &names, &to, slash)?;
+            w.kind = Kind::Change;
+            if all && delete { w.drop_entries(&archive, packed) } else { Ok(all) }
+        })
+    }
+
+    /// Copies from a server into an archive.
+    pub fn add_far(from: Vec<PathBuf>, to: Dest, delete: bool, newer_only: bool) -> Job {
+        Job::spawn(Kind::Change, newer_only, move |w| {
+            let one = from.iter().map(|p| p.as_path()).take(1).collect::<Vec<_>>();
+            if w.reach(&one)? { w.add_far(from, to, delete) } else { Ok(false) }
+        })
+    }
+
+    /// Copies one file as it is, for the viewer and the editor.
+    pub fn fetch(from: PathBuf, to: PathBuf) -> Job {
+        Job::spawn(Kind::Copy, false, move |w| if w.reach(&[&from])? { w.run(vec![(from, to)]) } else { Ok(false) })
+    }
+
+    /// Writes an edited file back to its server, unless it has changed there.
+    pub fn send_back(file: PathBuf, to: PathBuf, old: Option<Info>) -> Job {
+        Job::spawn(Kind::Copy, false, move |w| w.send_back(&file, &to, old))
+    }
+
+    pub fn make_dir(p: PathBuf) -> Job {
+        Job::spawn(Kind::Visit, false, move |w| w.make_dir(&p))
     }
 
     pub fn trash(paths: Vec<PathBuf>) -> Job {
@@ -158,6 +219,7 @@ impl Job {
             report: report.clone(),
             newer_only,
             key: None,
+            mode: None,
             progress: progress.clone(),
             cancel: cancel.clone(),
             ask: ask_tx,
@@ -190,7 +252,8 @@ impl Job {
 }
 
 struct Stop;
-type Info = (u64, Option<SystemTime>);
+/// Size and time.
+pub type Info = (u64, Option<SystemTime>);
 /// `Ok(true)`: everything done; `Ok(false)`: something was skipped, so a move must keep the source.
 type Res = Result<bool, Stop>;
 
@@ -200,6 +263,8 @@ struct Worker {
     newer_only: bool,
     /// Files added to an archive are encrypted with it.
     key: Option<pack::Key>,
+    /// Rights for copied files instead of their own.
+    mode: Option<u32>,
     progress: Arc<Mutex<Progress>>,
     cancel: Arc<AtomicBool>,
     ask: Sender<Ask>,
@@ -211,9 +276,7 @@ struct Worker {
     error: Option<bool>,
 }
 
-fn exists(p: &Path) -> bool {
-    std::fs::symlink_metadata(p).is_ok()
-}
+use vfs::exists;
 
 fn is_link(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
@@ -222,9 +285,9 @@ fn is_link(p: &Path) -> bool {
 /// Resolves links of the deepest existing ancestor.
 fn real(p: &Path) -> PathBuf {
     for a in p.ancestors() {
-        if let Ok(c) = a.canonicalize() {
+        if let Ok(c) = vfs::canonical(a) {
             return match p.strip_prefix(a) {
-                Ok(rest) if !rest.as_os_str().is_empty() => c.join(rest),
+                Ok(rest) if !rest.as_os_str().is_empty() => vfs::join(&c, rest),
                 _ => c,
             };
         }
@@ -234,8 +297,8 @@ fn real(p: &Path) -> PathBuf {
 
 /// Path of a directory entry itself, not of what it links to.
 fn real_entry(p: &Path) -> PathBuf {
-    match (p.parent(), p.file_name()) {
-        (Some(d), Some(n)) => real(d).join(n),
+    match (vfs::parent(p), p.file_name()) {
+        (Some(d), Some(n)) => vfs::join(&real(&d), n),
         _ => real(p),
     }
 }
@@ -291,35 +354,41 @@ impl Worker {
 
     fn count(&self, p: &Path) -> Result<(), Stop> {
         self.check()?;
-        let Ok(m) = std::fs::symlink_metadata(p) else { return Ok(()) };
-        if m.is_dir() {
-            if let Ok(rd) = std::fs::read_dir(p) {
-                for e in rd.flatten() {
-                    self.count(&e.path())?;
-                }
+        match vfs::lstat(p) {
+            Ok(m) => self.count_as(p, m),
+            Err(_) => Ok(()),
+        }
+    }
+
+    fn count_as(&self, p: &Path, m: Meta) -> Result<(), Stop> {
+        if m.dir {
+            for (n, m) in vfs::read_dir(p).unwrap_or_default() {
+                self.check()?;
+                self.count_as(&vfs::join(p, n), m)?;
             }
         } else {
             let mut g = self.progress.lock().unwrap();
             g.files_total += 1;
-            g.total += m.len();
+            g.total += m.len;
         }
         Ok(())
     }
 
-    fn run(&mut self, items: Vec<(PathBuf, PathBuf)>) -> Result<(), Stop> {
+    fn run(&mut self, items: Vec<(PathBuf, PathBuf)>) -> Res {
         match self.kind {
             Kind::Pack => {
                 let sources: Vec<PathBuf> = items.iter().map(|i| i.0.clone()).collect();
-                if let Some((_, dst)) = items.first() {
-                    self.pack(&sources, dst)?;
-                }
-                return Ok(());
+                return match items.first() {
+                    Some((_, dst)) => self.pack(&sources, dst),
+                    None => Ok(true),
+                };
             }
             Kind::Unpack => {
+                let mut all = true;
                 for (s, d) in &items {
-                    self.unpack(s, d, None)?;
+                    all &= self.unpack(s, d, None)?;
                 }
-                return Ok(());
+                return Ok(all);
             }
             _ => {}
         }
@@ -327,19 +396,21 @@ impl Worker {
         for (s, _) in &items {
             self.count(s)?;
         }
+        let mut all = true;
         for (s, d) in &items {
-            match self.kind {
+            all &= match self.kind {
                 Kind::Delete => self.delete(s, true)?,
                 _ => self.transfer_top(s, d)?,
             };
         }
-        Ok(())
+        Ok(all)
     }
 
     fn transfer_top(&mut self, src: &Path, dst: &Path) -> Res {
-        let is_dir = std::fs::symlink_metadata(src).is_ok_and(|m| m.is_dir());
+        let is_dir = vfs::lstat(src).is_ok_and(|m| m.dir);
         let (rs, rd) = (real_entry(src), real_entry(dst));
-        let same = exists(dst) && !is_link(src) && same_file::is_same_file(src, dst).unwrap_or(false);
+        let local = !remote::is(src) && !remote::is(dst);
+        let same = local && exists(dst) && !is_link(src) && same_file::is_same_file(src, dst).unwrap_or(false);
         if rs == rd || same {
             // Only the letter case changes on a case insensitive file system.
             let case_only = self.kind == Kind::Move
@@ -347,66 +418,71 @@ impl Worker {
                 && src.file_name().map(|n| n.to_string_lossy().to_lowercase())
                     == dst.file_name().map(|n| n.to_string_lossy().to_lowercase());
             if case_only {
-                return Ok(self.retry(src, |_| std::fs::rename(src, dst))?.is_some());
+                return Ok(self.retry(src, |_| vfs::rename(src, dst, true))? == Some(true));
             }
             return self.refuse(src, "A file cannot be copied onto itself");
         }
         if is_dir && rd.starts_with(&rs) {
             return self.refuse(src, "A directory cannot be copied into itself");
         }
-        if let Some(parent) = dst.parent() {
-            if !parent.exists() && self.retry(parent, |_| std::fs::create_dir_all(parent))?.is_none() {
+        if let Some(parent) = &vfs::parent(dst) {
+            if vfs::stat(parent).is_err() && self.retry(parent, |_| vfs::create_dir_all(parent))?.is_none() {
                 return Ok(false);
             }
         }
-        self.transfer(src, dst)
+        self.transfer(src, dst, None, false)
     }
 
-    fn transfer(&mut self, src: &Path, dst: &Path) -> Res {
+    /// `known`: the source was seen in this moment. `free`: there is nothing at the target.
+    fn transfer(&mut self, src: &Path, dst: &Path, known: Option<Meta>, free: bool) -> Res {
         self.check()?;
-        let Some(m) = self.retry(src, |_| std::fs::symlink_metadata(src))? else { return Ok(false) };
+        let m = match known {
+            Some(m) => Some(m),
+            None => self.retry(src, |_| vfs::lstat(src))?,
+        };
+        let Some(m) = m else { return Ok(false) };
         {
             let mut g = self.progress.lock().unwrap();
             g.from = src.to_string_lossy().into_owned();
             g.to = dst.to_string_lossy().into_owned();
             g.file_done = 0;
-            g.file_total = if m.is_dir() { 0 } else { m.len() };
+            g.file_total = if m.dir { 0 } else { m.len };
         }
-        if m.is_dir() {
-            return self.transfer_dir(src, dst, &m);
+        if m.dir {
+            return self.transfer_dir(src, dst, &m, free);
+        }
+        // Opening a pipe would wait forever.
+        if remote::is(src) && !m.file && !m.link {
+            return self.refuse(src, "This is not a file with content");
         }
         let mut approved = false;
-        if exists(dst) {
-            match self.may_replace(src, dst, m.len(), m.modified().ok())? {
+        if !free && exists(dst) {
+            match self.may_replace(src, dst, m.len, m.time)? {
                 true => approved = true,
                 false => {
-                    self.passed(m.len());
+                    self.passed(m.len);
                     return Ok(false);
                 }
             }
         }
         if self.kind == Kind::Move {
             // `None`: another volume, so copy and delete.
-            let r = self.retry(src, |_| match std::fs::rename(src, dst) {
-                Ok(()) => Ok(true),
-                Err(e) if platform::cross_device(&e) => Ok(false),
-                Err(e) => Err(e),
-            })?;
+            let r = self.retry(src, |_| vfs::rename(src, dst, approved))?;
             match r {
                 Some(true) => {
-                    self.passed(m.len());
+                    self.passed(m.len);
                     return Ok(true);
                 }
                 Some(false) => {}
                 None => return Ok(false),
             }
         }
-        let ok = if m.file_type().is_symlink() {
+        let ok = if m.link {
             self.copy_link(src, dst)?
         } else {
             self.copy_file(src, dst, approved)?
         };
-        self.passed(m.len());
+        self.passed(m.len);
         if ok && self.kind == Kind::Move {
             return Ok(self.remove_file(src)?.is_some());
         }
@@ -422,12 +498,12 @@ impl Worker {
     }
 
     fn may_replace(&mut self, src: &Path, dst: &Path, size: u64, time: Option<SystemTime>) -> Result<bool, Stop> {
-        let Ok(dm) = std::fs::symlink_metadata(dst) else { return Ok(true) };
-        if dm.is_dir() {
+        let Ok(dm) = vfs::lstat(dst) else { return Ok(true) };
+        if dm.dir {
             return self.refuse(dst, "A directory with this name already exists");
         }
-        let ok = self.replace(src, dst, (size, time), (dm.len(), dm.modified().ok()))?;
-        if ok && dm.permissions().readonly() {
+        let ok = self.replace(src, dst, (size, time), (dm.len, dm.time))?;
+        if ok && dm.readonly && !dm.link {
             return self.may_touch_readonly(dst);
         }
         Ok(ok)
@@ -476,7 +552,7 @@ impl Worker {
             },
         };
         if ok {
-            return Ok(self.retry(p, |_| platform::make_writable(p))?.is_some());
+            return Ok(self.retry(p, |_| vfs::make_writable(p))?.is_some());
         }
         Ok(false)
     }
@@ -484,23 +560,37 @@ impl Worker {
     /// Copies to a temporary name first: a stopped copy never leaves half a file or destroys the old one.
     fn copy_file(&mut self, src: &Path, dst: &Path, approved: bool) -> Res {
         let sync = self.kind == Kind::Move;
+        let far = (remote::is(src) || remote::is(dst)) && !(remote::is(src) && remote::root(src) == remote::root(dst));
         let r = self.retry(src, |w| {
-            let tmp = platform::temp_beside(dst);
+            let tmp = vfs::temp_beside(dst);
             let (prog, cancel) = (w.progress.clone(), w.cancel.clone());
-            let res = platform::copy_file(src, &tmp, sync, &mut |n| {
+            let res = vfs::copy_file(src, &tmp, w.mode, sync, &mut |n| {
                 prog.lock().unwrap().file_done = n;
                 !cancel.load(Ordering::Relaxed)
             });
+            // The server can be this computer, or have two names: the new file would then replace the
+            // source, and moving would delete it.
+            let twin = |p: &Path| Some(vfs::join(&vfs::parent(p)?, tmp.file_name()?));
+            let same_name = src.file_name().map(|n| n.to_string_lossy().to_lowercase())
+                == dst.file_name().map(|n| n.to_string_lossy().to_lowercase());
             let res = match res {
-                Ok(true) if !approved && exists(dst) => {
+                Ok(true) if far && sync && same_name && twin(src).is_some_and(|p| exists(&p)) => {
+                    Err(io::Error::other("The two directories are the same"))
+                }
+                Ok(true) if !approved && !remote::is(dst) && exists(dst) => {
                     Err(io::Error::new(io::ErrorKind::AlreadyExists, "The target file was created meanwhile"))
                 }
-                Ok(true) => std::fs::rename(&tmp, dst).map(|()| true),
+                Ok(true) => match vfs::rename(&tmp, dst, approved) {
+                    Ok(false) => Err(io::Error::other("The server does not let the file get its name")),
+                    r => r,
+                },
                 other => other,
             };
             if !matches!(res, Ok(true)) {
-                let _ = platform::make_writable(&tmp);
-                let _ = std::fs::remove_file(&tmp);
+                if !remote::is(&tmp) {
+                    let _ = platform::make_writable(&tmp);
+                }
+                let _ = vfs::remove_file(&tmp);
             }
             res
         })?;
@@ -513,93 +603,97 @@ impl Worker {
 
     fn copy_link(&mut self, src: &Path, dst: &Path) -> Res {
         let r = self.retry(src, |_| {
-            let target = std::fs::read_link(src)?;
-            let dir = std::fs::metadata(src).is_ok_and(|m| m.is_dir());
-            let tmp = platform::temp_beside(dst);
-            platform::symlink(&target, &tmp, dir)?;
-            std::fs::rename(&tmp, dst).inspect_err(|_| {
-                let _ = std::fs::remove_file(&tmp).or_else(|_| std::fs::remove_dir(&tmp));
+            let target = vfs::read_link(src)?;
+            let dir = vfs::is_dir(src);
+            let tmp = vfs::temp_beside(dst);
+            vfs::symlink(&target, &tmp, dir)?;
+            vfs::rename(&tmp, dst, true).inspect_err(|_| {
+                let _ = vfs::remove_file(&tmp);
             })
         })?;
         Ok(r.is_some())
     }
 
-    fn transfer_dir(&mut self, src: &Path, dst: &Path, m: &std::fs::Metadata) -> Res {
-        if self.kind == Kind::Move && !exists(dst) {
-            let r = self.retry(src, |_| match std::fs::rename(src, dst) {
-                Ok(()) => Ok(true),
-                Err(e) if platform::cross_device(&e) => Ok(false),
-                Err(e) => Err(e),
-            })?;
+    fn transfer_dir(&mut self, src: &Path, dst: &Path, m: &Meta, free: bool) -> Res {
+        let created = free || !exists(dst);
+        if self.kind == Kind::Move && created {
+            let r = self.retry(src, |_| vfs::rename(src, dst, false))?;
             match r {
                 Some(true) => return Ok(true),
                 Some(false) => {}
                 None => return Ok(false),
             }
         }
-        let created = !exists(dst);
+        // Listed before the new directory is made, which can be inside this one by way of a link.
+        let Some(list) = self.retry(src, |_| vfs::read_dir(src))? else { return Ok(false) };
         if created {
-            if self.retry(dst, |_| std::fs::create_dir(dst))?.is_none() {
+            if self.retry(dst, |_| vfs::create_dir(dst))?.is_none() {
                 return Ok(false);
             }
-        } else if !dst.is_dir() {
+        } else if !vfs::is_dir(dst) {
             return self.refuse(dst, "A file with this name already exists");
         }
-        let Some(list) = self.retry(src, |_| {
-            std::fs::read_dir(src)?.map(|e| e.map(|e| e.file_name())).collect::<io::Result<Vec<_>>>()
-        })?
-        else {
-            return Ok(false);
-        };
+        let far = remote::is(src) || remote::is(dst);
         let mut all = true;
-        for n in list {
-            all &= self.transfer(&src.join(&n), &dst.join(&n))?;
+        for (n, m) in list {
+            let to = if remote::is(src) && !remote::is(dst) { local_name(&n) } else { n.clone() };
+            // Each question to a server takes time, so what is known is not asked again.
+            all &= self.transfer(&vfs::join(src, &n), &vfs::join(dst, to), Some(m).filter(|_| far), far && created)?;
         }
         if created {
             // Set last: a read-only directory could not have been filled. Not worth an error.
+            if remote::is(dst) {
+                let _ = m.mode.map(|x| vfs::set_attrs(dst, x & 0o777));
+                let _ = m.time.map(|t| vfs::set_time(dst, t));
+                return self.moved(src, all);
+            }
             #[cfg(unix)]
             if let Ok(f) = std::fs::File::open(dst) {
-                if let Ok(t) = m.modified() {
+                if let Some(t) = m.time {
                     let _ = f.set_modified(t);
                 }
-                let _ = f.set_permissions(m.permissions());
+                if let Some(x) = m.mode {
+                    let _ = f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(x));
+                }
             }
             #[cfg(not(unix))]
             let _ = m;
         }
+        self.moved(src, all)
+    }
+
+    /// The source directory goes away when everything has left it.
+    fn moved(&mut self, src: &Path, all: bool) -> Res {
         if all && self.kind == Kind::Move {
-            return Ok(self.retry(src, |_| std::fs::remove_dir(src))?.is_some());
+            return Ok(self.retry(src, |_| vfs::remove_dir(src))?.is_some());
         }
         Ok(all)
     }
 
     fn remove_file(&mut self, p: &Path) -> Result<Option<()>, Stop> {
-        self.retry(p, |_| {
-            // Directory links and junctions on Windows are removed as directories.
-            std::fs::remove_file(p).or_else(|e| if cfg!(windows) && is_link(p) { std::fs::remove_dir(p) } else { Err(e) })
-        })
+        self.retry(p, |_| vfs::remove_file(p))
     }
 
     fn delete(&mut self, p: &Path, top: bool) -> Res {
         self.check()?;
+        let Some(m) = self.retry(p, |_| vfs::lstat(p))? else { return Ok(false) };
+        self.delete_as(p, m, top)
+    }
+
+    fn delete_as(&mut self, p: &Path, m: Meta, top: bool) -> Res {
+        self.check()?;
         self.progress.lock().unwrap().from = p.to_string_lossy().into_owned();
-        let Some(m) = self.retry(p, |_| std::fs::symlink_metadata(p))? else { return Ok(false) };
-        if !m.is_dir() {
+        if !m.dir {
             // The read-only flag of a link belongs to its target.
-            if !m.file_type().is_symlink() && m.permissions().readonly() && !self.may_touch_readonly(p)? {
-                self.passed(m.len());
+            if !m.link && m.readonly && !self.may_touch_readonly(p)? {
+                self.passed(m.len);
                 return Ok(false);
             }
             let ok = self.remove_file(p)?.is_some();
-            self.passed(m.len());
+            self.passed(m.len);
             return Ok(ok);
         }
-        let Some(list) = self.retry(p, |_| {
-            std::fs::read_dir(p)?.map(|e| e.map(|e| e.path())).collect::<io::Result<Vec<_>>>()
-        })?
-        else {
-            return Ok(false);
-        };
+        let Some(list) = self.retry(p, |_| vfs::read_dir(p))? else { return Ok(false) };
         if top && !list.is_empty() {
             let ok = match self.deldir {
                 Some(x) => x,
@@ -616,17 +710,17 @@ impl Worker {
             }
         }
         let mut all = true;
-        for c in list {
-            all &= self.delete(&c, false)?;
+        for (n, m) in list {
+            all &= self.delete_as(&vfs::join(p, n), m, false)?;
         }
         if !all {
             return Ok(false);
         }
         Ok(self.retry(p, |_| {
-            if m.permissions().readonly() {
-                platform::make_writable(p)?;
+            if m.readonly {
+                vfs::make_writable(p)?;
             }
-            std::fs::remove_dir(p)
+            vfs::remove_dir(p)
         })?
         .is_some())
     }
@@ -668,6 +762,9 @@ pub fn mask_name(mask: &str, name: &str) -> String {
 
 /// Path typed by the user, relative to `dir`; `~` is the home directory.
 pub fn resolve(dir: &Path, to: &str) -> PathBuf {
+    if let Some(p) = remote::typed(dir, to) {
+        return p;
+    }
     let p = match to.strip_prefix('~') {
         Some(r) if r.is_empty() || r.starts_with(['/', '\\']) => {
             platform::home().join(r.trim_start_matches(['/', '\\']))
@@ -685,18 +782,26 @@ pub fn plan(dir: &Path, names: &[std::ffi::OsString], to: &str) -> Result<Vec<(P
     }
     let target = resolve(dir, to);
     let slash = to.ends_with('/') || (cfg!(windows) && to.ends_with(['\\', ':']));
+    plan_to(dir, names, target, slash)
+}
+
+/// `slash`: the target is a directory, even if it does not exist yet.
+fn plan_to(dir: &Path, names: &[std::ffi::OsString], target: PathBuf, slash: bool) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    let beside = |n: String| vfs::join(&vfs::parent(&target).unwrap_or_default(), n);
+    // An empty path on a server is the home directory.
+    let slash = slash || remote::split(&target).is_some_and(|s| s.1.is_empty() || s.1 == b"/");
     let last = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     // On Unix a file can really be called `*`; an existing name wins over the mask.
     let masked = last.contains(['*', '?']) && !exists(&target);
-    let into = !masked && (target.is_dir() || slash || names.len() > 1);
+    let into = !masked && (vfs::is_dir(&target) || slash || names.len() > 1);
     let pairs: Vec<(PathBuf, PathBuf)> = names
         .iter()
         .map(|n| {
-            let src = dir.join(n);
+            let src = vfs::join(dir, n);
             let dst = if masked {
-                target.with_file_name(mask_name(&last, &n.to_string_lossy()))
+                beside(mask_name(&last, &n.to_string_lossy()))
             } else if into && !same_name_only_case(&src, &target) {
-                target.join(n)
+                vfs::join(&target, if remote::is(dir) && !remote::is(&target) { local_name(n) } else { n.clone() })
             } else {
                 target.clone()
             };
@@ -715,6 +820,7 @@ fn same_name_only_case(src: &Path, target: &Path) -> bool {
     src != target
         && src.parent() == target.parent()
         && src.to_string_lossy().to_lowercase() == target.to_string_lossy().to_lowercase()
+        && !remote::is(src)
         && same_file::is_same_file(src, target).unwrap_or(false)
 }
 

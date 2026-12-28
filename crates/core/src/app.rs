@@ -11,6 +11,7 @@ use crate::ops::{self, Answer, Ask, Change, Dest, Fail, Job, Kind, Listing};
 use crate::panel::{self, *};
 use crate::platform::{self, TempDir};
 use crate::secret;
+use crate::{remote, ssh, vfs};
 use crate::tree::Tree;
 use crate::viewer::Viewer;
 use crate::{NAME, VERSION};
@@ -57,6 +58,8 @@ pub enum Cmd {
     Join,
     Sums,
     Verify,
+    /// Opens a directory of an SFTP server.
+    Connect,
     PullDown,
     Quit,
     Drive(usize),
@@ -113,6 +116,9 @@ enum Act {
     EditOverwrite,
     /// Answers in the order of the buttons.
     Job(&'static [Answer]),
+    /// A server asks a job something.
+    Prompt(ops::Reply, usize),
+    Connect(usize),
     /// A job needs the password of an archive.
     Password(PathBuf),
     /// A panel needs it to show the archive, perhaps again.
@@ -131,6 +137,8 @@ struct Source {
 
 enum ListAct {
     Drive(usize, Vec<PathBuf>),
+    /// Known servers; the last line is for another one.
+    Servers(usize),
     History,
     UserMenu(Vec<config::UserItem>),
     Help,
@@ -154,26 +162,42 @@ struct Reading {
     again: bool,
 }
 
-/// A file of an archive on its way to the viewer or the editor.
+/// Where a file in a temporary directory comes from.
+enum Home {
+    /// Archive and name in it.
+    Archive(PathBuf, String),
+    /// A file on a server, and what it was like.
+    Server(PathBuf, Option<ops::Info>),
+}
+
+/// Directories of servers on their way to the panels.
+struct Visit {
+    found: ops::Arrivals,
+    /// The panels are there already.
+    again: bool,
+}
+
+/// A file of an archive or a server on its way to the viewer or the editor.
 struct Viewing {
     dir: TempDir,
     name: OsString,
     /// The path shown in the title.
     shown: PathBuf,
-    /// Archive and name in it, if the file will be edited.
-    edit: Option<(PathBuf, String)>,
+    /// Set if the file will be edited.
+    edit: Option<Home>,
 }
 
-/// A file of an archive that is being edited in a temporary directory.
+/// A file of an archive or a server that is being edited in a temporary directory.
 struct Editing {
     dir: TempDir,
     file: PathBuf,
     stamp: Option<Stamp>,
-    archive: PathBuf,
-    key: String,
+    home: Home,
 }
 
 const NOT_INSIDE: &str = "This does not work inside an archive.";
+const FIRST_HERE: &str = "Make it on this computer first, then copy it to the server (F5).";
+const NOT_THERE: &str = "This does not work on a server. Copy the files to this computer first (F5).";
 
 enum Modal {
     Dialog(Dialog, Act),
@@ -201,8 +225,9 @@ pub struct App {
     run_since: Option<Instant>,
     modals: Vec<Modal>,
     viewing: Option<Viewing>,
+    visiting: Option<Visit>,
     editing: Option<Editing>,
-    /// The edited file is being written back to its archive.
+    /// The edited file is being written back to its place.
     saving: Option<Editing>,
     /// The cursor goes here after the next reading of the active panel.
     land: Option<OsString>,
@@ -254,6 +279,7 @@ impl App {
             run_since: None,
             modals: vec![],
             viewing: None,
+            visiting: None,
             editing: None,
             saving: None,
             land: None,
@@ -287,16 +313,27 @@ impl App {
         self.trees = [None, None];
     }
     fn reload_panels(&mut self) {
-        (0..2).for_each(|i| self.reload_panel(i));
+        self.reload_local();
+        self.visit_again(&[0, 1]);
         if let Some(n) = self.land.take() {
             self.cur().goto(&n);
-            // An archive may still be on its way.
-            if self.modals.iter().any(|m| matches!(m, Modal::Reading(_))) {
+            // An archive or a server may still be on its way.
+            if self.visiting.is_some() || self.modals.iter().any(|m| matches!(m, Modal::Reading(_))) {
                 self.land = Some(n);
             }
         }
     }
+    fn reload_local(&mut self) {
+        for i in 0..2 {
+            if self.panels[i].remote.is_none() {
+                self.reload_panel(i);
+            }
+        }
+    }
     fn reload_panel(&mut self, i: usize) {
+        if self.panels[i].remote.is_some() {
+            return self.visit_again(&[i]);
+        }
         match &self.panels[i].arc {
             Some(a) if a.changed() && a.path.is_file() => {
                 let path = a.path.clone();
@@ -311,8 +348,123 @@ impl App {
     fn cur(&mut self) -> &mut Panel {
         &mut self.panels[self.active]
     }
+    /// The local directory: commands run here even if the panel shows a server.
     fn cwd(&self) -> PathBuf {
         self.panels[self.active].dir.clone()
+    }
+    /// The directory of the files in the panel, perhaps on a server.
+    fn base(&self) -> PathBuf {
+        self.panels[self.active].base()
+    }
+    fn on_server(&self) -> bool {
+        self.panels[self.active].remote.is_some()
+    }
+
+    // ---------------------------------------------------------------- servers
+
+    /// Reads directories of servers in the background, then shows them.
+    fn visit(&mut self, goals: Vec<(usize, PathBuf)>, again: bool) {
+        let found = ops::Arrivals::default();
+        self.visiting = Some(Visit { found: found.clone(), again });
+        self.push_job(Job::visit(goals, again, found));
+    }
+
+    fn visit_again(&mut self, panels: &[usize]) {
+        let dir = |i: &usize| self.panels[*i].remote.as_ref().map(|r| (*i, r.dir.clone()));
+        let goals: Vec<_> = panels.iter().filter_map(dir).collect();
+        if !goals.is_empty() {
+            self.visit(goals, true);
+        }
+    }
+
+    fn arrive(&mut self, v: Visit) {
+        let look = self.look();
+        for a in std::mem::take(&mut *v.found.lock().unwrap()) {
+            let p = &mut self.panels[a.panel];
+            if v.again {
+                p.renew_remote(a.dir, a.list, look);
+                continue;
+            }
+            if let Some((host, _)) = remote::split(&a.dir) {
+                self.cfg.hosts.retain(|h| *h != host);
+                self.cfg.hosts.insert(0, host);
+                self.cfg.hosts.truncate(10);
+            }
+            p.open_remote(a.dir, a.list, look);
+            p.visible = true;
+        }
+        if let Some(n) = self.land.take() {
+            self.cur().goto(&n);
+        }
+        self.peek_path = None;
+    }
+
+    /// Lets the user choose a server for a panel.
+    fn connect(&mut self, i: usize) {
+        let mut v = self.cfg.hosts.clone();
+        v.extend(ssh::hosts().into_iter().filter(|h| !self.cfg.hosts.contains(h)));
+        if v.is_empty() {
+            return self.ask_server(i);
+        }
+        v.push("Another server...".into());
+        self.modals.push(Modal::List(ListBox::new("SFTP servers", v), ListAct::Servers(i)));
+    }
+
+    fn ask_server(&mut self, i: usize) {
+        let items = vec![
+            Item::Text("Connect to the SFTP server".into()),
+            Item::Input(LineEdit::default()),
+            Item::Text(String::new()),
+            Item::Text("user@host   user@host:port   user@host/directory".into()),
+        ];
+        self.ask("SFTP", items, &["Connect", "Cancel"], Act::Connect(i));
+    }
+
+    fn go_server(&mut self, i: usize, name: &str) {
+        let name = name.trim();
+        let full = if name.contains("://") { name.to_string() } else { format!("sftp://{name}") };
+        match remote::typed(Path::new(""), &full) {
+            Some(p) => self.visit(vec![(i, p)], false),
+            None => self.error("The address must look like user@host or sftp://user@host/directory"),
+        }
+    }
+
+    /// Goes to another place if the way starts or ends on a server. False: the way is local.
+    fn chdir_far(&mut self, to: &Path) -> bool {
+        let base = self.base();
+        let goal = if remote::is(to) {
+            remote::typed(&base, &to.to_string_lossy())
+        } else if !remote::is(&base) || to.has_root() || to.is_absolute() {
+            return false;
+        } else if to == Path::new("..") {
+            match remote::parent(&base) {
+                Some(p) => Some(p),
+                None => {
+                    // Above the root of the server is the local directory.
+                    let (dir, look) = (self.cwd(), self.look());
+                    if let Err(e) = self.cur().chdir(&dir, look) {
+                        self.error(e);
+                    }
+                    return true;
+                }
+            }
+        } else if to.components().count() == 1 {
+            Some(vfs::join(&base, to))
+        } else {
+            remote::typed(&base, &to.to_string_lossy())
+        };
+        match goal {
+            Some(g) => {
+                self.visit(vec![(self.active, g)], false);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The job that is running, under the windows on top of it.
+    fn job(&self) -> Option<&Job> {
+        self.modals.iter().rev().find_map(|m| if let Modal::Job(j, _) = m { Some(j) } else { None })
     }
 
     /// True while something runs that changes the screen by itself.
@@ -345,7 +497,8 @@ impl App {
             Event::Mods(c, a, s) => self.mods = (c, a, s),
             Event::Focus => {
                 if !self.busy() {
-                    self.reload_panels();
+                    // Servers are not asked each time.
+                    self.reload_local();
                 }
             }
             Event::Paste(s) => self.paste(&s),
@@ -502,6 +655,7 @@ impl App {
                 5 => Cmd::SortBy(a, Sort::Time),
                 6 => Cmd::SortBy(a, Sort::Size),
                 7 => Cmd::SortBy(a, Sort::None),
+                9 => Cmd::Connect,
                 _ => return None,
             },
             (true, false, _, K::Char(c)) => match c {
@@ -590,7 +744,7 @@ impl App {
                     let Some(e) = self.cur().current().cloned() else { return true };
                     if e.dir {
                         self.chdir(Path::new(&e.os));
-                    } else if self.panels[self.active].arc.is_some() {
+                    } else if self.panels[self.active].arc.is_some() || self.on_server() {
                         self.enter();
                     } else {
                         // Any archive, whatever its name is.
@@ -599,7 +753,7 @@ impl App {
                     }
                 }
                 K::Char('\\') | K::Home => {
-                    let r = platform::root(&self.cwd());
+                    let r = remote::root(&self.base()).unwrap_or_else(|| platform::root(&self.cwd()));
                     self.chdir(&r);
                 }
                 K::Enter | K::Char('j') => {
@@ -667,6 +821,9 @@ impl App {
     }
 
     fn chdir(&mut self, to: &Path) {
+        if self.chdir_far(to) {
+            return;
+        }
         let look = self.look();
         let old = self.cwd();
         if let Err(e) = self.cur().chdir(to, look) {
@@ -709,6 +866,12 @@ impl App {
         if self.panels[self.active].arc.is_some() {
             if ops::Format::opens(&e.name) {
                 return self.message("Archive", "This archive is inside another one. Copy it out first (F5).");
+            }
+            return self.open_packed(false);
+        }
+        if self.on_server() {
+            if ops::Format::opens(&e.name) {
+                return self.message("Archive", "This archive is on a server. Copy it to this computer first (F5).");
             }
             return self.open_packed(false);
         }
@@ -799,6 +962,9 @@ impl App {
     }
 
     fn open_inside(&mut self, name: &str, edit: bool) {
+        if self.on_server() {
+            return self.open_far(name, edit);
+        }
         let p = &self.panels[self.active];
         let Some(a) = &p.arc else { return };
         let (key, name) = (a.key(name), OsString::from(name.rsplit('/').next().unwrap_or(name)));
@@ -809,7 +975,7 @@ impl App {
         let there = a.has_file(&key);
         let picks = vec![(key.clone(), dir.path().join(&name))];
         let job = Job::extract(a.path.clone(), picks, false, false);
-        let v = Viewing { dir, name, shown: a.path.join(&key), edit: edit.then(|| (a.path.clone(), key)) };
+        let v = Viewing { dir, name, shown: a.path.join(&key), edit: edit.then(|| Home::Archive(a.path.clone(), key)) };
         if edit && !there {
             return self.view_ready(v, true);
         }
@@ -817,16 +983,39 @@ impl App {
         self.modals.push(Modal::Job(job, Instant::now()));
     }
 
+    /// Fetches a file of the shown directory of a server.
+    fn open_far(&mut self, name: &str, edit: bool) {
+        let p = &self.panels[self.active];
+        let e = p.all.iter().find(|e| e.name == name);
+        if e.is_some_and(|e| e.dir) || name.contains('/') {
+            return self.error("This name cannot be used");
+        }
+        let path = vfs::join(&p.base(), e.map_or(name.as_ref(), |e| e.os.as_os_str()));
+        let old = e.map(|e| (e.size, e.time));
+        let dir = match TempDir::new() {
+            Ok(d) => d,
+            Err(e) => return self.error(e),
+        };
+        let name = ops::local_name(name.as_ref());
+        let file = dir.path().join(&name);
+        let v = Viewing { dir, name, shown: path.clone(), edit: edit.then(|| Home::Server(path.clone(), old)) };
+        if old.is_none() {
+            return self.view_ready(v, true);
+        }
+        self.viewing = Some(v);
+        self.push_job(Job::fetch(path, file));
+    }
+
     /// The temporary file is ready, unless unpacking failed or was stopped.
     fn view_ready(&mut self, v: Viewing, new: bool) {
         let file = v.dir.path().join(&v.name);
-        if let Some((archive, key)) = v.edit {
+        if let Some(home) = v.edit {
             if new || file.exists() {
                 match Editor::open(&file) {
                     Ok(mut e) => {
                         e.shown = Some(v.shown);
                         let stamp = panel::stamp(&file);
-                        self.editing = Some(Editing { dir: v.dir, file, stamp, archive, key });
+                        self.editing = Some(Editing { dir: v.dir, file, stamp, home });
                         self.modals.push(Modal::Edit(Box::new(e)));
                     }
                     Err(e) => self.error(format!("{}: {e}", v.shown.display())),
@@ -904,9 +1093,23 @@ impl App {
         if cfg!(windows) {
             arg = arg.strip_prefix("/d").or_else(|| arg.strip_prefix("/D")).unwrap_or(arg).trim();
         }
+        let far = remote::root(&self.base());
         let arg = arg.trim_matches(if cfg!(windows) { &['"'][..] } else { &['"', '\''][..] });
+        if let Some(root) = far {
+            // On a server these mean its own directories.
+            if arg == "~" || arg.is_empty() && !cfg!(windows) {
+                let host = remote::split(&root).unwrap_or_default().0;
+                self.go_server(self.active, &host);
+                return true;
+            }
+            if arg.starts_with('/') {
+                let p = remote::typed(&root, arg.trim_start_matches('/')).filter(|_| arg.len() > 1).unwrap_or(root);
+                self.chdir(&p);
+                return true;
+            }
+        }
         if arg.is_empty() && cfg!(windows) {
-            let d = self.cwd().to_string_lossy().into_owned();
+            let d = self.base().to_string_lossy().into_owned();
             self.console.print(&d, 7);
             return true;
         }
@@ -972,12 +1175,15 @@ impl App {
         }
         if let Some(q) = question {
             self.job_question(q);
+        } else if let Some(v) = self.visiting.take_if(|_| reload) {
+            self.modals.retain(|m| !matches!(m, Modal::Job(..) | Modal::Dialog(_, Act::Job(_) | Act::Password(_) | Act::Prompt(..))));
+            self.arrive(v);
         } else if let Some(v) = self.viewing.take_if(|_| reload) {
-            self.modals.retain(|m| !matches!(m, Modal::Job(..) | Modal::Dialog(_, Act::Job(_) | Act::Password(_))));
+            self.modals.retain(|m| !matches!(m, Modal::Job(..) | Modal::Dialog(_, Act::Job(_) | Act::Password(_) | Act::Prompt(..))));
             self.view_ready(v, false);
         } else if reload {
             // A question of the job may still be on top when it was stopped.
-            self.modals.retain(|m| !matches!(m, Modal::Job(..) | Modal::Dialog(_, Act::Job(_) | Act::Password(_))));
+            self.modals.retain(|m| !matches!(m, Modal::Job(..) | Modal::Dialog(_, Act::Job(_) | Act::Password(_) | Act::Prompt(..))));
             for p in &mut self.panels {
                 p.all.iter_mut().for_each(|e| e.sel = false);
             }
@@ -985,7 +1191,7 @@ impl App {
             if let Some(s) = self.saving.take().filter(|_| !whole) {
                 // The changes of the user must not be lost with the temporary directory.
                 std::mem::forget(s.dir);
-                self.error(format!("The archive was not changed. Your edited file is here: {}", s.file.display()));
+                self.error(format!("The file was not saved in its place. Your edited file is here: {}", s.file.display()));
             }
         }
         if !report.is_empty() {
@@ -1016,6 +1222,14 @@ impl App {
     fn job_question(&mut self, q: Ask) {
         if let Ask::Password { path, wrong } = &q {
             return self.ask_password(path, *wrong, Act::Password(path.clone()));
+        }
+        if let Ask::Prompt { title, text, fields, reply } = q {
+            let mut v: Vec<Item> = wrap(&text, 60).into_iter().filter(|_| !text.is_empty()).map(Item::Text).collect();
+            for (label, show) in &fields {
+                v.extend(wrap(label.trim(), 60).into_iter().map(Item::Text));
+                v.push(if *show { Item::Input(LineEdit::default()) } else { Item::Secret(LineEdit::default()) });
+            }
+            return self.ask(&cut(&title, 50), v, &["Ok", "Cancel"], Act::Prompt(reply, fields.len()));
         }
         let name = |p: &Path| Item::Text(cut_left(&p.to_string_lossy(), 60));
         let info = |size: u64, time: Option<std::time::SystemTime>| {
@@ -1063,7 +1277,10 @@ impl App {
                 v.extend(wrap(what, 60).into_iter().map(Item::Text));
                 ("Error", v, &["Retry", "Skip", "No to all", "Cancel"], &[Yes, Skip, SkipAll, Cancel])
             }
-            Ask::Password { .. } => return,
+            Ask::Password { .. } | Ask::Prompt { .. } => return,
+            Ask::Confirm { title, text } => {
+                (title.as_str(), wrap(text, 60).into_iter().map(Item::Text).collect(), &["Yes", "No"], &[Yes, Cancel])
+            }
             Ask::Broken { path, what } => {
                 let mut v = vec![name(path)];
                 v.extend(wrap(what, 60).into_iter().map(Item::Text));
@@ -1074,6 +1291,9 @@ impl App {
         if let Ask::Exists { .. } | Ask::ReadOnly(_) = q {
             // Enter must not destroy anything by accident: the cursor starts on Skip.
             d.key(Key::plain(K::Right));
+            d.key(Key::plain(K::Right));
+        }
+        if let Ask::Confirm { .. } = q {
             d.key(Key::plain(K::Right));
         }
         self.modals.push(Modal::Dialog(d, Act::Job(answers)));
@@ -1098,7 +1318,7 @@ impl App {
             // The slash at the end tells an archive from a file to be overwritten.
             format!("{}{}", o.location().display(), std::path::MAIN_SEPARATOR)
         } else {
-            o.dir.to_string_lossy().into_owned()
+            o.base().to_string_lossy().into_owned()
         };
         let (title, verb) = if kind == Kind::Copy { ("Copy", "Copy") } else { ("Rename", "Rename or move") };
         let items = vec![
@@ -1142,11 +1362,15 @@ impl App {
         }
         let (what, it) = if names.len() == 1 { ("", "it") } else { ("You have selected ", "them") };
         let mut items = vec![Item::Text(format!("{what}{}", quoted(&names)))];
-        let arc = self.cur().arc.as_ref();
+        let arc = self.panels[self.active].arc.as_ref();
         let act = match arc {
             Some(a) => {
                 items.push(Item::Text(format!("Do you wish to delete {it} for good?")));
                 Act::Remove(a.path.clone(), names.iter().map(|n| a.key(&n.to_string_lossy())).collect())
+            }
+            None if self.on_server() => {
+                items.push(Item::Text(format!("Do you wish to delete {it} on the server for good?")));
+                Act::Delete(self.base(), names)
             }
             None => {
                 items.push(Item::Text(format!("Do you wish to delete {it}?")));
@@ -1162,27 +1386,34 @@ impl App {
 
     fn ask_attrs(&mut self) {
         let names = self.names();
-        let Some(first) = names.first().map(|n| self.cwd().join(n)) else { return };
-        let old = match platform::attrs(&first) {
-            Ok(a) => a,
-            Err(e) => return self.error(e),
+        let base = self.base();
+        let Some(first) = names.first() else { return };
+        let seen = self.cur().all.iter().find(|e| e.os == *first).map(|e| (e.mode, e.time));
+        let first = base.join(first);
+        let (old, time) = match seen {
+            Some((Some(m), t)) => (m, t),
+            _ if self.on_server() => return self.error("The server does not tell the attributes"),
+            _ => match platform::attrs(&first) {
+                Ok(a) => (a, std::fs::metadata(&first).and_then(|m| m.modified()).ok()),
+                Err(e) => return self.error(e),
+            },
         };
-        let time = std::fs::metadata(&first).and_then(|m| m.modified()).ok();
         let time = time.map(|t| chrono::DateTime::<chrono::Local>::from(t).format(TIME).to_string()).unwrap_or_default();
         let mut items = vec![Item::Text(format!("Attributes of {}", quoted(&names)))];
         if names.len() > 1 {
             items.push(Item::Text("Only what you change here is changed in the files.".into()));
         }
-        items.extend(platform::ATTRS.iter().map(|(n, bit)| Item::Check(n.to_string(), old & bit != 0)));
+        items.extend(vfs::attr_names(&base).iter().map(|(n, bit)| Item::Check(n.to_string(), old & bit != 0)));
         items.push(Item::Text("Date and time".into()));
         items.push(Item::Input(LineEdit::new(&time)));
         items.push(Item::Check("Everything in the directories too".into(), false));
-        self.ask("Attributes", items, &["Set", "Cancel"], Act::Attrs(self.cwd(), names, old, time));
+        self.ask("Attributes", items, &["Set", "Cancel"], Act::Attrs(base, names, old, time));
     }
 
     fn start_attrs(&mut self, d: &Dialog, dir: PathBuf, names: Vec<OsString>, old: u32, time: String) {
-        let mut a = ops::Attrs { deep: d.check(platform::ATTRS.len()), ..Default::default() };
-        for (i, (_, bit)) in platform::ATTRS.iter().enumerate() {
+        let list = vfs::attr_names(&dir);
+        let mut a = ops::Attrs { deep: d.check(list.len()), ..Default::default() };
+        for (i, (_, bit)) in list.iter().enumerate() {
             match (old & bit != 0, d.check(i)) {
                 (false, true) => a.set |= bit,
                 (true, false) => a.clear |= bit,
@@ -1198,7 +1429,7 @@ impl App {
             let Some(t) = t else { return self.error("The time must look like 2026-12-28 13:05:00") };
             a.time = Some(t.into());
         }
-        self.push_job(Job::attrs(names.iter().map(|n| dir.join(n)).collect(), a));
+        self.push_job(Job::attrs(names.iter().map(|n| vfs::join(&dir, n)).collect(), a));
     }
 
     fn ask_pack(&mut self) {
@@ -1248,6 +1479,15 @@ impl App {
                 Unpack => return self.transfer(Kind::Copy, false),
                 // These would reach files of the real directory that happen to have the same name.
                 Pack | UserMenu | Find | Attrs | Split | Join | Sums | Verify => return self.message("Archive", NOT_INSIDE),
+                _ => {}
+            }
+        }
+        if self.on_server() {
+            use Cmd::*;
+            match c {
+                View | ViewIn => return self.open_packed(false),
+                Edit | EditIn => return self.open_packed(true),
+                Pack | Unpack | UserMenu | Find | Split | Join | Sums | Verify => return self.message("Server", NOT_THERE),
                 _ => {}
             }
         }
@@ -1345,6 +1585,7 @@ impl App {
                 }
                 self.push_job(Job::verify(p));
             }
+            Cmd::Connect => self.connect(self.active),
             Cmd::PullDown => self.pull_down(),
             Cmd::Quit => {
                 let items = vec![Item::Text("Do you want to quit the Commander?".into())];
@@ -1566,7 +1807,8 @@ impl App {
     }
 
     fn drives(&mut self, i: usize) {
-        let v = platform::drives();
+        let mut v = platform::drives();
+        v.push(("SFTP".into(), "sftp:/".into()));
         let title = if i == 0 { "Choose left drive" } else { "Choose right drive" };
         let root = platform::root(&self.panels[i].dir);
         let at = v.iter().position(|d| d.1 == root).unwrap_or(0);
@@ -1584,6 +1826,9 @@ impl App {
     }
 
     fn go_drive(&mut self, i: usize, p: PathBuf) {
+        if remote::is(&p) {
+            return self.connect(i);
+        }
         // Each drive remembers its current directory, as in DOS.
         let look = self.look();
         let old = self.panels[i].dir.clone();
@@ -1687,6 +1932,7 @@ impl App {
             it("Swap panels", "Ctrl-U", Cmd::Swap),
             it("Panels on/off", "Ctrl-O", Cmd::BothOnOff),
             it("Compare directories", "", Cmd::Compare),
+            it("connecT to SFTP server", "Ctrl-F9", Cmd::Connect),
             sep(),
             it("splIt file", "", Cmd::Split),
             it("joiN files", "", Cmd::Join),
@@ -1805,6 +2051,10 @@ impl App {
             Modal::Job(j, _) => {
                 if matches!(key.k, K::Esc | K::F(10)) {
                     j.stop();
+                    // Nobody has to wait for a server that does not answer.
+                    if self.visiting.take().is_some() {
+                        self.modals.pop();
+                    }
                 }
             }
             Modal::Reading(r) => {
@@ -1825,9 +2075,14 @@ impl App {
         self.modals.pop();
         if let Some(e) = self.editing.take() {
             if panel::stamp(&e.file) != e.stamp {
-                let to = Dest { archive: e.archive.clone(), inner: e.key.clone(), slash: false };
-                let from = vec![e.file.clone()];
-                self.start_change(Change::Add { from, to, delete: false, replace: true }, false);
+                match &e.home {
+                    Home::Archive(archive, key) => {
+                        let to = Dest { archive: archive.clone(), inner: key.clone(), slash: false };
+                        let from = vec![e.file.clone()];
+                        self.start_change(Change::Add { from, to, delete: false, replace: true }, false);
+                    }
+                    Home::Server(p, old) => self.push_job(Job::send_back(e.file.clone(), p.clone(), *old)),
+                }
                 self.saving = Some(e);
             }
             return;
@@ -1891,6 +2146,8 @@ impl App {
         match act {
             ListAct::Help => {}
             ListAct::Drive(p, paths) => self.go_drive(p, paths[i].clone()),
+            ListAct::Servers(p) if i + 1 == l.items.len() => self.ask_server(p),
+            ListAct::Servers(p) => self.go_server(p, &l.items[i]),
             // Ctrl-Enter only copies the command to the command line.
             ListAct::History if ctrl => self.line.set(&l.items[i]),
             ListAct::History => self.run(&l.items[i].clone()),
@@ -1908,6 +2165,24 @@ impl App {
             return self.error("No target was given");
         }
         let delete = kind == Kind::Move;
+        let far = ops::resolve(&s.dir, text);
+        let slash = text.ends_with('/') || (cfg!(windows) && text.ends_with('\\'));
+        if remote::is(&far) {
+            if s.names.len() == 1 && delete && vfs::parent(&far).as_ref() == Some(&s.dir) {
+                self.land = far.file_name().map(OsString::from);
+            }
+            return self.push_job(match s.packed {
+                Some((archive, keys)) => Job::unpack_far(archive, keys, s.names, (far, slash), newer_only, delete),
+                None => Job::far(kind, s.dir, s.names, far, slash, newer_only),
+            });
+        }
+        if remote::is(&s.dir) {
+            let from = s.names.iter().map(|n| vfs::join(&s.dir, n)).collect();
+            return self.push_job(match ops::archive_target(&s.dir, text) {
+                Some(to) => Job::add_far(from, to, delete, newer_only),
+                None => Job::far(kind, s.dir, s.names, far, slash, newer_only),
+            });
+        }
         if let Some(to) = ops::archive_target(&s.dir, text) {
             // After renaming in place the cursor follows the new name.
             if let ([_], true, false) = (&s.names[..], delete, to.slash) {
@@ -1956,8 +2231,18 @@ impl App {
         };
         if let Act::Job(answers) = act {
             let a = pick.map_or(Answer::Cancel, |i| answers[i]);
-            if let Some(Modal::Job(j, _)) = self.modals.last() {
+            if let Some(j) = self.job() {
                 if a == Answer::Cancel { j.stop() } else { let _ = j.answers.send(a); }
+            }
+            return;
+        }
+        if let Act::Prompt(reply, n) = act {
+            let ok = pick == Some(0);
+            if ok {
+                reply.set((0..n).map(|i| d.input(i)).collect());
+            }
+            if let Some(j) = self.job() {
+                if ok { let _ = j.answers.send(Answer::Yes); } else { j.stop() }
             }
             return;
         }
@@ -1966,10 +2251,12 @@ impl App {
                 secret::set(&path, secret::secret(d.input(0)));
                 self.unlocked.push(path);
             }
-            if let Some(Modal::Job(j, _)) = self.modals.last() {
+            if let Some(j) = self.job() {
                 match pick {
                     None => j.stop(),
-                    Some(i) => drop(j.answers.send(if i == 0 { Answer::Yes } else { Answer::Skip })),
+                    Some(i) => {
+                        let _ = j.answers.send(if i == 0 { Answer::Yes } else { Answer::Skip });
+                    }
                 }
             }
             return;
@@ -1982,7 +2269,8 @@ impl App {
         let text = d.input(0);
         let look = self.look();
         match act {
-            Act::None | Act::Job(_) | Act::Password(_) => {}
+            Act::None | Act::Job(_) | Act::Password(_) | Act::Prompt(..) => {}
+            Act::Connect(i) => self.go_server(i, &text),
             Act::Unlock(panel, path, again) => {
                 secret::set(&path, secret::secret(text));
                 self.unlocked.push(path.clone());
@@ -2000,6 +2288,9 @@ impl App {
                 (_, "") => self.error("No target was given"),
                 (Some(n), to) => {
                     let to = ops::resolve(&self.cwd(), to);
+                    if remote::is(&to) {
+                        return self.error(FIRST_HERE);
+                    }
                     self.push_job(Job::split(p, to, n));
                 }
             },
@@ -2008,6 +2299,9 @@ impl App {
                     return self.error("No target was given");
                 }
                 let to = ops::resolve(&self.cwd(), text.trim());
+                if remote::is(&to) {
+                    return self.error(FIRST_HERE);
+                }
                 self.push_job(Job::join(p, to));
             }
             Act::Sums(dir, names) => {
@@ -2015,10 +2309,13 @@ impl App {
                     return self.error("The name must end in .sha256, .sha512, .b3, .sha1, .md5 or .sfv");
                 }
                 let to = ops::resolve(&dir, text.trim());
+                if remote::is(&to) {
+                    return self.error(FIRST_HERE);
+                }
                 self.push_job(Job::sums(names.iter().map(|n| dir.join(n)).collect(), to));
             }
             Act::Delete(dir, names) => {
-                let items = names.iter().map(|n| (dir.join(n), PathBuf::new())).collect();
+                let items = names.iter().map(|n| (vfs::join(&dir, n), PathBuf::new())).collect();
                 self.modals.push(Modal::Job(Job::start(Kind::Delete, items, false), Instant::now()));
             }
             Act::Pack(dir, names) => {
@@ -2027,6 +2324,9 @@ impl App {
                     return self.error("No archive name was given");
                 }
                 let mut dst = ops::resolve(&dir, text);
+                if remote::is(&dst) {
+                    return self.error(FIRST_HERE);
+                }
                 let name = dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 if text.ends_with(['/', '\\']) || dst.is_dir() {
                     return self.error("This is a directory; an archive name is needed");
@@ -2053,6 +2353,9 @@ impl App {
                     return self.error("No target was given");
                 }
                 let to = ops::resolve(&dir, text.trim());
+                if remote::is(&to) {
+                    return self.error(FIRST_HERE);
+                }
                 let items = names.iter().map(|n| {
                     let own = d.check(0);
                     let base = ops::base_name(&n.to_string_lossy()).to_string();
@@ -2074,6 +2377,10 @@ impl App {
                         None => self.error("This place is outside the archive"),
                     };
                 }
+                if let Some(p) = remote::typed(&self.base(), name) {
+                    self.land = name.split('/').next().map(OsString::from);
+                    return self.push_job(Job::make_dir(p));
+                }
                 let p = platform::normalize(&self.cwd().join(name));
                 if p.exists() {
                     return self.error("A file or directory with this name already exists");
@@ -2088,7 +2395,7 @@ impl App {
                 }
             }
             Act::EditNew => {
-                if self.cur().arc.is_some() {
+                if self.cur().arc.is_some() || self.on_server() {
                     let name = text.trim().replace(std::path::MAIN_SEPARATOR, "/");
                     if name.split('/').any(|p| p.is_empty() || p == "..") {
                         return self.error("This name cannot be used");
@@ -2352,7 +2659,7 @@ impl App {
         }
         if bar == 1 {
             let labels = match self.mods {
-                (true, false, _) => ["Left", "Right", "Name", "Extens", "Time", "Size", "Unsort", "", "", ""],
+                (true, false, _) => ["Left", "Right", "Name", "Extens", "Time", "Size", "Unsort", "", "SFTP", ""],
                 // Windows itself closes the window on Alt-F4.
                 (false, true, _) => [
                     "Left",
@@ -2391,9 +2698,13 @@ impl App {
         };
         put(b, &[(&format!("{NAME}, Version {VERSION}"), 0x1B)]);
         put(b, &[]);
+        let far = p.remote.as_ref().and_then(|r| remote::split(&r.dir));
+        if let Some((host, _)) = &far {
+            put(b, &[("SFTP server ", 0x1B), (host, 0x1E)]);
+        }
         let root = platform::root(&p.dir);
         let drive = root.to_string_lossy().trim_end_matches('\\').to_string();
-        if let Some(d) = platform::disk(&p.dir) {
+        if let Some(d) = platform::disk(&p.dir).filter(|_| far.is_none()) {
             put(b, &[(&commas(d.total), 0x1E), (&format!(" total bytes on drive {drive}"), 0x1B)]);
             put(b, &[(&commas(d.free), 0x1E), (&format!(" bytes free on drive {drive}"), 0x1B)]);
         }
@@ -2402,7 +2713,7 @@ impl App {
         put(b, &[(&commas(files.len() as u64), 0x1E), (" files use ", 0x1B), (&commas(bytes), 0x1E), (" bytes in", 0x1B)]);
         put(b, &[(&cut_left(&p.location().to_string_lossy(), inner - 2), 0x1B)]);
         put(b, &[]);
-        if let Some(l) = platform::label(&p.dir) {
+        if let Some(l) = platform::label(&p.dir).filter(|_| far.is_none()) {
             put(b, &[("Volume label: ", 0x1B), (&l, 0x1E)]);
         }
         // The text of the "dirinfo" file belongs to the directory, as in the original.
@@ -2428,12 +2739,15 @@ impl App {
         let path = e.map(|e| p.location().join(&e.os));
         let dir = e.is_some_and(|e| e.dir);
         let packed = p.arc.is_some();
+        let far = p.remote.is_some();
         if path != self.peek_path || self.peek.is_none() {
             self.peek = path.as_ref().map(|x| {
                 if dir {
                     Err("Directory".into())
                 } else if packed {
                     Err("In an archive: press F3 to view".into())
+                } else if far {
+                    Err("On a server: press F3 to view".into())
                 } else {
                     Viewer::open(x).map_err(|e| e.to_string())
                 }
@@ -2551,13 +2865,14 @@ impl App {
                     Kind::Unpack => "Decompress",
                     Kind::Change => "Update archive",
                     Kind::Trash => "Delete",
+                    Kind::Visit => "SFTP",
                     Kind::Attrs => "Attributes",
                     Kind::Split => "Split",
                     Kind::Join => "Join",
                     Kind::Sums | Kind::Verify => "Checksums",
                 };
                 // These have no target and no bytes to show.
-                let short = matches!(j.kind, Kind::Delete | Kind::Trash | Kind::Attrs);
+                let short = matches!(j.kind, Kind::Delete | Kind::Trash | Kind::Attrs | Kind::Visit);
                 let r = Rect::centered(60.min(w), if short { 7 } else { 12 }, w, h - 2);
                 b.shadow(r);
                 b.fill(r, ' ', 0x70);
@@ -2582,7 +2897,9 @@ impl App {
                     put("");
                     put(&bar(g.done + if g.file_done < g.file_total { g.file_done } else { 0 }, g.total));
                 }
-                put(&format!("{} of {} files, {} bytes", commas(g.files), commas(g.files_total), commas(g.total)));
+                if j.kind != Kind::Visit {
+                    put(&format!("{} of {} files, {} bytes", commas(g.files), commas(g.files_total), commas(g.total)));
+                }
                 put("");
                 b.text(x + iw / 2 - 5, r.y + r.h - 2, 20, "Esc: stop", 0x70);
             }

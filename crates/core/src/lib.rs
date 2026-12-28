@@ -16,13 +16,18 @@ pub mod platform;
 mod pool;
 pub mod dialog;
 pub mod editor;
+mod remote;
 mod secret;
+#[cfg(test)]
+mod sftp_server;
+mod ssh;
 pub mod text;
 pub mod viewer;
 pub mod app;
 pub mod config;
 pub mod find;
 pub mod tree;
+mod vfs;
 mod zipout;
 
 #[cfg(test)]

@@ -70,6 +70,14 @@ pub fn base_name(name: &str) -> &str {
     name
 }
 
+/// The name that a file of a server gets on this computer.
+pub fn local_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
+    if !cfg!(windows) {
+        return name.into();
+    }
+    safe_name(&name.to_string_lossy(), true).map_or("_".into(), PathBuf::into_os_string)
+}
+
 /// Turns a name from an archive into a relative path that stays below the target directory.
 /// `None`: the name wants to climb out with `..` or is empty.
 fn safe_name(name: &str, windows: bool) -> Option<PathBuf> {

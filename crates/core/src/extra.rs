@@ -1,7 +1,7 @@
 //! Trash, attributes, splitting, joining and checksums. A part of the job worker.
 use super::archive::Metered;
-use super::{exists, is_link, Res, Stop, Worker};
-use crate::platform;
+use super::{exists, Res, Stop, Worker};
+use crate::{platform, vfs};
 use crate::pool::{cores, Pool};
 use std::collections::VecDeque;
 use std::fs::File;
@@ -207,32 +207,30 @@ impl Worker {
     pub(super) fn set_attrs(&mut self, p: &Path, a: Attrs) -> Res {
         self.check()?;
         // A link has no rights of its own; its target may be anywhere.
-        if is_link(p) {
+        if vfs::lstat(p).is_ok_and(|m| m.link) {
             return Ok(true);
         }
         self.show(p, Path::new(""), 0);
-        let dir = p.is_dir();
+        let dir = vfs::is_dir(p);
         let change = |w: &mut Worker, set: u32, clear: u32| {
             w.retry(p, |_| {
-                let old = platform::attrs(p)?;
+                let old = vfs::attrs(p)?;
                 let new = old & !clear | set;
-                if new == old { Ok(()) } else { platform::set_attrs(p, new) }
+                if new == old { Ok(()) } else { vfs::set_attrs(p, new) }
             })
             .map(|r| r.is_some())
         };
         // A right is given before going into a directory and taken away after it.
         let mut all = change(self, a.set, 0)?;
         if dir && a.deep {
-            let list = self.retry(p, |_| {
-                std::fs::read_dir(p)?.map(|e| e.map(|e| e.path())).collect::<io::Result<Vec<_>>>()
-            })?;
+            let list = self.retry(p, |_| vfs::read_dir(p))?;
             all &= list.is_some();
-            for c in list.unwrap_or_default() {
-                all &= self.set_attrs(&c, a)?;
+            for (n, _) in list.unwrap_or_default() {
+                all &= self.set_attrs(&vfs::join(p, n), a)?;
             }
         }
         if let Some(t) = a.time {
-            all &= self.retry(p, |_| platform::set_time(p, t))?.is_some();
+            all &= self.retry(p, |_| vfs::set_time(p, t))?.is_some();
         }
         all &= change(self, 0, a.clear)?;
         self.progress.lock().unwrap().files += 1;

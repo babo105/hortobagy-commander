@@ -19,6 +19,8 @@ pub struct Config {
     pub mode: [Mode; 2],
     pub sort: [Sort; 2],
     pub dir: [Option<PathBuf>; 2],
+    /// Servers used lately, the last one first.
+    pub hosts: Vec<String>,
     pub active: usize,
 }
 
@@ -61,6 +63,7 @@ impl Config {
             mode: [mode("left_mode"), mode("right_mode")],
             sort: [sort("left_sort"), sort("right_sort")],
             dir: [dir("left_dir"), dir("right_dir")],
+            hosts: text("servers").split_whitespace().map(String::from).collect(),
             active: (m.get("active") == Some(&"right")) as usize,
         }
     }
@@ -70,7 +73,7 @@ impl Config {
         format!(
             "show_hidden={}\nalign_extensions={}\nkey_bar={}\nclock={}\nins_moves_down={}\nauto_save={}\ndelete_to_trash={}\n\
              editor={}\nviewer={}\nleft_mode={}\nright_mode={}\nleft_sort={}\nright_sort={}\n\
-             left_dir={}\nright_dir={}\nactive={}\n",
+             left_dir={}\nright_dir={}\nservers={}\nactive={}\n",
             b(self.hidden),
             b(self.align_ext),
             b(self.key_bar),
@@ -86,6 +89,7 @@ impl Config {
             name_of(&SORTS, self.sort[1]),
             d(0),
             d(1),
+            self.hosts.join(" "),
             if self.active == 1 { "right" } else { "left" },
         )
     }
@@ -244,7 +248,9 @@ mod tests {
         c.sort[0] = Sort::Time;
         c.dir[1] = Some("/a = b".into());
         c.active = 1;
+        c.hosts = vec!["a@b:22".into(), "c".into()];
         assert_eq!(Config::parse(&c.format()).format(), c.format());
+        assert_eq!(Config::parse(&c.format()).hosts, c.hosts);
         assert_eq!(Config::parse(&c.format()).dir[1], Some("/a = b".into()));
     }
 

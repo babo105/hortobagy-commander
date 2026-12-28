@@ -1256,6 +1256,7 @@ dependencies = [
  "chrono",
  "crc32fast",
  "ctr",
+ "data-encoding",
  "encoding_rs",
  "flate2",
  "getrandom 0.4.4",

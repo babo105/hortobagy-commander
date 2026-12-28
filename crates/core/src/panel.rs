@@ -17,6 +17,8 @@ pub struct Entry {
     pub exec: bool,
     pub size: u64,
     pub time: Option<SystemTime>,
+    /// Rights of a file on a server.
+    pub mode: Option<u32>,
     pub sel: bool,
 }
 
@@ -66,6 +68,7 @@ pub fn read_dir(dir: &Path) -> std::io::Result<Vec<Entry>> {
             exec: false,
             size: 0,
             time: std::fs::metadata(dir).and_then(|m| m.modified()).ok(),
+            mode: None,
             sel: false,
         });
     }
@@ -83,6 +86,7 @@ pub fn read_dir(dir: &Path) -> std::io::Result<Vec<Entry>> {
             exec: !m.is_dir() && platform::is_exec(&e.path(), &m),
             size: if m.is_dir() { 0 } else { m.len() },
             time: m.modified().ok(),
+            mode: None,
             sel: false,
             name,
             os,
@@ -143,6 +147,12 @@ pub struct ArcView {
     stamp: Option<Stamp>,
 }
 
+/// A directory on a server.
+pub struct RemoteView {
+    pub dir: PathBuf,
+    list: Vec<Entry>,
+}
+
 pub type Stamp = (u64, Option<SystemTime>);
 
 /// Tells whether a file has changed.
@@ -183,6 +193,7 @@ impl ArcView {
             exec: false,
             size,
             time,
+            mode: None,
             sel: false,
         };
         let mut v = vec![new("..", true, false, 0, self.stamp.and_then(|s| s.1))];
@@ -214,6 +225,8 @@ pub struct Panel {
     /// The real directory. With an archive open, the one that holds the archive.
     pub dir: PathBuf,
     pub arc: Option<ArcView>,
+    /// With a server open, `dir` is the last local directory.
+    pub remote: Option<RemoteView>,
     pub all: Vec<Entry>,
     pub cur: usize,
     pub top: usize,
@@ -291,6 +304,7 @@ impl Panel {
         Panel {
             dir,
             arc: None,
+            remote: None,
             all: vec![],
             cur: 0,
             top: 0,
@@ -318,8 +332,27 @@ impl Panel {
     pub fn location(&self) -> PathBuf {
         match &self.arc {
             Some(a) => a.inner.split('/').filter(|s| !s.is_empty()).fold(a.path.clone(), |p, s| p.join(s)),
-            None => self.dir.clone(),
+            None => self.base(),
         }
+    }
+
+    /// The directory of the files: on a server or here, around the open archive.
+    pub fn base(&self) -> PathBuf {
+        self.remote.as_ref().map_or_else(|| self.dir.clone(), |r| r.dir.clone())
+    }
+
+    /// Shows a directory of a server.
+    pub fn open_remote(&mut self, dir: PathBuf, list: Vec<Entry>, look: Look) {
+        let from = self.location();
+        self.arc = None;
+        self.remote = Some(RemoteView { dir, list });
+        self.arrive(&from, look);
+    }
+
+    /// Shows the same directory after changes.
+    pub fn renew_remote(&mut self, dir: PathBuf, list: Vec<Entry>, look: Look) {
+        self.remote = Some(RemoteView { dir, list });
+        self.reload(look);
     }
 
     /// Shows the contents of an archive in the current directory.
@@ -342,7 +375,7 @@ impl Panel {
     }
 
     pub fn current_path(&self) -> Option<PathBuf> {
-        self.current().filter(|e| !e.up()).map(|e| self.dir.join(&e.os))
+        self.current().filter(|e| !e.up()).map(|e| crate::vfs::join(&self.base(), &e.os))
     }
 
     /// Selected entries, or the one under the cursor.
@@ -367,7 +400,12 @@ impl Panel {
         }
         let sel: std::collections::HashSet<OsString> =
             self.all.iter().filter(|e| e.sel).map(|e| e.os.clone()).collect();
-        match self.arc.as_ref().map_or_else(|| read_dir(&self.dir), |a| Ok(a.entries())) {
+        let list = match (&self.arc, &self.remote) {
+            (Some(a), _) => Ok(a.entries()),
+            (None, Some(r)) => Ok(r.list.clone()),
+            (None, None) => read_dir(&self.dir),
+        };
+        match list {
             Ok(v) => {
                 self.error = None;
                 self.all = v;
@@ -467,6 +505,7 @@ impl Panel {
         let to = platform::normalize(&self.dir.join(rest));
         std::fs::read_dir(&to)?;
         self.arc = None;
+        self.remote = None;
         self.dir = to;
         self.arrive(&from, look);
         Ok(())
@@ -738,7 +777,7 @@ mod tests {
             hidden: false,
             exec: false,
             size: 0,
-            time: None,
+            mode: None, time: None,
             sel: false,
         };
         assert_eq!(name_text(&e("command.com"), 12, true), "command  com");

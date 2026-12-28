@@ -39,6 +39,9 @@ pub fn archive_target(dir: &Path, to: &str) -> Option<Dest> {
     let to = to.trim();
     let slash = to.ends_with('/') || (cfg!(windows) && to.ends_with('\\'));
     let path = resolve(dir, to);
+    if crate::remote::is(&path) {
+        return None;
+    }
     let archive = path.ancestors().find(|a| exists(a))?;
     if !archive.is_file() || (archive == path && !slash) {
         return None;
