@@ -43,8 +43,9 @@ Settings are in `%APPDATA%\Hortobagy Commander`, on a Mac in `~/Library/Applicat
 | `crates/tui` | Shows that screen in a terminal (crossterm). |
 | `crates/gui` | Shows it in a window (winit, softbuffer). |
 
-To release: set the version in `Cargo.toml` (1.0.0) and `VERSION` in `crates/core/src/lib.rs` (1.0a), then push the
-tag `v1.0a`. GitHub Actions builds the Windows and Mac programs and publishes the release.
+To release: set the version in `Cargo.toml` (1.0.0) and `VERSION` in `crates/core/src/lib.rs` (1.0a), then start
+the Release workflow on the Actions page (Run workflow) or push the tag `v1.0a`. It builds the Windows and Mac programs
+and publishes them.
 
 ## Licence
 

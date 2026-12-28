@@ -1,0 +1,64 @@
+# Builds the packages for Windows and Mac. Part of a release, and a check of changes to the packaging itself.
+name: Build
+on:
+  workflow_call:
+  pull_request:
+    paths: [".github/workflows/**", "scripts/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      # The programs run without the Visual C++ runtime installed.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --locked --release
+      - run: cargo build --locked --release
+      - name: Pack
+        run: |
+          version=$(sed -n 's/.*VERSION: &str = "\(.*\)";/\1/p' crates/core/src/lib.rs)
+          name="hortobagy-commander-$version-windows-x64"
+          mkdir -p "out/$name"
+          cp target/release/hc.exe target/release/hc-gui.exe LICENSE README.md README.hu.md "out/$name"
+          python scripts/third-party.py x86_64-pc-windows-msvc > "out/$name/THIRD-PARTY.txt"
+          cd out
+          7z a "$name.zip" "$name"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: out/*.zip
+          if-no-files-found: error
+
+  mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --locked --release
+      - run: sh scripts/build-mac.sh
+      - name: Pack
+        run: |
+          version=$(sed -n 's/.*VERSION: &str = "\(.*\)";/\1/p' crates/core/src/lib.rs)
+          name="hortobagy-commander-$version-macos-universal"
+          mkdir out
+          mv dist/mac "out/$name"
+          cp LICENSE README.md README.hu.md "out/$name"
+          python3 scripts/third-party.py aarch64-apple-darwin > "out/$name/THIRD-PARTY.txt"
+          cd out
+          "$name/hc" --version
+          lipo -info "$name/hc" "$name/Hortobagy Commander.app/Contents/MacOS/hc-gui"
+          codesign --verify --deep "$name/Hortobagy Commander.app"
+          ditto -c -k --keepParent "$name" "$name.zip"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mac
+          path: out/*.zip
+          if-no-files-found: error

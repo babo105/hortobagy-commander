@@ -61,7 +61,8 @@ A `crates/gui/assets` bitképei a Terminus Font 4.x félkövér változatából 
 ## Kiadás
 
 A verziószám két helyen van: a `Cargo.toml` fájlban (1.0.0) és a `crates/core/src/lib.rs` `VERSION` sorában (1.0a).
-A `v1.0a` címke feltöltésére a GitHub Actions lefordítja a Windows és a Mac változatot, és kiadást készít belőlük.
+Kiadni az Actions oldalon a Release munkafolyamat Run workflow gombjával lehet, vagy a `v1.0a` címke feltöltésével.
+A GitHub ekkor lefordítja a Windows és a Mac változatot, és kiadást készít belőlük.
 
 ## Licenc
 

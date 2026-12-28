@@ -1,72 +1,55 @@
-# Push a tag such as v1.0a to publish a release with the Windows and Mac programs.
+# Publishes the version in crates/core/src/lib.rs with the Windows and Mac programs.
+# Start it with "Run workflow" on the Actions page, or push a tag such as v1.0a.
 name: Release
 on:
+  workflow_dispatch:
   push:
     tags: ["v*"]
 
 permissions:
-  contents: write
-
-env:
-  GH_TOKEN: ${{ github.token }}
-  TAG: ${{ github.ref_name }}
+  contents: read
 
 jobs:
-  draft:
+  check:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v5
-      - name: The tag must be the version of the program
+      - name: Find the version; a tag must agree with it, and it must be new
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          grep -qF "VERSION: &str = \"${TAG#v}\"" crates/core/src/lib.rs
-      - name: Prepare the release
-        run: |
-          gh release view "$TAG" || gh release create "$TAG" --verify-tag --draft --generate-notes --title "Hortobágy Commander ${TAG#v}"
+          version=$(sed -n 's/.*VERSION: &str = "\(.*\)";/\1/p' crates/core/src/lib.rs)
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but the program is version $version"
+            exit 1
+          fi
+          if gh release view "v$version" > /dev/null 2>&1; then
+            echo "::error::Version $version is already released; raise it in lib.rs and Cargo.toml"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
-  windows:
-    needs: draft
-    runs-on: windows-latest
-    defaults:
-      run:
-        shell: bash
-    env:
-      # The programs run without the Visual C++ runtime installed.
-      RUSTFLAGS: -C target-feature=+crt-static
-    steps:
-      - uses: actions/checkout@v5
-      - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: cargo test --locked --release
-      - run: cargo build --locked --release
-      - name: Pack
-        run: |
-          name="hortobagy-commander-${TAG#v}-windows-x64"
-          mkdir "$name"
-          cp target/release/hc.exe target/release/hc-gui.exe LICENSE README.md README.hu.md "$name"
-          python scripts/third-party.py x86_64-pc-windows-msvc > "$name/THIRD-PARTY.txt"
-          7z a "$name.zip" "$name"
-          sha256sum "$name.zip" > "$name.zip.sha256"
-          gh release upload "$TAG" "$name.zip" "$name.zip.sha256" --clobber
-
-  mac:
-    needs: draft
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v5
-      - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: cargo test --locked --release
-      - run: sh scripts/build-mac.sh
-      - name: Pack
-        run: |
-          name="hortobagy-commander-${TAG#v}-macos-universal"
-          mv dist/mac "$name"
-          cp LICENSE README.md README.hu.md "$name"
-          python3 scripts/third-party.py aarch64-apple-darwin > "$name/THIRD-PARTY.txt"
-          ditto -c -k --keepParent "$name" "$name.zip"
-          shasum -a 256 "$name.zip" > "$name.zip.sha256"
-          gh release upload "$TAG" "$name.zip" "$name.zip.sha256" --clobber
+  build:
+    needs: check
+    uses: ./.github/workflows/build.yml
 
   publish:
-    needs: [windows, mac]
+    needs: [check, build]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - run: gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          sha256sum *.zip | tee SHA256SUMS.txt
+          gh release create "v$VERSION" *.zip SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Hortobágy Commander $VERSION" --generate-notes
