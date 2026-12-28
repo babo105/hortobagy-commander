@@ -173,6 +173,10 @@ fn every_modal_draws_at_any_size() {
         vec![Key::ctrl(K::Char('q')), Key::plain(K::End)],
         vec![Key::ctrl(K::Char('o'))],
         vec![Key::alt(K::Char('a'))],
+        vec![Key::plain(K::End), Key::shift(K::F(3))],
+        vec![Key::plain(K::End), Key::shift(K::F(2))],
+        vec![Key::ctrl(K::F(10))],
+        vec![Key::plain(K::End), Key::plain(K::Ins), Key::plain(K::Up), Key::plain(K::Up), Key::plain(K::Ins), Key::shift(K::F(7))],
         vec![Key::plain(K::F(9)), Key::plain(K::Right), Key::plain(K::Right), Key::plain(K::Right), Key::plain(K::Char('o'))],
     ];
     for ks in keys {
@@ -1128,4 +1132,33 @@ fn searches_into_a_panel() {
     find(&mut t, false);
     t.k(K::F(5)).k(K::Home).k(K::Enter);
     assert!(t.a.panels[0].found.is_none() && t.a.panels[0].dir == l);
+}
+
+#[test]
+fn hex_editor_and_comparison() {
+    let mut t = start();
+    let (l, r) = (t.d.path().join("l"), t.d.path().join("r"));
+    fs::write(l.join("beta.rs"), "abc\nd").unwrap();
+    fs::write(r.join("beta.rs"), "abc\nx").unwrap();
+    t.a.reload_all();
+    t.goto("beta.rs").key(Key::shift(K::F(7)));
+    let s = t.screen();
+    assert!(s.contains("1 differences") && s.contains("2 d"), "{s}");
+    t.k(K::Esc).key(Key::shift(K::F(3))).typed("78");
+    let s = t.screen();
+    assert!(s.contains("Hex edit") && s.contains("0000000000: 78 62 63 0A"), "{s}");
+    // Closing asks first; "Save" closes the window, too.
+    t.k(K::Esc);
+    assert!(t.screen().contains("Continue editing"));
+    t.k(K::Enter);
+    assert!(t.a.modals.is_empty());
+    assert_eq!(fs::read(l.join("beta.rs")).unwrap(), b"xbc\nd");
+    t.key(Key::shift(K::F(3))).k(K::F(5)).typed("4").k(K::Enter).k(K::F(7)).typed("62").k(K::Enter);
+    assert!(t.screen().contains("not found"));
+    t.k(K::Enter).k(K::Esc);
+    fs::copy(l.join("beta.rs"), r.join("beta.rs")).unwrap();
+    t.key(Key::shift(K::F(7)));
+    assert!(t.screen().contains("are the same"));
+    t.k(K::Enter);
+    assert!(t.a.modals.is_empty());
 }

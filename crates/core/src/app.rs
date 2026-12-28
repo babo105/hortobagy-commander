@@ -7,6 +7,8 @@ use crate::dialog::*;
 use crate::edit::LineEdit;
 use crate::editor::{EdOut, Editor};
 use crate::find::{Find, Hit, Query};
+use crate::diff::Diff;
+use crate::hexedit::HexEdit;
 use crate::jobs::{self, Jobs, JobsOut, Work};
 use crate::key::*;
 use crate::ops::{self, Answer, Ask, Change, Dest, Fail, Job, Kind, Listing};
@@ -50,6 +52,9 @@ pub enum Cmd {
     ViewIn,
     Edit,
     EditIn,
+    Hex,
+    /// Compares the contents of two files.
+    Diff,
     EditNew,
     Pack,
     Unpack,
@@ -109,6 +114,8 @@ pub enum Cmd {
 /// What an open dialog was asking about.
 enum Act {
     None,
+    /// The window under the dialog gets the answer.
+    Window,
     Quit,
     Transfer(Kind, Source),
     Delete(PathBuf, Vec<OsString>),
@@ -695,7 +702,9 @@ impl App {
             },
             (false, false, true, K::F(n)) => match n {
                 2 => Cmd::Rename,
+                3 => Cmd::Hex,
                 4 => Cmd::EditNew,
+                7 => Cmd::Diff,
                 5 => Cmd::CopyHere,
                 6 => Cmd::MoveHere,
                 8 => Cmd::Wipe,
@@ -1278,6 +1287,7 @@ impl App {
         }
         let mut reload = false;
         let mut question = None;
+        let mut wish = None;
         let mut read = None;
         let mut whole = false;
         let mut report = vec![];
@@ -1287,7 +1297,10 @@ impl App {
         for (i, m) in self.modals.iter_mut().enumerate() {
             match m {
                 Modal::Picture(p) => p.poll(),
-                Modal::Window(v) => v.tick(),
+                Modal::Window(v) => match v.tick() {
+                    Wish::Nothing => {}
+                    w => wish = Some(w),
+                },
                 Modal::Reading(r) if read.is_none() => match r.result.try_recv() {
                     Ok(l) => read = Some((i, l)),
                     Err(TryRecvError::Empty) => {}
@@ -1320,6 +1333,9 @@ impl App {
                 }
                 _ => {}
             }
+        }
+        if let Some(w) = wish {
+            self.grant(w);
         }
         if let Some((i, l)) = read {
             if let Modal::Reading(r) = self.modals.remove(i) {
@@ -1514,6 +1530,31 @@ impl App {
         let files = p.all.iter().filter(|e| names.contains(&e.os)).cloned().collect();
         let undo = self.renamed.as_ref().is_some_and(|(d, v)| *d == dir && !v.lock().unwrap().is_empty());
         self.modals.push(Modal::Window(Box::new(Rename::new(dir, files, &p.all, undo))));
+    }
+
+    /// Two selected files, or the one under the cursor and its pair in the other panel.
+    fn ask_diff(&mut self) {
+        let (p, o) = (&self.panels[self.active], &self.panels[1 - self.active]);
+        if p.arc.is_some() || p.remote.is_some() || o.arc.is_some() || o.remote.is_some() {
+            return self.message("Compare files", "Only files of this computer can be compared. Copy them out first (F5).");
+        }
+        let path = |p: &Panel, e: &Entry| p.dir.join(&e.os);
+        let sel: Vec<&Entry> = p.all.iter().filter(|e| e.sel && !e.dir).collect();
+        let pair = if let [a, b] = sel[..] {
+            Some((path(p, a), path(p, b)))
+        } else {
+            let file = |p: &Panel| p.current().filter(|e| !e.dir && p.is_list()).cloned();
+            let a = file(p);
+            let same = a.as_ref().and_then(|a| o.all.iter().find(|e| !e.dir && e.name == a.name)).cloned();
+            a.zip(same.or_else(|| file(o))).map(|(a, b)| (path(p, &a), path(o, &b)))
+        };
+        match pair.filter(|(a, b)| a != b) {
+            Some((a, b)) => match Diff::open([a, b]) {
+                Ok(d) => self.modals.push(Modal::Window(Box::new(d))),
+                Err(e) => self.error(e),
+            },
+            None => self.message("Compare files", "Select two files, or put the cursor on a file in both panels."),
+        }
     }
 
     /// Directory offered as a target: the other panel's.
@@ -1725,6 +1766,17 @@ impl App {
                     self.view_inside(&p);
                 }
             }
+            Cmd::Hex => match self.file_under_cursor() {
+                _ if self.panels[self.active].arc.is_some() || self.on_server() => {
+                    self.message("Hex editor", "Only files of this computer can be edited here. Copy the file out first (F5).");
+                }
+                Some(p) => match HexEdit::open(&p) {
+                    Ok(e) => self.modals.push(Modal::Window(Box::new(e))),
+                    Err(e) => self.error(format!("{}: {e}", p.display())),
+                },
+                None => {}
+            },
+            Cmd::Diff => self.ask_diff(),
             Cmd::EditIn => {
                 if let Some(p) = self.file_under_cursor() {
                     self.edit_inside(&p);
@@ -1959,7 +2011,11 @@ impl App {
     pub fn close_request(&mut self) {
         // Saved to the temporary file is not in the archive yet.
         let waiting = self.editing.as_ref().is_some_and(|e| panel::stamp(&e.file) != e.stamp);
-        let unsaved = waiting || self.modals.iter().any(|m| matches!(m, Modal::Edit(e) if e.dirty()));
+        let unsaved = waiting || self.modals.iter().any(|m| match m {
+            Modal::Edit(e) => e.dirty(),
+            Modal::Window(w) => w.unsaved(),
+            _ => false,
+        });
         if unsaved || self.busy() || !self.jobs.list.is_empty() {
             if !matches!(self.modals.last(), Some(Modal::Dialog(_, Act::Quit))) {
                 let text = if unsaved { "A file is being edited and is not saved." } else { "Something is still running." };
@@ -2246,9 +2302,10 @@ impl App {
             it("User menu", "F2", Cmd::UserMenu),
             it("View", "F3", Cmd::View),
             it("Edit", "F4", Cmd::Edit),
+            it("heX edit", "Shift-F3", Cmd::Hex),
             it("Copy", "F5", Cmd::Copy),
             it("Rename or move", "F6", Cmd::Move),
-            it("rename many files", "Shift-F2", Cmd::Rename),
+            it("reName many files", "Shift-F2", Cmd::Rename),
             it("Make directory", "F7", Cmd::Mkdir),
             it("Delete", "F8", Cmd::Delete),
             it("file Attributes", "", Cmd::Attrs),
@@ -2271,9 +2328,10 @@ impl App {
             it("Swap panels", "Ctrl-U", Cmd::Swap),
             it("Panels on/off", "Ctrl-O", Cmd::BothOnOff),
             it("Compare directories", "", Cmd::Compare),
+            it("compare files by cOntent", "Shift-F7", Cmd::Diff),
             it("sYnchronize directories", "Ctrl-F8", Cmd::Sync),
             it("Background jobs", "Ctrl-F10", Cmd::Jobs),
-            it("Music player", "", Cmd::Music),
+            it("mUsic player", "", Cmd::Music),
             it("pluGins", "", Cmd::Plugins),
             it("connecT to SFTP server", "Ctrl-F9", Cmd::Connect),
             sep(),
@@ -2481,6 +2539,19 @@ impl App {
             Wish::Close => drop(self.modals.pop()),
             Wish::Help => self.exec(Cmd::Help),
             Wish::Message(t, s) => self.message(&t, &s),
+            Wish::End(t, s) => {
+                self.modals.pop();
+                self.message(&t, &s);
+            }
+            Wish::Ask(q) => {
+                let mut items: Vec<Item> = q.text.into_iter().map(Item::Text).collect();
+                items.extend(q.input.map(|t| Item::Input(LineEdit::new(&t))));
+                self.ask(&q.title, items, q.buttons, Act::Window);
+            }
+            Wish::Open(w) => {
+                self.modals.pop();
+                self.modals.push(Modal::Window(w));
+            }
             Wish::Colors(name, own) => {
                 self.modals.pop();
                 (self.cfg.theme, self.cfg.colors) = (name, own);
@@ -2737,11 +2808,18 @@ impl App {
             let look = self.look();
             return self.panels[*panel].reload(look);
         }
+        if let Act::Window = act {
+            if let Some(Modal::Window(w)) = self.modals.last_mut() {
+                let wish = w.answer(pick, d.input(0));
+                self.grant(wish);
+            }
+            return;
+        }
         let Some(pick) = pick else { return };
         let text = d.input(0);
         let look = self.look();
         match act {
-            Act::None | Act::Job(_) | Act::Password(_) | Act::Prompt(..) => {}
+            Act::None | Act::Window | Act::Job(_) | Act::Password(_) | Act::Prompt(..) => {}
             Act::Compare(sides) => {
                 let mask = text.trim();
                 let mask = if matches!(mask, "" | "*.*") { "*" } else { mask }.into();
@@ -3208,7 +3286,7 @@ impl App {
                     "Lines",
                     "Tree",
                 ],
-                (false, false, true) => ["", "Names", "", "Edit..", "Copy..", "RenMov..", "", "Wipe", "Save", ""],
+                (false, false, true) => ["", "Names", "Hex", "Edit..", "Copy..", "RenMov..", "Diff", "Wipe", "Save", ""],
                 _ => ["Help", "Menu", "View", "Edit", "Copy", "RenMov", "Mkdir", "Delete", "PullDn", "Quit"],
             };
             key_bar(b, &labels);

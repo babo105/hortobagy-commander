@@ -10,12 +10,26 @@ pub enum Wish {
     Close,
     Help,
     Message(String, String),
+    /// Closes the window with a message.
+    End(String, String),
     /// Theme and own colours to keep.
     Colors(String, Palette),
     /// Old and new names in a directory.
     Rename(PathBuf, Vec<(OsString, OsString)>),
     /// Takes the last renaming back.
     Undo,
+    /// The answer goes to `Window::answer`.
+    Ask(Question),
+    /// Another window takes the place of this one.
+    Open(Box<dyn Window>),
+}
+
+pub struct Question {
+    pub title: String,
+    pub text: Vec<String>,
+    /// A line to be edited, with its first content.
+    pub input: Option<String>,
+    pub buttons: &'static [&'static str],
 }
 
 pub trait Window {
@@ -24,9 +38,19 @@ pub trait Window {
         Wish::Nothing
     }
     fn draw(&mut self, b: &mut Buf);
+    /// The button chosen for `Wish::Ask` and the text; `None` after Esc or Cancel.
+    fn answer(&mut self, _pick: Option<usize>, _text: String) -> Wish {
+        Wish::Nothing
+    }
+    /// Something would be lost by closing.
+    fn unsaved(&self) -> bool {
+        false
+    }
     fn paste(&mut self, _s: &str) {}
     /// Called about 30 times a second while `busy`.
-    fn tick(&mut self) {}
+    fn tick(&mut self) -> Wish {
+        Wish::Nothing
+    }
     fn busy(&self) -> bool {
         false
     }
