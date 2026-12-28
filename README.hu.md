@@ -64,6 +64,7 @@ F1 mutatja az összes billentyűt. Amit érdemes tudni:
   a tároló korábbi másolataiban viszont benne marad. A nézegető és a szerkesztő semmit nem ír belőle a lemezre. A tároló
   bezárul, ha egyik panel sem mutatja, vagy 15 percig nem nyúltak a programhoz. A formátum verziózott és
   [le van írva](docs/vault.md) (angolul); független szakértő még nem vizsgálta.
+  A meghajtók menüjéből (Alt-F1, Alt-F2) is megnyitható, bármelyik panelre.
 - Háttérműveletek: a másolás ablakában B a háttérbe teszi a munkát, P szünetelteti; a másolás kérdésénél a Queue gomb a
   sor végére állítja. Ctrl-F10 mutatja a listát, a jobb felső sarok pedig azt, hogy hol tartanak. Ha egy háttérben futó
   munka kérdez, megvárja, amíg a listából Enterrel előveszed.

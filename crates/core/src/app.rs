@@ -144,6 +144,8 @@ enum Act {
     /// A server asks a job something.
     Prompt(ops::Reply, usize),
     Connect(usize),
+    /// Opens the container whose path was typed.
+    Container(usize),
     Compare([PathBuf; 2]),
     SyncStart,
     /// A job needs the password of an archive.
@@ -178,6 +180,8 @@ enum Safe {
 
 enum ListAct {
     Drive(usize, Vec<PathBuf>),
+    /// Files of containers; two more lines are for another and for a new one.
+    Containers(usize, Vec<PathBuf>),
     /// Known servers; the last line is for another one.
     Servers(usize),
     /// What can be done with containers; the name is that of the open one.
@@ -248,6 +252,8 @@ struct Editing {
 
 const NOT_INSIDE: &str = "This does not work inside an archive.";
 const FIRST_HERE: &str = "Make it on this computer first, then copy it to the server or container (F5).";
+/// Line of the containers among the drives.
+const CONTAINERS: &str = "hcv:/";
 const NOT_THERE: &str = "This does not work on a server or in an encrypted container. Copy the files out first (F5).";
 /// Open containers are closed after this time without a key.
 const IDLE: Duration = Duration::from_secs(15 * 60);
@@ -323,6 +329,9 @@ pub struct App {
     clip: String,
     /// Archives with a password in memory.
     unlocked: Vec<PathBuf>,
+    /// Containers opened since the start, for the menu of the drives. Never written to the disk, where they would
+    /// tell that the containers exist.
+    safe_files: Vec<PathBuf>,
     /// Names of the open encrypted containers.
     safes: Vec<String>,
     last_event: Instant,
@@ -388,6 +397,7 @@ impl App {
             clip: String::new(),
             unlocked: vec![],
             safes: vec![],
+            safe_files: vec![],
             last_event: Instant::now(),
             last_minute: String::new(),
         };
@@ -464,10 +474,54 @@ impl App {
     }
 
     /// Work on a container that ends with showing it.
-    fn enter_safe(&mut self, t: SafeTask) {
+    fn enter_safe(&mut self, i: usize, t: SafeTask) {
         let found = ops::Arrivals::default();
         self.visiting = Some(Visit { found: found.clone(), again: false });
-        self.push_job(Job::safe(t, self.active, found));
+        self.push_job(Job::safe(t, i, found));
+    }
+
+    /// Containers for a panel: those opened before, those in the panels, another one, a new one.
+    fn containers(&mut self, i: usize) {
+        let mut files: Vec<PathBuf> = self.safe_files.iter().filter(|f| hc_vault::is_vault(f)).cloned().collect();
+        for p in self.panels.iter().filter(|p| p.arc.is_none() && p.remote.is_none()) {
+            for e in p.all.iter().filter(|e| !e.dir && e.split().1.eq_ignore_ascii_case("hcv")) {
+                let f = p.dir.join(&e.os);
+                let real = f.canonicalize().unwrap_or_else(|_| f.clone());
+                if !files.contains(&real) && hc_vault::is_vault(&f) {
+                    files.push(real);
+                }
+            }
+        }
+        let mut lines: Vec<String> = files.iter().map(|f| cut_left(&platform::shown(f).to_string_lossy(), 60)).collect();
+        lines.extend(["Another container...".into(), "New container...".into()]);
+        self.modals.push(Modal::List(ListBox::new("Encrypted containers", lines), ListAct::Containers(i, files)));
+    }
+
+    fn ask_container(&mut self, i: usize) {
+        let items = vec![Item::Text("File of the container".into()), Item::Input(LineEdit::default())];
+        self.ask("Open a container", items, &["Open", "Cancel"], Act::Container(i));
+    }
+
+    fn open_container(&mut self, i: usize, text: &str) {
+        let text = text.trim().trim_matches('"');
+        if text.is_empty() {
+            return;
+        }
+        let mut p = self.panels[i].dir.join(text);
+        if !p.exists() && p.extension().is_none() {
+            p.set_extension("hcv");
+        }
+        if !hc_vault::is_vault(&p) {
+            return self.error(format!("{} is not an encrypted container", p.display()));
+        }
+        self.enter_safe(i, SafeTask::Open(p));
+    }
+
+    fn new_container(&mut self, i: usize) {
+        if self.panels[i].arc.is_some() || self.panels[i].remote.is_some() {
+            return self.error(FIRST_HERE);
+        }
+        self.enter_safe(i, SafeTask::Create(self.panels[i].dir.clone()));
     }
 
     /// Name of the container in a panel.
@@ -501,8 +555,7 @@ impl App {
 
     fn safe_do(&mut self, n: String, what: Safe) {
         let t = match what {
-            Safe::New if self.cur().arc.is_some() || self.on_server() => return self.error(FIRST_HERE),
-            Safe::New => return self.enter_safe(SafeTask::Create(self.cwd())),
+            Safe::New => return self.new_container(self.active),
             Safe::Close => return self.leave_safe(self.active),
             Safe::Keys => {
                 let slots = safe::get(&n).map(|v| v.slots()).unwrap_or_default();
@@ -589,6 +642,10 @@ impl App {
         let look = self.look();
         for a in std::mem::take(&mut *v.found.lock().unwrap()) {
             if let Some((name, _)) = remote::split(&a.dir).filter(|s| safe::is(&a.dir) && !self.safes.contains(&s.0)) {
+                if let Some(f) = safe::get(&name).map(|v| v.path.clone()) {
+                    self.safe_files.retain(|x| *x != f);
+                    self.safe_files.insert(0, f);
+                }
                 self.safes.push(name);
             }
             let p = &mut self.panels[a.panel];
@@ -986,7 +1043,7 @@ impl App {
                         // Any archive, whatever its name is.
                         let p = self.cwd().join(&e.os);
                         if hc_vault::is_vault(&p) {
-                            self.enter_safe(SafeTask::Open(p));
+                            self.enter_safe(self.active, SafeTask::Open(p));
                         } else {
                             self.open_archive(p);
                         }
@@ -1121,7 +1178,7 @@ impl App {
             return self.run_macros(&[c]);
         }
         if e.split().1.eq_ignore_ascii_case("hcv") && hc_vault::is_vault(&path) {
-            return self.enter_safe(SafeTask::Open(path));
+            return self.enter_safe(self.active, SafeTask::Open(path));
         }
         if ops::Format::opens(&e.name) {
             return self.open_archive(path);
@@ -2329,8 +2386,10 @@ impl App {
     fn drives(&mut self, i: usize) {
         let mut v = platform::drives();
         v.push(("SFTP".into(), "sftp:/".into()));
+        v.extend(self.safes.iter().map(|n| (cut(n, 12), safe::root(n))));
+        v.push(("Container...".into(), CONTAINERS.into()));
         let title = if i == 0 { "Choose left drive" } else { "Choose right drive" };
-        let root = platform::root(&self.panels[i].dir);
+        let root = self.safe_of(i).map_or_else(|| platform::root(&self.panels[i].dir), |n| safe::root(&n));
         let at = v.iter().position(|d| d.1 == root).unwrap_or(0);
         let paths: Vec<PathBuf> = v.iter().map(|d| d.1.clone()).collect();
         if cfg!(windows) {
@@ -2346,6 +2405,12 @@ impl App {
     }
 
     fn go_drive(&mut self, i: usize, p: PathBuf) {
+        if p == Path::new(CONTAINERS) {
+            return self.containers(i);
+        }
+        if safe::is(&p) {
+            return self.visit(vec![(i, p)], false);
+        }
         if remote::is(&p) {
             return self.connect(i);
         }
@@ -2889,6 +2954,11 @@ impl App {
         match act {
             ListAct::Help => {}
             ListAct::Drive(p, paths) => self.go_drive(p, paths[i].clone()),
+            ListAct::Containers(p, files) => match i.checked_sub(files.len()) {
+                None => self.enter_safe(p, SafeTask::Open(files[i].clone())),
+                Some(0) => self.ask_container(p),
+                Some(_) => self.new_container(p),
+            },
             ListAct::Safe(n, acts) => self.safe_do(n, acts[i]),
             ListAct::SafeKeys(n, slots) => self.push_job(Job::safe(SafeTask::RemoveKey(n, slots[i]), self.active, ops::Arrivals::default())),
             ListAct::Servers(p) if i + 1 == l.items.len() => self.ask_server(p),
@@ -3036,6 +3106,7 @@ impl App {
                 }
             }
             Act::Connect(i) => self.go_server(i, &text),
+            Act::Container(i) => self.open_container(i, &text),
             Act::Unlock(panel, path, again) => {
                 secret::set(&path, secret::secret(text));
                 self.unlocked.push(path.clone());

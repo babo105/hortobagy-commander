@@ -54,6 +54,7 @@ accepted ones in `~/.ssh/known_hosts`, and refuses a server whose key has change
 ### Encrypted containers
 
 Files, Encrypted container makes a `.hcv` file; Enter on it asks for the password and shows the files in the panel.
+The drive menu (Alt-F1, Alt-F2) opens containers in either panel, like a drive.
 
 - AES-256-GCM for everything, Argon2id (1 GiB) for the password, optionally with a key file, and a recovery key to
   write down.

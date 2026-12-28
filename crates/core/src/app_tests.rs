@@ -1369,3 +1369,56 @@ fn containers_and_the_rest() {
     t.k(K::Enter).k(K::Enter);
     assert!(t.has("r/sok/al/599") && t.has("r/kép.svg"), "{}", t.screen());
 }
+
+/// A container is chosen like a drive, for either panel.
+#[test]
+fn containers_among_the_drives() {
+    let (mut t, _) = in_safe("menu");
+    let shows = |t: &T, i: usize| t.a.panels[i].base().to_string_lossy().starts_with("hcv://menu");
+    // Chooses by the line of the menu, as Enter does.
+    let pick = |t: &mut T, panel: usize, what: &str| {
+        t.a.drives(panel);
+        let at = match t.a.modals.last() {
+            Some(Modal::List(_, ListAct::Drive(_, p)) | Modal::Dialog(_, Act::Drive(_, p))) => p.iter().position(|p| p == Path::new(what)),
+            _ => None,
+        };
+        let at = at.unwrap_or_else(|| panic!("{}", t.screen()));
+        if let Some(Modal::List(l, _)) = t.a.modals.last_mut() {
+            l.cur = at;
+            t.k(K::Enter);
+        } else {
+            t.a.modals.clear();
+            t.a.go_drive(panel, what.into());
+        }
+        t.settle();
+        at
+    };
+    // The open one, by name, in the other panel.
+    assert!(pick(&mut t, 1, "hcv://menu/") > 0);
+    assert!(shows(&t, 0) && shows(&t, 1), "{}", t.screen());
+    // Both panels leave it, so it closes, but the menu still knows it.
+    let dir = t.d.path().join("r");
+    for i in 0..2 {
+        let look = t.a.look();
+        t.a.panels[i].chdir(&dir, look).unwrap();
+    }
+    t.a.tick();
+    assert!(t.a.safes.is_empty());
+    pick(&mut t, 1, CONTAINERS);
+    assert!(t.screen().contains("menu.hcv") && t.screen().contains("Another container..."), "{}", t.screen());
+    t.k(K::Enter).typed("titok").k(K::Enter);
+    assert!(!shows(&t, 0) && shows(&t, 1), "{}", t.screen());
+    // By its path, from the last lines of the list.
+    t.a.panels[1].chdir(&dir, t.a.look()).unwrap();
+    t.a.tick();
+    pick(&mut t, 0, CONTAINERS);
+    t.k(K::End).k(K::Up).k(K::Enter).typed("../l/menu").k(K::Enter);
+    assert!(t.screen().contains("assword"), "{}", t.screen());
+    t.typed("titok").k(K::Enter);
+    assert!(shows(&t, 0), "{}", t.screen());
+    t.a.close_safes(true);
+    t.a.panels[0].chdir(&dir, t.a.look()).unwrap();
+    pick(&mut t, 0, CONTAINERS);
+    t.k(K::End).k(K::Up).k(K::Enter).typed("nothing").k(K::Enter);
+    assert!(t.screen().contains("is not an encrypted container"), "{}", t.screen());
+}

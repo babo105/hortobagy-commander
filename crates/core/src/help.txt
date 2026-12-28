@@ -93,7 +93,9 @@ SERVERS (SFTP)
 ENCRYPTED CONTAINERS (hcv)
   Files menu, Encrypted container: makes one, or changes the keys of
   the open one. Enter on a .hcv file asks for the password and shows its
-  files; copy, move, rename, delete, view and edit work as at home. From
+  files; copy, move, rename, delete, view and edit work as at home. The
+  drives (Alt-F1, Alt-F2) list containers, too. The list of those opened
+  before is forgotten when the program ends, never written down. From
   outside not even the number of the files can be seen.
   Write down the recovery key: without it and the password the files are
   lost. A deleted file cannot be brought back, not even with the password.
