@@ -207,11 +207,11 @@ fn compare(path: &[PathBuf; 2], rules: Rules, hex: bool, stop: &Brake) -> io::Re
     Ok(if d.marks.is_empty() { Found::Same } else { Found::Bytes(d) })
 }
 
-/// The part in the middle that differs, in letters.
+/// The part in the middle that differs, in letters. Lines with little in common have none.
 fn middle(a: &[char], b: &[char]) -> (usize, usize, usize) {
     let head = a.iter().zip(b).take_while(|(x, y)| x == y).count();
     let tail = a[head..].iter().rev().zip(b[head..].iter().rev()).take_while(|(x, y)| x == y).count();
-    (head, a.len() - tail, b.len() - tail)
+    if (head + tail) * 4 < a.len().max(b.len()) { (0, 0, 0) } else { (head, a.len() - tail, b.len() - tail) }
 }
 
 impl Diff {
@@ -286,8 +286,8 @@ impl Diff {
                 _ => (0, 0, 0),
             };
             b.put(half, y, if equal { '│' } else if c.is_none() { '«' } else if a.is_none() { '»' } else { '×' }, if equal { 0x1B } else { 0x1E });
-            for (x, n, t, end) in [(0, p, &a, part.1), (half + 1, q, &c, part.2)] {
-                let w = if x == 0 { half } else { b.w - half - 1 };
+            for (x, n, t, end) in [(0, p, &a, part.1), (half + 2, q, &c, part.2)] {
+                let w = if x == 0 { half } else { b.w - half - 2 };
                 let Some(t) = t else {
                     b.fill(Rect::new(x, y, w, 1), '░', 0x18);
                     continue;
@@ -499,7 +499,7 @@ mod tests {
         assert_eq!(rows(&f), (vec![s(0, 0), s(1, 1), s(2, 2), (None, Some(3)), s(3, 4)], vec![1, 3]));
         let mut b = Buf::new(60, 10);
         f.draw(&mut b);
-        assert!(b.row(2).contains("2 two") && b.row(2).contains("× 2 TWO") || b.row(2).contains("×2 TWO"), "{}", b.row(2));
+        assert!(b.row(2).contains("2 two") && b.row(2).contains("× 2 TWO"), "{}", b.row(2));
         f.key(Key::plain(K::F(5)));
         f.key(Key::plain(K::Esc));
         wait(&mut f);

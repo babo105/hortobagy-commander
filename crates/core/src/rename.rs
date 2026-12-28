@@ -335,8 +335,9 @@ impl Window for Rename {
             b.text(r.x, r.y, r.w, s, if self.focus == 6 + i { 0x0F } else { 0x70 });
             self.spots.push((r, 6 + i));
         }
-        b.text(2, 6, w - 4, "[N] name  [N2-5] letters  [E] extension  [C3] counter  [P] directory  [Y][M][D][h][m][s] time", 0x70);
-        let r = Rect::new(0, 7, w, h - 8);
+        b.text(2, 6, w - 4, "[N] name   [N2-5] some letters   [E] extension   [P] directory", 0x70);
+        b.text(2, 7, w - 4, "[C] [C3] counter   [Y] [M] [D] [h] [m] [s] time of the file   [[] a bracket", 0x70);
+        let r = Rect::new(0, 8, w, h - 9);
         b.fill(r, ' ', 0x1B);
         self.page = r.h.max(1) as usize;
         self.top = self.top.min(self.files.len().saturating_sub(self.page));

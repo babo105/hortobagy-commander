@@ -2548,10 +2548,6 @@ impl App {
                 items.extend(q.input.map(|t| Item::Input(LineEdit::new(&t))));
                 self.ask(&q.title, items, q.buttons, Act::Window);
             }
-            Wish::Open(w) => {
-                self.modals.pop();
-                self.modals.push(Modal::Window(w));
-            }
             Wish::Colors(name, own) => {
                 self.modals.pop();
                 (self.cfg.theme, self.cfg.colors) = (name, own);

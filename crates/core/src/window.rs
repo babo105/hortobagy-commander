@@ -20,8 +20,6 @@ pub enum Wish {
     Undo,
     /// The answer goes to `Window::answer`.
     Ask(Question),
-    /// Another window takes the place of this one.
-    Open(Box<dyn Window>),
 }
 
 pub struct Question {
