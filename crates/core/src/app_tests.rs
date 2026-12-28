@@ -111,11 +111,11 @@ fn renames_makes_and_deletes() {
     t.k(K::F(7)).typed("új könyvtár").k(K::Enter);
     assert_eq!(t.on(), "új könyvtár");
     fs::write(t.d.path().join("l/új könyvtár/f"), "").unwrap();
-    t.k(K::F(8)).k(K::Enter);
+    t.key(Key::shift(K::F(8))).k(K::Enter);
     assert!(t.screen().contains("NOT empty"));
     t.k(K::Esc);
     assert!(t.has("l/új könyvtár/f"));
-    t.k(K::F(8)).k(K::Enter).k(K::Enter);
+    t.key(Key::shift(K::F(8))).k(K::Enter).k(K::Enter);
     assert!(!t.has("l/új könyvtár"));
 }
 
@@ -397,7 +397,7 @@ fn changes_archives_from_inside() {
         // Delete a directory: asks twice, as outside.
         t.k(K::Tab).key(Key::ctrl(K::PgUp));
         t.a.panels[0].goto(&"docs".into());
-        t.k(K::F(8)).k(K::Enter);
+        t.key(Key::shift(K::F(8))).k(K::Enter);
         assert!(t.screen().contains("NOT empty"), "{name}");
         t.k(K::Enter);
         let names: Vec<String> = t.a.panels[0].all.iter().map(|e| e.name.clone()).collect();
@@ -458,4 +458,44 @@ fn leaves_an_archive_that_changed() {
     let r = t.d.path().join("r");
     t.a.run(&format!("cd {}", r.display()));
     assert!(t.a.panels[0].arc.is_none() && t.a.cwd().ends_with("r"), "{}", t.screen());
+}
+
+#[test]
+fn deletes_to_the_trash() {
+    let mut t = start();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    std::env::set_var("XDG_DATA_HOME", std::env::temp_dir().join("hc-test-data"));
+    t.key(Key::alt(K::Char('a'))).k(K::Esc).k(K::F(8));
+    assert!(t.screen().contains(&format!("[x] Move to the {}", platform::TRASH)));
+    t.k(K::Enter);
+    assert!(!t.has("l/alma.txt") && t.has("l/beta.rs"));
+}
+
+#[test]
+fn attributes_split_and_checksums() {
+    let mut t = start();
+    t.key(Key::alt(K::Char('a'))).k(K::Esc);
+    t.a.exec(Cmd::Attrs);
+    assert!(t.screen().contains("Attributes of \"alma.txt\""));
+    // Down past the check boxes to the time.
+    for _ in platform::ATTRS {
+        t.k(K::Down);
+    }
+    t.typed("2001-02-03 04:05:06").k(K::Enter);
+    let m = fs::metadata(t.d.path().join("l/alma.txt")).unwrap().modified().unwrap();
+    assert_eq!(chrono::DateTime::<chrono::Local>::from(m).format(TIME).to_string(), "2001-02-03 04:05:06");
+    t.a.exec(Cmd::Split);
+    t.typed("2").k(K::Enter);
+    assert!(t.has("r/alma.txt.003") && t.has("r/alma.txt.crc"));
+    t.k(K::Tab).key(Key::alt(K::Char('a'))).k(K::Esc);
+    t.a.exec(Cmd::Join);
+    t.typed("ujra").k(K::Enter);
+    assert!(t.screen().contains("The checksum is right"));
+    t.k(K::Enter);
+    assert_eq!(fs::read_to_string(t.d.path().join("r/ujra")).unwrap(), "piros");
+    t.a.exec(Cmd::Sums);
+    t.typed("x.b3").k(K::Enter).key(Key::alt(K::Char('x'))).k(K::Esc);
+    t.a.exec(Cmd::Verify);
+    t.settle();
+    assert!(t.screen().contains("files are intact"), "{}", t.screen());
 }

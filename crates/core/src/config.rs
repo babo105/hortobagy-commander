@@ -11,6 +11,8 @@ pub struct Config {
     pub clock: bool,
     pub ins_down: bool,
     pub auto_save: bool,
+    /// F8 offers the trash first.
+    pub trash: bool,
     /// Command used instead of the built-in editor, e.g. `code`.
     pub editor: String,
     pub viewer: String,
@@ -53,6 +55,7 @@ impl Config {
             clock: flag("clock", true),
             ins_down: flag("ins_moves_down", true),
             auto_save: flag("auto_save", true),
+            trash: flag("delete_to_trash", true),
             editor: text("editor"),
             viewer: text("viewer"),
             mode: [mode("left_mode"), mode("right_mode")],
@@ -65,7 +68,7 @@ impl Config {
         let b = |v: bool| if v { "1" } else { "0" };
         let d = |i: usize| self.dir[i].as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         format!(
-            "show_hidden={}\nalign_extensions={}\nkey_bar={}\nclock={}\nins_moves_down={}\nauto_save={}\n\
+            "show_hidden={}\nalign_extensions={}\nkey_bar={}\nclock={}\nins_moves_down={}\nauto_save={}\ndelete_to_trash={}\n\
              editor={}\nviewer={}\nleft_mode={}\nright_mode={}\nleft_sort={}\nright_sort={}\n\
              left_dir={}\nright_dir={}\nactive={}\n",
             b(self.hidden),
@@ -74,6 +77,7 @@ impl Config {
             b(self.clock),
             b(self.ins_down),
             b(self.auto_save),
+            b(self.trash),
             self.editor,
             self.viewer,
             name_of(&MODES, self.mode[0]),

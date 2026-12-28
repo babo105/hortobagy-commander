@@ -6,6 +6,8 @@ use crate::key::{Key, Mouse, K};
 pub enum Item {
     Text(String),
     Input(LineEdit),
+    /// Shown as stars.
+    Secret(LineEdit),
     Check(String, bool),
 }
 
@@ -44,13 +46,17 @@ impl Dialog {
         self.red = true;
         self
     }
+    /// Enter and the hot keys of the buttons work at once.
+    pub fn focus_button(&mut self) {
+        self.focus = self.fields().len();
+    }
     fn fields(&self) -> Vec<usize> {
         (0..self.items.len()).filter(|i| !matches!(self.items[*i], Item::Text(_))).collect()
     }
     pub fn input(&self, n: usize) -> String {
         self.items
             .iter()
-            .filter_map(|i| if let Item::Input(e) = i { Some(e.text()) } else { None })
+            .filter_map(|i| if let Item::Input(e) | Item::Secret(e) = i { Some(e.text()) } else { None })
             .nth(n)
             .unwrap_or_default()
     }
@@ -63,7 +69,7 @@ impl Dialog {
     }
 
     pub fn paste(&mut self, s: &str) {
-        if let Some(Item::Input(e)) = self.field() {
+        if let Some(Item::Input(e) | Item::Secret(e)) = self.field() {
             e.insert(s);
         }
     }
@@ -82,7 +88,7 @@ impl Dialog {
             K::Right if on_button => self.focus = if self.focus + 1 == n { nf } else { self.focus + 1 },
             _ => {
                 match self.field() {
-                    Some(Item::Input(e)) => {
+                    Some(Item::Input(e) | Item::Secret(e)) => {
                         e.key(key);
                         return Out::Open;
                     }
@@ -130,7 +136,7 @@ impl Dialog {
         for i in &self.items {
             w = w.max(match i {
                 Item::Text(s) => width(s),
-                Item::Input(_) => 56,
+                Item::Input(_) | Item::Secret(_) => 56,
                 Item::Check(s, _) => width(s) + 4,
             });
         }
@@ -155,6 +161,13 @@ impl Dialog {
                 }
                 Item::Input(e) => {
                     e.draw(b, x, y, inner, inp, '·', f == self.focus);
+                    self.spots.push((Rect::new(x, y, inner, 1), f));
+                    f += 1;
+                }
+                Item::Secret(e) => {
+                    let mut stars = e.clone();
+                    stars.t.iter_mut().for_each(|c| *c = '*');
+                    stars.draw(b, x, y, inner, inp, '·', f == self.focus);
                     self.spots.push((Rect::new(x, y, inner, 1), f));
                     f += 1;
                 }

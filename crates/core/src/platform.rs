@@ -86,6 +86,11 @@ pub fn temp_beside(dst: &Path) -> PathBuf {
     dst.with_file_name(format!(".hc-{}-{}.tmp", std::process::id(), n))
 }
 
+/// The name the system uses for its trash.
+pub const TRASH: &str = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
+#[cfg(not(target_os = "macos"))]
+const NO_TRASH: &str = "This drive has no trash. Shift-F8 deletes for good.";
+
 /// Result of the callback of a copy: `false` asks for a stop.
 pub type OnBytes<'a> = &'a mut dyn FnMut(u64) -> bool;
 
@@ -294,6 +299,74 @@ mod sys {
     pub fn cross_device(e: &io::Error) -> bool {
         e.raw_os_error() == Some(17) // ERROR_NOT_SAME_DEVICE
     }
+
+    /// Moves a file or directory to the Recycle Bin.
+    pub fn trash(p: &Path) -> io::Result<()> {
+        use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+        use windows_sys::Win32::UI::Shell::*;
+        // On other drives the shell would delete the file for good without a word.
+        if unsafe { GetDriveTypeW(wide(root(p)).as_ptr()) } != 3 {
+            return Err(io::Error::other(NO_TRASH));
+        }
+        // The list ends with a second zero. The shell does not know verbatim paths.
+        let mut from = wide(p);
+        if from.len() > 260 {
+            return Err(io::Error::other("The path is too long for the Recycle Bin"));
+        }
+        from.push(0);
+        let mut op: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
+        op.wFunc = FO_DELETE;
+        op.pFrom = from.as_ptr();
+        // The warning appears if the file does not fit in the bin.
+        op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOF_WANTNUKEWARNING) as u16;
+        let r = unsafe {
+            let com = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+            let r = SHFileOperationW(&mut op);
+            if com >= 0 {
+                CoUninitialize();
+            }
+            r
+        };
+        match r {
+            0 if op.fAnyOperationsAborted == 0 => Ok(()),
+            0 => Err(io::Error::other("The file was not moved to the Recycle Bin")),
+            // Codes of its own below 0xB8, for example 0x78 for no right.
+            r => Err(io::Error::other(format!("The file could not be moved to the Recycle Bin (code {r:#x})"))),
+        }
+    }
+
+    pub const ATTRS: &[(&str, u32)] = &[
+        ("Read only", FILE_ATTRIBUTE_READONLY),
+        ("Hidden", FILE_ATTRIBUTE_HIDDEN),
+        ("System", FILE_ATTRIBUTE_SYSTEM),
+        ("Archive", FILE_ATTRIBUTE_ARCHIVE),
+    ];
+
+    pub fn attrs(p: &Path) -> io::Result<u32> {
+        match unsafe { GetFileAttributesW(wide_long(p).as_ptr()) } {
+            INVALID_FILE_ATTRIBUTES => Err(io::Error::last_os_error()),
+            a => Ok(a),
+        }
+    }
+
+    pub fn set_attrs(p: &Path, a: u32) -> io::Result<()> {
+        // Only these can be set this way.
+        let a = a & ATTRS.iter().fold(FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, |m, x| m | x.1);
+        let a = if a == 0 { FILE_ATTRIBUTE_NORMAL } else { a };
+        if unsafe { SetFileAttributesW(wide_long(p).as_ptr(), a) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub fn set_time(p: &Path, t: std::time::SystemTime) -> io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(p)?
+            .set_modified(t)
+    }
 }
 
 #[cfg(not(windows))]
@@ -406,6 +479,84 @@ mod sys {
 
     pub fn cross_device(e: &io::Error) -> bool {
         e.raw_os_error() == Some(libc::EXDEV)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn trash(p: &Path) -> io::Result<()> {
+        use objc2_foundation::{NSFileManager, NSString, NSURL};
+        let s = p.to_str().ok_or_else(|| io::Error::other("The Trash cannot take this name"))?;
+        let url = NSURL::fileURLWithPath(&NSString::from_str(s));
+        NSFileManager::defaultManager()
+            .trashItemAtURL_resultingItemURL_error(&url, None)
+            .map_err(|e| io::Error::other(e.localizedDescription().to_string()))
+    }
+
+    /// The home trash of the freedesktop.org specification. Files of other volumes are refused.
+    #[cfg(not(target_os = "macos"))]
+    pub fn trash(p: &Path) -> io::Result<()> {
+        let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".local/share"));
+        let (files, info) = (data.join("Trash/files"), data.join("Trash/info"));
+        std::fs::create_dir_all(&files)?;
+        std::fs::create_dir_all(&info)?;
+        let name = p.file_name().ok_or_else(|| io::Error::other(NO_TRASH))?;
+        let path: String = p.as_os_str().as_bytes().iter().map(|b| match b {
+            b if b.is_ascii_alphanumeric() || b"/._-~".contains(b) => (*b as char).to_string(),
+            b => format!("%{b:02X}"),
+        }).collect();
+        let text = format!("[Trash Info]\nPath={path}\nDeletionDate={}\n", chrono::Local::now().format("%Y-%m-%dT%H:%M:%S"));
+        for i in 1.. {
+            let mut to = name.to_os_string();
+            if i > 1 {
+                to.push(format!(".{i}"));
+            }
+            let mut note = to.clone();
+            note.push(".trashinfo");
+            let note = info.join(note);
+            // Creating the note reserves the name.
+            match std::fs::File::create_new(&note) {
+                Ok(mut f) => std::io::Write::write_all(&mut f, text.as_bytes())?,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+            return std::fs::rename(p, files.join(to)).map_err(|e| {
+                let _ = std::fs::remove_file(&note);
+                if cross_device(&e) { io::Error::other(NO_TRASH) } else { e }
+            });
+        }
+        unreachable!()
+    }
+
+    pub const ATTRS: &[(&str, u32)] = &[
+        ("Owner:  read", 0o400),
+        ("        write", 0o200),
+        ("        execute", 0o100),
+        ("Group:  read", 0o040),
+        ("        write", 0o020),
+        ("        execute", 0o010),
+        ("Others: read", 0o004),
+        ("        write", 0o002),
+        ("        execute", 0o001),
+    ];
+
+    pub fn attrs(p: &Path) -> io::Result<u32> {
+        Ok(std::fs::metadata(p)?.permissions().mode() & 0o7777)
+    }
+
+    pub fn set_attrs(p: &Path, a: u32) -> io::Result<()> {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(a & 0o7777))
+    }
+
+    /// Works by name, because a file without the right to read cannot be opened.
+    pub fn set_time(p: &Path, t: std::time::SystemTime) -> io::Result<()> {
+        let t = chrono::DateTime::<chrono::Utc>::from(t);
+        let mut v: [libc::timespec; 2] = unsafe { std::mem::zeroed() };
+        v[0].tv_nsec = libc::UTIME_OMIT as _;
+        v[1].tv_sec = t.timestamp() as _;
+        v[1].tv_nsec = t.timestamp_subsec_nanos() as _;
+        if unsafe { libc::utimensat(libc::AT_FDCWD, cstr(p)?.as_ptr(), v.as_ptr(), 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 }
 

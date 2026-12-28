@@ -49,6 +49,13 @@ pub enum Cmd {
     MoveHere,
     Mkdir,
     Delete,
+    /// Shift-F8: past the trash.
+    Wipe,
+    Attrs,
+    Split,
+    Join,
+    Sums,
+    Verify,
     PullDown,
     Quit,
     Drive(usize),
@@ -75,6 +82,7 @@ pub enum Cmd {
     Clock,
     InsDown,
     AutoSave,
+    Trash,
     SaveSetup,
 }
 
@@ -84,6 +92,11 @@ enum Act {
     Quit,
     Transfer(Kind, Source),
     Delete(PathBuf, Vec<OsString>),
+    /// Directory, names, the attributes and the time shown at first.
+    Attrs(PathBuf, Vec<OsString>, u32, String),
+    Split(PathBuf),
+    Join(PathBuf),
+    Sums(PathBuf, Vec<OsString>),
     Pack(PathBuf, Vec<OsString>),
     Unpack(PathBuf, Vec<OsString>),
     /// Names in an archive to delete.
@@ -202,6 +215,7 @@ pub struct App {
     last_minute: String,
 }
 
+const TIME: &str = "%Y-%m-%d %H:%M:%S";
 const HELP: &str = include_str!("help.txt");
 
 fn quoted(names: &[OsString]) -> String {
@@ -455,6 +469,7 @@ impl App {
                 4 => Cmd::EditNew,
                 5 => Cmd::CopyHere,
                 6 => Cmd::MoveHere,
+                8 => Cmd::Wipe,
                 9 => Cmd::SaveSetup,
                 _ => return None,
             },
@@ -899,6 +914,7 @@ impl App {
         let mut question = None;
         let mut read = None;
         let mut whole = false;
+        let mut report = vec![];
         for (i, m) in self.modals.iter_mut().enumerate() {
             match m {
                 Modal::Reading(r) if read.is_none() => match r.result.try_recv() {
@@ -912,6 +928,7 @@ impl App {
                     } else if j.finished() {
                         reload = true;
                         whole = j.succeeded();
+                        report = std::mem::take(&mut *j.report.lock().unwrap());
                     }
                 }
                 Modal::Find(s) => {
@@ -952,12 +969,25 @@ impl App {
                 self.error(format!("The archive was not changed. Your edited file is here: {}", s.file.display()));
             }
         }
+        if !report.is_empty() {
+            self.show_report(report);
+        }
         let now = chrono::Local::now().format("%H:%M").to_string();
         if now != self.last_minute {
             self.last_minute = now;
             dirty = true;
         }
         dirty
+    }
+
+    fn show_report(&mut self, lines: Vec<String>) {
+        if lines.len() < 8 {
+            let items = lines.into_iter().map(|l| Item::Text(cut(&l, 66))).collect();
+            return self.ask("Result", items, &["Ok"], Act::None);
+        }
+        let mut l = ListBox::new("Result", lines);
+        l.plain = true;
+        self.modals.push(Modal::List(l, ListAct::Help));
     }
 
     fn job_question(&mut self, q: Ask) {
@@ -1063,20 +1093,94 @@ impl App {
         self.panels[1 - self.active].dir.clone()
     }
 
+    /// One file gives its name to a new archive, more files the name of their directory.
+    fn base_name(&self, names: &[OsString]) -> String {
+        match names {
+            [n] => {
+                let e = self.panels[self.active].all.iter().find(|e| e.os == *n);
+                e.map(|e| e.split().0.to_string()).unwrap_or_default()
+            }
+            _ => self.cwd().file_name().map_or("archive".into(), |n| n.to_string_lossy().into_owned()),
+        }
+    }
+
+    fn push_job(&mut self, j: Job) {
+        self.modals.push(Modal::Job(j, Instant::now()));
+    }
+
+    fn ask_delete(&mut self, trash: bool) {
+        let names = self.names();
+        if names.is_empty() {
+            return;
+        }
+        let (what, it) = if names.len() == 1 { ("", "it") } else { ("You have selected ", "them") };
+        let mut items = vec![Item::Text(format!("{what}{}", quoted(&names)))];
+        let arc = self.cur().arc.as_ref();
+        let act = match arc {
+            Some(a) => {
+                items.push(Item::Text(format!("Do you wish to delete {it} for good?")));
+                Act::Remove(a.path.clone(), names.iter().map(|n| a.key(&n.to_string_lossy())).collect())
+            }
+            None => {
+                items.push(Item::Text(format!("Do you wish to delete {it}?")));
+                items.push(Item::Text(String::new()));
+                items.push(Item::Check(format!("Move to the {}", platform::TRASH), trash));
+                Act::Delete(self.cwd(), names)
+            }
+        };
+        let mut d = Dialog::new("Delete", items, &["Delete", "Cancel"]);
+        d.focus_button();
+        self.modals.push(Modal::Dialog(d, act));
+    }
+
+    fn ask_attrs(&mut self) {
+        let names = self.names();
+        let Some(first) = names.first().map(|n| self.cwd().join(n)) else { return };
+        let old = match platform::attrs(&first) {
+            Ok(a) => a,
+            Err(e) => return self.error(e),
+        };
+        let time = std::fs::metadata(&first).and_then(|m| m.modified()).ok();
+        let time = time.map(|t| chrono::DateTime::<chrono::Local>::from(t).format(TIME).to_string()).unwrap_or_default();
+        let mut items = vec![Item::Text(format!("Attributes of {}", quoted(&names)))];
+        if names.len() > 1 {
+            items.push(Item::Text("Only what you change here is changed in the files.".into()));
+        }
+        items.extend(platform::ATTRS.iter().map(|(n, bit)| Item::Check(n.to_string(), old & bit != 0)));
+        items.push(Item::Text("Date and time".into()));
+        items.push(Item::Input(LineEdit::new(&time)));
+        items.push(Item::Check("Everything in the directories too".into(), false));
+        self.ask("Attributes", items, &["Set", "Cancel"], Act::Attrs(self.cwd(), names, old, time));
+    }
+
+    fn start_attrs(&mut self, d: &Dialog, dir: PathBuf, names: Vec<OsString>, old: u32, time: String) {
+        let mut a = ops::Attrs { deep: d.check(platform::ATTRS.len()), ..Default::default() };
+        for (i, (_, bit)) in platform::ATTRS.iter().enumerate() {
+            match (old & bit != 0, d.check(i)) {
+                (false, true) => a.set |= bit,
+                (true, false) => a.clear |= bit,
+                _ => {}
+            }
+        }
+        let text = d.input(0);
+        if text.trim() != time {
+            use chrono::TimeZone;
+            let t = chrono::NaiveDateTime::parse_from_str(text.trim(), TIME)
+                .ok()
+                .and_then(|t| chrono::Local.from_local_datetime(&t).earliest());
+            let Some(t) = t else { return self.error("The time must look like 2026-12-28 13:05:00") };
+            a.time = Some(t.into());
+        }
+        self.push_job(Job::attrs(names.iter().map(|n| dir.join(n)).collect(), a));
+    }
+
     fn ask_pack(&mut self) {
         let names = self.names();
         if names.is_empty() {
             return;
         }
         let dir = self.cwd();
-        // One file gives its name to the archive, more files the name of their directory.
-        let base = match &names[..] {
-            [n] => {
-                let e = self.cur().all.iter().find(|e| e.os == *n);
-                e.map(|e| e.split().0.to_string()).unwrap_or_default()
-            }
-            _ => dir.file_name().map_or("archive".into(), |n| n.to_string_lossy().into_owned()),
-        };
+        let base = self.base_name(&names);
         let to = self.other_dir().join(format!("{base}.zip"));
         let items = vec![
             Item::Text(format!("Compress {} to the archive", quoted(&names))),
@@ -1111,7 +1215,7 @@ impl App {
                 Edit | EditIn => return self.open_packed(true),
                 Unpack => return self.transfer(Kind::Copy, false),
                 // These would reach files of the real directory that happen to have the same name.
-                Pack | UserMenu | Find => return self.message("Archive", NOT_INSIDE),
+                Pack | UserMenu | Find | Attrs | Split | Join | Sums | Verify => return self.message("Archive", NOT_INSIDE),
                 _ => {}
             }
         }
@@ -1157,21 +1261,57 @@ impl App {
                 let items = vec![Item::Text("Create the directory".into()), Item::Input(LineEdit::default())];
                 self.ask("Make directory", items, &["Ok", "Cancel"], Act::Mkdir);
             }
-            Cmd::Delete => {
-                let names = self.names();
-                if !names.is_empty() {
-                    let what = if names.len() == 1 { "" } else { "You have selected " };
-                    let mut items = vec![Item::Text(format!("{what}{}", quoted(&names)))];
-                    items.push(Item::Text("Do you wish to delete it for good?".replace("it", if names.len() == 1 { "it" } else { "them" })));
-                    let act = match &self.cur().arc {
-                        Some(a) => {
-                            let keys = names.iter().map(|n| a.key(&n.to_string_lossy())).collect();
-                            Act::Remove(a.path.clone(), keys)
-                        }
-                        None => Act::Delete(self.cwd(), names),
-                    };
-                    self.ask("Delete", items, &["Delete", "Cancel"], act);
+            Cmd::Delete => self.ask_delete(self.cfg.trash),
+            Cmd::Wipe => self.ask_delete(false),
+            Cmd::Attrs => self.ask_attrs(),
+            Cmd::Split => {
+                if let Some(p) = self.file_under_cursor() {
+                    let items = vec![
+                        Item::Text(format!("Split {} into parts of", quoted(&[p.file_name().unwrap_or_default().into()]))),
+                        Item::Input(LineEdit::new("100M")),
+                        Item::Text("for example 1.44M  650M  4095M".into()),
+                        Item::Text("in the directory".into()),
+                        Item::Input(LineEdit::new(&self.other_dir().to_string_lossy())),
+                    ];
+                    self.ask("Split file", items, &["Split", "Cancel"], Act::Split(p));
                 }
+            }
+            Cmd::Join => {
+                let Some(p) = self.file_under_cursor() else { return };
+                let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let Some(n) = ops::joined_name(&name) else {
+                    return self.message("Join files", "Put the cursor on the first part: its name ends in .001");
+                };
+                let to = self.other_dir().join(n);
+                let items = vec![
+                    Item::Text("Join the parts to the file".into()),
+                    Item::Input(LineEdit::new(&to.to_string_lossy())),
+                ];
+                self.ask("Join files", items, &["Join", "Cancel"], Act::Join(p));
+            }
+            Cmd::Sums => {
+                let names = self.names();
+                if names.is_empty() {
+                    return;
+                }
+                let items = vec![
+                    Item::Text(format!("Write the checksums of {} to", quoted(&names))),
+                    Item::Input(LineEdit::new(&format!("{}.sha256", self.base_name(&names)))),
+                    Item::Text(String::new()),
+                    Item::Text("The name sets the kind: .sha256 .sha512 .b3 .sha1 .md5 .sfv".into()),
+                ];
+                let dir = self.cwd();
+                self.ask("Checksums", items, &["Ok", "Cancel"], Act::Sums(dir, names));
+            }
+            Cmd::Verify => {
+                let Some(p) = self.file_under_cursor() else { return };
+                if ops::Hash::of_name(&p.to_string_lossy()).is_none() {
+                    return self.message(
+                        "Verify checksums",
+                        "Put the cursor on a checksum file: .sha256 .sha512 .b3 .sha1 .md5 .sfv",
+                    );
+                }
+                self.push_job(Job::verify(p));
             }
             Cmd::PullDown => self.pull_down(),
             Cmd::Quit => {
@@ -1273,6 +1413,7 @@ impl App {
             Cmd::Clock => self.cfg.clock = !self.cfg.clock,
             Cmd::InsDown => self.cfg.ins_down = !self.cfg.ins_down,
             Cmd::AutoSave => self.cfg.auto_save = !self.cfg.auto_save,
+            Cmd::Trash => self.cfg.trash = !self.cfg.trash,
             Cmd::SaveSetup => {
                 if let Err(e) = self.save_setup() {
                     self.error(e);
@@ -1491,6 +1632,7 @@ impl App {
             it("Rename or move", "F6", Cmd::Move),
             it("Make directory", "F7", Cmd::Mkdir),
             it("Delete", "F8", Cmd::Delete),
+            it("file Attributes", "", Cmd::Attrs),
             sep(),
             it("comPress", "Alt-F5", Cmd::Pack),
             it("decOmpress", "Alt-F6", Cmd::Unpack),
@@ -1511,6 +1653,11 @@ impl App {
             it("Panels on/off", "Ctrl-O", Cmd::BothOnOff),
             it("Compare directories", "", Cmd::Compare),
             sep(),
+            it("splIt file", "", Cmd::Split),
+            it("joiN files", "", Cmd::Join),
+            it("checKsums", "", Cmd::Sums),
+            it("Verify checksums", "", Cmd::Verify),
+            sep(),
             it("Menu file edit", "", Cmd::MenuEdit),
             it("Extension file edit", "", Cmd::ExtEdit),
         ];
@@ -1521,6 +1668,7 @@ impl App {
             ck("Ins moves down", "", Cmd::InsDown, c.ins_down),
             ck("Key bar", "Ctrl-B", Cmd::KeyBar, c.key_bar),
             ck("Clock", "", Cmd::Clock, c.clock),
+            ck(if cfg!(windows) { "delete to Recycle Bin" } else { "delete to Trash" }, "", Cmd::Trash, c.trash),
             sep(),
             ck("Auto save setup", "", Cmd::AutoSave, c.auto_save),
             it("Save setup", "Shift-F9", Cmd::SaveSetup),
@@ -1786,6 +1934,32 @@ impl App {
             Act::Quit => self.quit(),
             Act::Transfer(kind, source) => self.start_transfer(kind, source, &text, d.check(0)),
             Act::Remove(archive, keys) => self.start_change(Change::Remove(archive, keys), false),
+            Act::Delete(dir, names) if d.check(0) => {
+                self.push_job(Job::trash(names.iter().map(|n| dir.join(n)).collect()));
+            }
+            Act::Attrs(dir, names, old, time) => self.start_attrs(&d, dir, names, old, time),
+            Act::Split(p) => match (ops::parse_size(&text), d.input(1).trim()) {
+                (None, _) => self.error("The size must look like 1.44M, 650M or 4G"),
+                (_, "") => self.error("No target was given"),
+                (Some(n), to) => {
+                    let to = ops::resolve(&self.cwd(), to);
+                    self.push_job(Job::split(p, to, n));
+                }
+            },
+            Act::Join(p) => {
+                if text.trim().is_empty() {
+                    return self.error("No target was given");
+                }
+                let to = ops::resolve(&self.cwd(), text.trim());
+                self.push_job(Job::join(p, to));
+            }
+            Act::Sums(dir, names) => {
+                if ops::Hash::of_name(text.trim()).is_none() {
+                    return self.error("The name must end in .sha256, .sha512, .b3, .sha1, .md5 or .sfv");
+                }
+                let to = ops::resolve(&dir, text.trim());
+                self.push_job(Job::sums(names.iter().map(|n| dir.join(n)).collect(), to));
+            }
             Act::Delete(dir, names) => {
                 let items = names.iter().map(|n| (dir.join(n), PathBuf::new())).collect();
                 self.modals.push(Modal::Job(Job::start(Kind::Delete, items, false), Instant::now()));
@@ -2128,7 +2302,7 @@ impl App {
                     "Lines",
                     "Tree",
                 ],
-                (false, false, true) => ["", "", "", "Edit..", "Copy..", "RenMov..", "", "", "Save", ""],
+                (false, false, true) => ["", "", "", "Edit..", "Copy..", "RenMov..", "", "Wipe", "Save", ""],
                 _ => ["Help", "Menu", "View", "Edit", "Copy", "RenMov", "Mkdir", "Delete", "PullDn", "Quit"],
             };
             key_bar(b, &labels);
@@ -2312,8 +2486,15 @@ impl App {
                     Kind::Pack => "Compress",
                     Kind::Unpack => "Decompress",
                     Kind::Change => "Update archive",
+                    Kind::Trash => "Delete",
+                    Kind::Attrs => "Attributes",
+                    Kind::Split => "Split",
+                    Kind::Join => "Join",
+                    Kind::Sums | Kind::Verify => "Checksums",
                 };
-                let r = Rect::centered(60.min(w), if j.kind == Kind::Delete { 7 } else { 12 }, w, h - 2);
+                // These have no target and no bytes to show.
+                let short = matches!(j.kind, Kind::Delete | Kind::Trash | Kind::Attrs);
+                let r = Rect::centered(60.min(w), if short { 7 } else { 12 }, w, h - 2);
                 b.shadow(r);
                 b.fill(r, ' ', 0x70);
                 b.frame(Rect::new(r.x + 1, r.y, r.w - 2, r.h), true, 0x70);
@@ -2330,7 +2511,7 @@ impl App {
                     format!("{}{} {:>3}%", "█".repeat(n), "░".repeat((iw - 5) as usize - n), (part * 100.0) as u32)
                 };
                 put(&cut_left(&g.from, iw));
-                if j.kind != Kind::Delete {
+                if !short {
                     put("to");
                     put(&cut_left(&g.to, iw));
                     put(&bar(g.file_done, g.file_total));

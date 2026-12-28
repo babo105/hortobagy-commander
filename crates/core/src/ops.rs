@@ -13,6 +13,9 @@ mod archive;
 mod pack;
 #[path = "modify.rs"]
 mod modify;
+#[path = "extra.rs"]
+mod extra;
+pub use extra::{joined_name, parse_size, Attrs, Hash};
 pub use archive::{base_name, list, Format, Inside, Listing};
 pub use modify::{archive_target, Change, Dest};
 
@@ -29,6 +32,12 @@ pub enum Kind {
     Extract,
     /// Changes the inside of an archive; see `Job::change`.
     Change,
+    Trash,
+    Attrs,
+    Split,
+    Join,
+    Sums,
+    Verify,
 }
 
 #[derive(Clone, Default)]
@@ -70,6 +79,8 @@ pub struct Job {
     pub cancel: Arc<AtomicBool>,
     pub asks: Receiver<Ask>,
     pub answers: Sender<Answer>,
+    /// Text to show at the end.
+    pub report: Arc<Mutex<Vec<String>>>,
     done: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -95,13 +106,45 @@ impl Job {
         Job::spawn(Kind::Change, newer_only, move |w| w.change(c))
     }
 
+    pub fn trash(paths: Vec<PathBuf>) -> Job {
+        Job::spawn(Kind::Trash, false, move |w| w.to_trash(&paths))
+    }
+
+    pub fn attrs(paths: Vec<PathBuf>, a: Attrs) -> Job {
+        Job::spawn(Kind::Attrs, false, move |w| {
+            let mut all = true;
+            for p in &paths {
+                all &= w.set_attrs(p, a)?;
+            }
+            Ok(all)
+        })
+    }
+
+    pub fn split(src: PathBuf, dir: PathBuf, part: u64) -> Job {
+        Job::spawn(Kind::Split, false, move |w| w.split(&src, &dir, part))
+    }
+
+    pub fn join(first: PathBuf, dst: PathBuf) -> Job {
+        Job::spawn(Kind::Join, false, move |w| w.join(&first, &dst))
+    }
+
+    pub fn sums(sources: Vec<PathBuf>, dst: PathBuf) -> Job {
+        Job::spawn(Kind::Sums, false, move |w| w.sums(&sources, &dst))
+    }
+
+    pub fn verify(list: PathBuf) -> Job {
+        Job::spawn(Kind::Verify, false, move |w| w.verify(&list))
+    }
+
     fn spawn(kind: Kind, newer_only: bool, work: impl FnOnce(&mut Worker) -> Res + Send + 'static) -> Job {
         let progress = Arc::new(Mutex::new(Progress::default()));
         let cancel = Arc::new(AtomicBool::new(false));
         let (ask_tx, asks) = channel();
         let (answers, ans_rx) = channel();
+        let report = Arc::new(Mutex::new(vec![]));
         let mut w = Worker {
             kind,
+            report: report.clone(),
             newer_only,
             progress: progress.clone(),
             cancel: cancel.clone(),
@@ -119,7 +162,7 @@ impl Job {
                 d.store(true, Ordering::Relaxed);
             }
         });
-        Job { kind, progress, cancel, asks, answers, done, thread: Some(thread) }
+        Job { kind, progress, cancel, asks, answers, report, done, thread: Some(thread) }
     }
     pub fn finished(&self) -> bool {
         self.thread.as_ref().is_none_or(|t| t.is_finished())
@@ -141,6 +184,7 @@ type Res = Result<bool, Stop>;
 
 struct Worker {
     kind: Kind,
+    report: Arc<Mutex<Vec<String>>>,
     newer_only: bool,
     progress: Arc<Mutex<Progress>>,
     cancel: Arc<AtomicBool>,
