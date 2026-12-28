@@ -979,7 +979,7 @@ fn quick_view_of_everything() {
     fs::write(t.d.path().join("l/docs/a.png"), dot()).unwrap();
     t.a.reload_all();
     t.goto("docs").key(Key::alt(K::F(5))).k(K::Home);
-    for _ in 0..40 { t.k(K::Del); }
+    for _ in 0..300 { t.k(K::Del); }
     t.typed("a.zip").k(K::Enter);
     t.key(Key::ctrl(K::Char('q')));
     let mut look = |n: &str| {
@@ -1100,7 +1100,7 @@ fn searches_into_a_panel() {
     fs::write(l.join("src/b.md"), "KULCS").unwrap();
     t.a.reload_all();
     t.goto("docs").key(Key::alt(K::F(5))).k(K::Home);
-    for _ in 0..40 { t.k(K::Del); }
+    for _ in 0..300 { t.k(K::Del); }
     t.typed("a.zip").k(K::Enter);
     let find = |t: &mut T, inside: bool| {
         t.key(Key::alt(K::F(7))).key(Key::ctrl(K::Char('y'))).typed("*.md").k(K::Tab).key(Key::ctrl(K::Char('y'))).typed("kulcs");
