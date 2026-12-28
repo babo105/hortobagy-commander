@@ -310,6 +310,7 @@ fn with_archive(name: &str) -> T {
 fn walks_in_archives_and_copies_out() {
     for name in ["x.zip", "x.7z", "x.tar", "x.tar.gz"] {
         let mut t = with_archive(name);
+        let uj = t.d.path().join("r/uj.md").display().to_string();
         t.k(K::Enter);
         let names: Vec<String> = t.a.panels[0].all.iter().map(|e| e.name.clone()).collect();
         assert_eq!(names, ["..", "docs", "alma.txt", "beta.rs"], "{name}");
@@ -325,11 +326,11 @@ fn walks_in_archives_and_copies_out() {
         assert_eq!(t.on(), "..");
         t.k(K::End).k(K::F(5));
         assert_eq!(t.on(), "olvass.txt");
-        t.key(Key::ctrl(K::Char('y'))).typed("../r/uj.md").k(K::Enter);
+        t.key(Key::ctrl(K::Char('y'))).typed(&uj).k(K::Enter);
         assert_eq!(fs::read_to_string(t.d.path().join("r/uj.md")).unwrap(), "olvass el", "{name}");
         // A second copy asks first.
         t.k(K::F(5));
-        t.key(Key::ctrl(K::Char('y'))).typed("../r/uj.md").k(K::Enter);
+        t.key(Key::ctrl(K::Char('y'))).typed(&uj).k(K::Enter);
         assert!(t.screen().contains("The following file exists"), "{name}");
         t.k(K::Esc);
         // Back up, and out to the archive itself.
@@ -357,31 +358,81 @@ fn views_files_in_archives() {
 }
 
 #[test]
-fn archives_are_read_only() {
-    let mut t = with_archive("x.zip");
-    t.k(K::Enter).k(K::End);
-    assert_eq!(t.on(), "beta.rs");
-    // The real directory has a file with the same name.
-    for n in [2, 4, 6, 7, 8] {
-        t.k(K::F(n));
-        assert!(t.screen().contains("cannot be changed"), "F{n}");
+fn changes_archives_from_inside() {
+    for name in ["x.zip", "x.7z", "x.tar", "x.tar.gz"] {
+        let mut t = with_archive(name);
+        t.k(K::Enter).k(K::End);
+        assert_eq!(t.on(), "beta.rs");
+        // Rename: the cursor follows. The real file with the same name stays.
+        t.k(K::F(6));
+        t.key(Key::ctrl(K::Char('y')));
+        t.k(K::Esc).key(Key::shift(K::F(6))).typed("gamma.rs").k(K::Enter);
+        assert_eq!(t.on(), "gamma.rs", "{name} {}", t.screen());
+        assert!(t.has("l/beta.rs") && t.a.panels[0].arc.is_some());
+        // Make a directory and move a file to it.
+        t.k(K::F(7)).typed("új").k(K::Enter);
+        assert_eq!(t.on(), "új", "{name}");
+        t.a.panels[0].goto(&"gamma.rs".into());
+        t.key(Key::shift(K::F(6))).typed("új/").k(K::Enter);
+        assert!(!t.a.panels[0].goto(&"gamma.rs".into()), "{name}");
+        t.a.panels[0].goto(&"új".into());
+        t.k(K::Enter).k(K::End);
+        assert_eq!(t.on(), "gamma.rs", "{name}");
+        // Edit in place.
+        t.k(K::F(4)).typed("// ").k(K::F(2)).k(K::F(10));
+        assert!(t.a.modals.is_empty(), "{name} {}", t.screen());
+        t.k(K::F(5)).k(K::Enter);
+        assert_eq!(fs::read_to_string(t.d.path().join("r/gamma.rs")).unwrap(), "// fn main", "{name}");
+        // Copy in from the other panel, then once more: it asks.
+        fs::write(t.d.path().join("r/kint.txt"), "kintről").unwrap();
+        t.k(K::Tab).key(Key::ctrl(K::Char('r'))).k(K::End).k(K::F(5)).k(K::Enter);
+        assert!(t.a.panels[0].all.iter().any(|e| e.name == "kint.txt" && e.size == 8), "{name}");
+        t.k(K::F(5)).k(K::Enter);
+        assert!(t.screen().contains("The following file exists"), "{name}");
+        t.k(K::Esc);
+        // Move in: the source goes away.
+        t.a.panels[1].goto(&"gamma.rs".into());
+        t.k(K::F(6)).k(K::Enter).typed("o");
+        assert!(!t.has("r/gamma.rs"), "{name} {}", t.screen());
+        // Delete a directory: asks twice, as outside.
+        t.k(K::Tab).key(Key::ctrl(K::PgUp));
+        t.a.panels[0].goto(&"docs".into());
+        t.k(K::F(8)).k(K::Enter);
+        assert!(t.screen().contains("NOT empty"), "{name}");
         t.k(K::Enter);
-        assert!(t.a.modals.is_empty());
+        let names: Vec<String> = t.a.panels[0].all.iter().map(|e| e.name.clone()).collect();
+        assert_eq!(names, ["..", "új", "alma.txt"], "{name}");
+        // Move out.
+        t.k(K::End).k(K::F(6)).k(K::Enter);
+        assert!(t.has("r/alma.txt") && !t.a.panels[0].goto(&"alma.txt".into()), "{name}");
+        assert_eq!(fs::read_dir(t.d.path().join("l")).unwrap().count(), 5, "{name}");
     }
-    assert!(t.has("l/beta.rs"));
-    t.k(K::Tab).k(K::Tab).key(Key::ctrl(K::Char('q')));
-    t.screen();
-    t.key(Key::ctrl(K::Char('l')));
-    t.screen();
 }
 
 #[test]
-fn copying_into_an_archive_is_refused() {
+fn new_file_and_blocked_commands_in_archives() {
     let mut t = with_archive("x.zip");
-    t.k(K::Enter).k(K::Tab);
-    fs::write(t.d.path().join("r/f"), "").unwrap();
-    t.key(Key::ctrl(K::Char('r'))).k(K::End).k(K::F(5));
-    assert!(t.screen().contains("cannot be added"));
+    t.k(K::Enter);
+    t.k(K::F(2));
+    assert!(t.screen().contains("does not work inside"));
+    t.k(K::Enter).key(Key::shift(K::F(4)));
+    t.key(Key::ctrl(K::Char('y'))).typed("docs/jegyzet.txt").k(K::Enter).typed("szia");
+    assert!(t.screen().contains("jegyzet.txt*"), "{}", t.screen());
+    t.k(K::F(2)).k(K::F(10));
+    t.k(K::Down).k(K::Enter);
+    assert!(t.a.panels[0].goto(&"jegyzet.txt".into()));
+    // An edited file is kept if the archive has become unusable meanwhile.
+    t.k(K::F(4)).typed("!").k(K::F(2));
+    fs::write(t.d.path().join("l/x.zip"), "elromlott").unwrap();
+    t.k(K::F(10)).k(K::Enter);
+    let s = t.screen();
+    assert!(s.contains("edited file is here"), "{s}");
+    let dir = fs::read_dir(std::env::temp_dir()).unwrap().flatten().find(|e| {
+        e.file_name().to_string_lossy().starts_with(&format!(".nc2-{}-", std::process::id())) && e.path().join("jegyzet.txt").exists()
+    });
+    let dir = dir.unwrap().path();
+    assert_eq!(fs::read_to_string(dir.join("jegyzet.txt")).unwrap(), "!szia");
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

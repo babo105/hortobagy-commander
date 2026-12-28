@@ -1,10 +1,10 @@
-//! Compressing, decompressing and looking into archives. A part of the job worker.
+//! Decompressing and looking into archives. A part of the job worker.
 use super::{exists, is_link, Ask, Res, Stop, Worker};
 use crate::platform;
 use crate::text::Enc;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -36,7 +36,7 @@ impl Format {
     }
 
     /// Format of an existing file, by its content.
-    fn detect(p: &Path) -> io::Result<Option<Format>> {
+    pub(super) fn detect(p: &Path) -> io::Result<Option<Format>> {
         let is_tar = |b: &[u8]| b.get(257..262) == Some(b"ustar");
         let mut b = Vec::new();
         File::open(p)?.take(512).read_to_end(&mut b)?;
@@ -103,10 +103,10 @@ fn safe_name(name: &str, windows: bool) -> Option<PathBuf> {
     (!out.as_os_str().is_empty()).then_some(out)
 }
 
-const UNKNOWN: &str = "This is not an archive that NC2 can open (zip, 7z, tar, tar.gz, gz)";
+pub(super) const UNKNOWN: &str = "This is not an archive that NC2 can open (zip, 7z, tar, tar.gz, gz)";
 
 /// Old archives have no mark of the code page; on Hungarian systems it is 852.
-fn zip_name(raw: &[u8]) -> String {
+pub(super) fn zip_name(raw: &[u8]) -> String {
     match std::str::from_utf8(raw) {
         Ok(s) => s.to_string(),
         Err(_) => raw.iter().map(|b| Enc::Cp852.decode(&[*b]).0).collect(),
@@ -121,7 +121,7 @@ fn zip_time(d: Option<zip::DateTime>) -> Option<SystemTime> {
     l.earliest().map(SystemTime::from)
 }
 
-fn tar_text(b: &[u8]) -> String {
+pub(super) fn tar_text(b: &[u8]) -> String {
     match std::str::from_utf8(b) {
         Ok(s) => s.to_string(),
         Err(_) => b.iter().map(|c| Enc::Cp1250.decode(&[*c]).0).collect(),
@@ -164,13 +164,16 @@ pub struct Listing {
     pub damage: Option<String>,
 }
 
+/// The name of an entry as panels and changes use it: safe, with `/` between the parts.
+pub(super) fn key_of(name: &str) -> Option<String> {
+    let p = safe_name(name, cfg!(windows))?;
+    Some(p.iter().map(|c| c.to_string_lossy()).collect::<Vec<_>>().join("/"))
+}
+
 impl Listing {
     fn add(&mut self, name: &str, dir: bool, link: bool, size: u64, time: Option<SystemTime>) {
-        match safe_name(name, cfg!(windows)) {
-            Some(p) => {
-                let parts: Vec<_> = p.iter().map(|c| c.to_string_lossy()).collect();
-                self.items.push(Inside { name: parts.join("/"), dir, link, size: if dir { 0 } else { size }, time });
-            }
+        match key_of(name) {
+            Some(name) => self.items.push(Inside { name, dir, link, size: if dir { 0 } else { size }, time }),
             None if dir && !name.contains("..") => {}
             None => self.refused += 1,
         }
@@ -246,11 +249,17 @@ fn list_tar<R: Read>(entries: tar::Entries<R>, l: &mut Listing, cancel: &AtomicB
     Ok(())
 }
 
+impl<R: Seek> Seek for Metered<R> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(to)
+    }
+}
+
 /// Counts what was read, and ends with an error when the job is stopped.
-struct Metered<R> {
-    inner: R,
-    count: Arc<dyn Fn(u64) + Send + Sync>,
-    cancel: Arc<AtomicBool>,
+pub(super) struct Metered<R> {
+    pub inner: R,
+    pub count: Arc<dyn Fn(u64) + Send + Sync>,
+    pub cancel: Arc<AtomicBool>,
 }
 
 impl<R: Read> Read for Metered<R> {
@@ -261,182 +270,6 @@ impl<R: Read> Read for Metered<R> {
         let n = self.inner.read(b)?;
         (self.count)(n as u64);
         Ok(n)
-    }
-}
-
-/// Gives exactly the announced number of bytes, because the size is already in the archive's header.
-struct Exact<R> {
-    inner: R,
-    left: u64,
-    short: bool,
-}
-
-impl<R: Read> Read for Exact<R> {
-    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
-        let n = (b.len() as u64).min(self.left) as usize;
-        if n == 0 {
-            return Ok(0);
-        }
-        let mut got = if self.short { 0 } else { self.inner.read(&mut b[..n])? };
-        if got == 0 {
-            self.short = true;
-            b[..n].fill(0);
-            got = n;
-        }
-        self.left -= got as u64;
-        Ok(got)
-    }
-}
-
-struct Node {
-    path: PathBuf,
-    /// Name in the archive, with `/` between the parts.
-    name: String,
-    meta: std::fs::Metadata,
-}
-
-impl Node {
-    fn mode(&self) -> u32 {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            self.meta.permissions().mode() & 0o777
-        }
-        #[cfg(not(unix))]
-        if self.meta.is_dir() { 0o755 } else { 0o644 }
-    }
-}
-
-trait Sink {
-    fn dir(&mut self, n: &Node) -> io::Result<()>;
-    fn file(&mut self, n: &Node, r: &mut dyn Read) -> io::Result<()>;
-    fn link(&mut self, n: &Node, target: &Path) -> io::Result<()>;
-    fn finish(self: Box<Self>) -> io::Result<()>;
-}
-
-struct ZipSink(zip::ZipWriter<BufWriter<File>>);
-
-impl ZipSink {
-    fn options(n: &Node) -> zip::write::SimpleFileOptions {
-        use chrono::{Datelike, Timelike};
-        let o = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated)
-            .unix_permissions(n.mode())
-            // Some room below 4 GB: data that does not compress grows a little.
-            .large_file(n.meta.len() >= 0xf000_0000);
-        let Ok(t) = n.meta.modified() else { return o };
-        let t = chrono::DateTime::<chrono::Local>::from(t);
-        let year = t.year().clamp(0, 65535) as u16;
-        match zip::DateTime::from_date_and_time(
-            year,
-            t.month() as u8,
-            t.day() as u8,
-            t.hour() as u8,
-            t.minute() as u8,
-            t.second() as u8,
-        ) {
-            Ok(d) => o.last_modified_time(d),
-            Err(_) => o,
-        }
-    }
-}
-
-impl Sink for ZipSink {
-    fn dir(&mut self, n: &Node) -> io::Result<()> {
-        self.0.add_directory(&n.name[..], Self::options(n)).map_err(io::Error::other)
-    }
-    fn file(&mut self, n: &Node, r: &mut dyn Read) -> io::Result<()> {
-        self.0.start_file(&n.name, Self::options(n)).map_err(io::Error::other)?;
-        io::copy(r, &mut self.0).map(drop)
-    }
-    fn link(&mut self, n: &Node, target: &Path) -> io::Result<()> {
-        self.0.add_symlink(&n.name, target.to_string_lossy(), Self::options(n)).map_err(io::Error::other)
-    }
-    fn finish(self: Box<Self>) -> io::Result<()> {
-        self.0.finish().map_err(io::Error::other)?.into_inner().map_err(|e| e.into_error())?.sync_all()
-    }
-}
-
-struct TarSink<W: Write + Done>(tar::Builder<W>);
-
-/// Completes a stream and reports a late write error, which dropping it would hide.
-trait Done {
-    fn done(self) -> io::Result<()>;
-}
-impl Done for BufWriter<File> {
-    fn done(self) -> io::Result<()> {
-        self.into_inner().map_err(|e| e.into_error())?.sync_all()
-    }
-}
-impl Done for flate2::write::GzEncoder<BufWriter<File>> {
-    fn done(self) -> io::Result<()> {
-        self.finish()?.done()
-    }
-}
-
-fn tar_header(n: &Node, kind: tar::EntryType, size: u64) -> tar::Header {
-    let mut h = tar::Header::new_gnu();
-    h.set_entry_type(kind);
-    h.set_size(size);
-    h.set_mode(n.mode());
-    let t = n.meta.modified().ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok());
-    h.set_mtime(t.map_or(0, |t| t.as_secs()));
-    h
-}
-
-impl<W: Write + Done> Sink for TarSink<W> {
-    fn dir(&mut self, n: &Node) -> io::Result<()> {
-        self.0.append_data(&mut tar_header(n, tar::EntryType::Directory, 0), format!("{}/", n.name), io::empty())
-    }
-    fn file(&mut self, n: &Node, r: &mut dyn Read) -> io::Result<()> {
-        self.0.append_data(&mut tar_header(n, tar::EntryType::Regular, n.meta.len()), &n.name, r)
-    }
-    fn link(&mut self, n: &Node, target: &Path) -> io::Result<()> {
-        self.0.append_link(&mut tar_header(n, tar::EntryType::Symlink, 0), &n.name, target)
-    }
-    fn finish(self: Box<Self>) -> io::Result<()> {
-        self.0.into_inner()?.done()
-    }
-}
-
-struct SevenSink(sevenz_rust2::ArchiveWriter<File>);
-
-impl SevenSink {
-    fn entry(n: &Node) -> sevenz_rust2::ArchiveEntry {
-        let mut e = if n.meta.is_dir() {
-            sevenz_rust2::ArchiveEntry::new_directory(&n.name)
-        } else {
-            sevenz_rust2::ArchiveEntry::new_file(&n.name)
-        };
-        if let Some(t) = n.meta.modified().ok().and_then(|t| sevenz_rust2::NtTime::try_from(t).ok()) {
-            e.last_modified_date = t;
-            e.has_last_modified_date = true;
-        }
-        #[cfg(unix)]
-        {
-            // The mode goes to the high half, marked by 0x8000, as 7-Zip does.
-            let kind = if n.meta.is_dir() { 0o040000 } else { 0o100000 };
-            e.has_windows_attributes = true;
-            e.windows_attributes = if n.meta.is_dir() { 0x10 } else { 0x20 } | 0x8000 | (kind | n.mode()) << 16;
-        }
-        e
-    }
-}
-
-impl Sink for SevenSink {
-    fn dir(&mut self, n: &Node) -> io::Result<()> {
-        self.0.push_archive_entry(Self::entry(n), None::<io::Empty>).map(drop).map_err(io::Error::other)
-    }
-    fn file(&mut self, n: &Node, r: &mut dyn Read) -> io::Result<()> {
-        // An empty file must have no data stream in this format.
-        let r = (n.meta.len() > 0).then_some(r);
-        self.0.push_archive_entry(Self::entry(n), r).map(drop).map_err(io::Error::other)
-    }
-    fn link(&mut self, _: &Node, _: &Path) -> io::Result<()> {
-        Err(io::Error::other("Links cannot be stored in a 7z archive"))
-    }
-    fn finish(self: Box<Self>) -> io::Result<()> {
-        self.0.finish()?.sync_all()
     }
 }
 
@@ -499,7 +332,7 @@ impl Target<'_> {
 
 impl Worker {
     /// Asks whether to go on after an error that cannot be tried again.
-    fn broken(&mut self, path: &Path, what: impl ToString) -> Result<(), Stop> {
+    pub(super) fn broken(&mut self, path: &Path, what: impl ToString) -> Result<(), Stop> {
         // An error caused by stopping needs no question.
         self.check()?;
         if self.error == Some(false) {
@@ -511,159 +344,13 @@ impl Worker {
         Ok(())
     }
 
-    fn counter(&self) -> Arc<dyn Fn(u64) + Send + Sync> {
+    pub(super) fn counter(&self) -> Arc<dyn Fn(u64) + Send + Sync> {
         let p: Arc<Mutex<super::Progress>> = self.progress.clone();
         Arc::new(move |n| {
             let mut g = p.lock().unwrap();
             g.file_done += n;
             g.done += n;
         })
-    }
-
-    fn collect(&mut self, path: &Path, name: String, skip: &[&Path], out: &mut Vec<Node>) -> Res {
-        self.check()?;
-        if skip.contains(&path) {
-            return Ok(true);
-        }
-        let Some(meta) = self.retry(path, |_| std::fs::symlink_metadata(path))? else { return Ok(false) };
-        let dir = meta.is_dir();
-        if !dir {
-            let mut g = self.progress.lock().unwrap();
-            g.files_total += 1;
-            g.total += if meta.is_file() { meta.len() } else { 0 };
-        }
-        out.push(Node { path: path.into(), name: name.clone(), meta });
-        let mut all = true;
-        if dir {
-            let list = self.retry(path, |_| {
-                std::fs::read_dir(path)?.map(|e| e.map(|e| e.file_name())).collect::<io::Result<Vec<_>>>()
-            })?;
-            let Some(mut list) = list else { return Ok(false) };
-            list.sort();
-            for n in list {
-                all &= self.collect(&path.join(&n), format!("{name}/{}", n.to_string_lossy()), skip, out)?;
-            }
-        }
-        Ok(all)
-    }
-
-    /// Packs all sources into one new archive.
-    pub(super) fn pack(&mut self, sources: &[PathBuf], dst: &Path) -> Res {
-        let Some(format) = dst.file_name().and_then(|n| Format::of_name(&n.to_string_lossy())) else {
-            return self.refuse(dst, "Unknown archive type");
-        };
-        if let Some(parent) = dst.parent() {
-            if !parent.exists() && self.retry(parent, |_| std::fs::create_dir_all(parent))?.is_none() {
-                return Ok(false);
-            }
-        }
-        if sources.iter().any(|s| s == dst) {
-            return self.refuse(dst, "An archive cannot be compressed into itself");
-        }
-        if exists(dst) {
-            let info = sources.first().map(PathBuf::as_path).unwrap_or(dst).to_path_buf();
-            if !self.may_replace(&info, dst, 0, None)? {
-                return Ok(false);
-            }
-        }
-        let tmp = platform::temp_beside(dst);
-        let mut nodes = vec![];
-        let mut all = true;
-        for s in sources {
-            let name = s.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            all &= self.collect(s, name, &[dst, &tmp], &mut nodes)?;
-        }
-        self.progress.lock().unwrap().to = dst.to_string_lossy().into_owned();
-        let r = self.write_archive(&nodes, &tmp, format);
-        let r = match r {
-            Ok(Ok(whole)) => std::fs::rename(&tmp, dst).map(|()| whole),
-            Ok(Err(e)) => Err(e),
-            Err(Stop) => {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(Stop);
-            }
-        };
-        match r {
-            Ok(whole) => Ok(all && whole),
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                self.broken(dst, format!("The archive was not made: {e}"))?;
-                Ok(false)
-            }
-        }
-    }
-
-    fn write_archive(&mut self, nodes: &[Node], tmp: &Path, format: Format) -> Result<io::Result<bool>, Stop> {
-        let make = || -> io::Result<Box<dyn Sink>> {
-            let f = File::options().read(true).write(true).create_new(true).open(tmp)?;
-            Ok(match format {
-                Format::Zip => Box::new(ZipSink(zip::ZipWriter::new(BufWriter::new(f)))),
-                Format::SevenZ => {
-                    Box::new(SevenSink(sevenz_rust2::ArchiveWriter::new(f).map_err(io::Error::other)?))
-                }
-                Format::Tar => Box::new(TarSink(tar::Builder::new(BufWriter::new(f)))),
-                Format::TarGz | Format::Gz => Box::new(TarSink(tar::Builder::new(flate2::write::GzEncoder::new(
-                    BufWriter::new(f),
-                    flate2::Compression::default(),
-                )))),
-            })
-        };
-        let mut sink = match make() {
-            Ok(s) => s,
-            Err(e) => return Ok(Err(e)),
-        };
-        let mut whole = true;
-        for n in nodes {
-            self.check()?;
-            let kind = n.meta.file_type();
-            {
-                let mut g = self.progress.lock().unwrap();
-                g.from = n.path.to_string_lossy().into_owned();
-                g.file_done = 0;
-                g.file_total = if kind.is_file() { n.meta.len() } else { 0 };
-            }
-            let r = if kind.is_dir() {
-                sink.dir(n)
-            } else if kind.is_symlink() {
-                if format == Format::SevenZ {
-                    self.broken(&n.path, "Links cannot be stored in a 7z archive")?;
-                    whole = false;
-                    continue;
-                }
-                match self.retry(&n.path, |_| std::fs::read_link(&n.path))? {
-                    Some(t) => sink.link(n, &t),
-                    None => {
-                        whole = false;
-                        continue;
-                    }
-                }
-            } else if kind.is_file() {
-                let Some(f) = self.retry(&n.path, |_| File::open(&n.path))? else {
-                    whole = false;
-                    continue;
-                };
-                let inner = Metered { inner: f, count: self.counter(), cancel: self.cancel.clone() };
-                let mut r = Exact { inner, left: n.meta.len(), short: false };
-                let done = sink.file(n, &mut r);
-                if done.is_ok() && r.short {
-                    self.broken(&n.path, "The file became shorter while it was being read")?;
-                    whole = false;
-                }
-                done
-            } else {
-                // Sockets, pipes and devices have no content to store.
-                Ok(())
-            };
-            // Stopping shows up as a read error.
-            self.check()?;
-            if let Err(e) = r {
-                return Ok(Err(io::Error::other(format!("{}: {e}", n.path.display()))));
-            }
-            if !kind.is_dir() {
-                self.progress.lock().unwrap().files += 1;
-            }
-        }
-        Ok(sink.finish().map(|()| whole))
     }
 
     /// Unpacks some names of an archive. `picks` are pairs of a name in the archive and its target;
@@ -1077,7 +764,7 @@ fn climbs(parent: &Path, dir: &Path, link: &Path) -> bool {
     })
 }
 
-fn stream(p: &Path) -> PathBuf {
+pub(super) fn stream(p: &Path) -> PathBuf {
     let mut s = p.as_os_str().to_os_string();
     s.push(":Zone.Identifier");
     s.into()
@@ -1089,6 +776,7 @@ mod tests {
     use super::super::{Answer, Kind};
     use super::*;
     use std::fs;
+    use std::io::Write;
 
     fn tree(d: &Path) -> PathBuf {
         let a = d.join("adat");
@@ -1234,7 +922,7 @@ mod tests {
         let names: Vec<&str> = l.items.iter().map(|i| &i.name[..]).collect();
         assert_eq!((names, l.refused), (vec!["a/b/c.txt", "a/bb.txt", "abs.txt"], 1));
         let extract = |a: &Path, picks: &[(&str, PathBuf)]| {
-            let j = super::super::Job::extract(a.into(), picks.iter().map(|p| (p.0.into(), p.1.clone())).collect(), false);
+            let j = super::super::Job::extract(a.into(), picks.iter().map(|p| (p.0.into(), p.1.clone())).collect(), false, false);
             let mut n = 0;
             while j.asks.recv().is_ok() {
                 n += 1;

@@ -55,7 +55,11 @@ pub struct TempDir(PathBuf);
 
 impl TempDir {
     pub fn new() -> std::io::Result<TempDir> {
-        let p = temp_beside(&std::env::temp_dir().join("x"));
+        TempDir::new_beside(&std::env::temp_dir().join("x"))
+    }
+    /// In the directory of another file, so on the same volume.
+    pub fn new_beside(p: &Path) -> std::io::Result<TempDir> {
+        let p = temp_beside(p);
         let mut b = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);

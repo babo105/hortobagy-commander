@@ -36,6 +36,8 @@ pub enum EdOut {
 
 pub struct Editor {
     pub path: PathBuf,
+    /// Shown instead of the path of a temporary file.
+    pub shown: Option<PathBuf>,
     doc: Frag,
     enc: Enc,
     bom: bool,
@@ -117,6 +119,7 @@ impl Editor {
         };
         Ok(Editor {
             path: path.into(),
+            shown: None,
             doc,
             enc,
             bom,

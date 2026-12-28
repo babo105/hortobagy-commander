@@ -7,7 +7,7 @@ use crate::edit::LineEdit;
 use crate::editor::{EdOut, Editor};
 use crate::find::Find;
 use crate::key::*;
-use crate::ops::{self, Answer, Ask, Job, Kind, Listing};
+use crate::ops::{self, Answer, Ask, Change, Dest, Job, Kind, Listing};
 use crate::panel::{self, *};
 use crate::platform::{self, TempDir};
 use crate::tree::Tree;
@@ -81,12 +81,12 @@ pub enum Cmd {
 enum Act {
     None,
     Quit,
-    Transfer(Kind, PathBuf, Vec<OsString>),
+    Transfer(Kind, Source),
     Delete(PathBuf, Vec<OsString>),
     Pack(PathBuf, Vec<OsString>),
     Unpack(PathBuf, Vec<OsString>),
-    /// Archive, and pairs of the shown name and the name in the archive.
-    Extract(PathBuf, PathBuf, Vec<(OsString, String)>),
+    /// Names in an archive to delete.
+    Remove(PathBuf, Vec<String>),
     Mkdir,
     EditNew,
     Select(bool),
@@ -99,6 +99,15 @@ enum Act {
     /// Answers in the order of the buttons.
     Job(&'static [Answer]),
     Drive(usize, Vec<PathBuf>),
+}
+
+/// Files to copy or move.
+struct Source {
+    /// Directory shown in the panel, also when it is inside an archive.
+    dir: PathBuf,
+    names: Vec<OsString>,
+    /// The archive and the names in it, in the order of `names`.
+    packed: Option<(PathBuf, Vec<String>)>,
 }
 
 enum ListAct {
@@ -122,17 +131,30 @@ struct Reading {
     cancel: Arc<AtomicBool>,
     result: Receiver<Result<Listing, String>>,
     since: Instant,
+    /// The archive is open already and has changed.
+    again: bool,
 }
 
-/// A file of an archive on its way to the viewer.
+/// A file of an archive on its way to the viewer or the editor.
 struct Viewing {
     dir: TempDir,
-    name: String,
+    name: OsString,
     /// The path shown in the title.
     shown: PathBuf,
+    /// Archive and name in it, if the file will be edited.
+    edit: Option<(PathBuf, String)>,
 }
 
-const READ_ONLY: &str = "Inside an archive you can view files (F3) and copy them out (F5). It cannot be changed here.";
+/// A file of an archive that is being edited in a temporary directory.
+struct Editing {
+    dir: TempDir,
+    file: PathBuf,
+    stamp: Option<Stamp>,
+    archive: PathBuf,
+    key: String,
+}
+
+const NOT_INSIDE: &str = "This does not work inside an archive.";
 
 enum Modal {
     Dialog(Dialog, Act),
@@ -160,6 +182,11 @@ pub struct App {
     run_since: Option<Instant>,
     modals: Vec<Modal>,
     viewing: Option<Viewing>,
+    editing: Option<Editing>,
+    /// The edited file is being written back to its archive.
+    saving: Option<Editing>,
+    /// The cursor goes here after the next reading of the active panel.
+    land: Option<OsString>,
     quick: Option<String>,
     trees: [Option<Tree>; 2],
     peek: Option<Result<Viewer, String>>,
@@ -205,6 +232,9 @@ impl App {
             run_since: None,
             modals: vec![],
             viewing: None,
+            editing: None,
+            saving: None,
+            land: None,
             quick: None,
             trees: [None, None],
             peek: None,
@@ -229,13 +259,30 @@ impl App {
         Look { hidden: self.cfg.hidden, align_ext: self.cfg.align_ext }
     }
     fn reload_all(&mut self) {
-        let look = self.look();
-        for p in &mut self.panels {
-            p.reload(look);
-        }
+        self.reload_panels();
         self.peek_path = None;
         for i in 0..2 {
             self.trees[i] = None;
+        }
+    }
+    fn reload_panels(&mut self) {
+        (0..2).for_each(|i| self.reload_panel(i));
+        if let Some(n) = self.land.take() {
+            self.cur().goto(&n);
+            // An archive may still be on its way.
+            self.land = Some(n).filter(|_| self.modals.iter().any(|m| matches!(m, Modal::Reading(_))));
+        }
+    }
+    fn reload_panel(&mut self, i: usize) {
+        match &self.panels[i].arc {
+            Some(a) if a.changed() && a.path.is_file() => {
+                let path = a.path.clone();
+                self.read_archive(i, path, true);
+            }
+            _ => {
+                let look = self.look();
+                self.panels[i].reload(look);
+            }
         }
     }
     fn cur(&mut self) -> &mut Panel {
@@ -275,8 +322,7 @@ impl App {
             Event::Mods(c, a, s) => self.mods = (c, a, s),
             Event::Focus => {
                 if !self.busy() {
-                    let look = self.look();
-                    self.panels.iter_mut().for_each(|p| p.reload(look));
+                    self.reload_panels();
                 }
             }
             Event::Paste(s) => self.paste(&s),
@@ -640,7 +686,7 @@ impl App {
             if ops::Format::opens(&e.name) {
                 return self.message("Archive", "This archive is inside another one. Copy it out first (F5).");
             }
-            return self.view_packed();
+            return self.open_packed(false);
         }
         let path = self.cwd().join(&e.os);
         let ext = std::fs::read_to_string(platform::config_dir().join("nc.ext")).unwrap_or_default();
@@ -661,12 +707,16 @@ impl App {
 
     /// Reads the names in an archive, then shows them in the active panel.
     fn open_archive(&mut self, path: PathBuf) {
+        self.read_archive(self.active, path, false);
+    }
+
+    fn read_archive(&mut self, panel: usize, path: PathBuf, again: bool) {
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, result) = channel();
         let (p, c) = (path.clone(), cancel.clone());
         let stamp = panel::stamp(&path);
         std::thread::spawn(move || drop(tx.send(ops::list(&p, &c))));
-        let r = Reading { panel: self.active, path, stamp, cancel, result, since: Instant::now() };
+        let r = Reading { panel, path, stamp, cancel, result, since: Instant::now(), again };
         // Most archives are ready at once. A big tar.gz has to be decompressed to the end.
         match r.result.recv_timeout(Duration::from_millis(100)) {
             Ok(l) => self.show_archive(r, l),
@@ -675,10 +725,21 @@ impl App {
     }
 
     fn show_archive(&mut self, r: Reading, list: Result<Listing, String>) {
+        let look = self.look();
         let list = match list {
             Ok(l) => l,
+            // It is not the archive that was opened: the panel goes back to the directory.
+            Err(_) if r.again => return self.panels[r.panel].reload(look),
             Err(e) => return self.error(format!("{}: {e}", r.path.display())),
         };
+        if r.again {
+            self.panels[r.panel].renew_archive(list, r.stamp, look);
+            if let Some(n) = self.land.take_if(|_| r.panel == self.active) {
+                self.cur().goto(&n);
+            }
+            self.peek_path = None;
+            return;
+        }
         let mut notes = vec![];
         if let Some(e) = &list.damage {
             notes.push(format!("The archive is damaged; only the files before the error are shown ({e})."));
@@ -686,7 +747,6 @@ impl App {
         if list.refused > 0 {
             notes.push(format!("{} files are not shown: their names point outside the archive.", list.refused));
         }
-        let look = self.look();
         self.panels[r.panel].open_archive(r.path, list, r.stamp, look);
         self.peek_path = None;
         if !notes.is_empty() {
@@ -694,26 +754,51 @@ impl App {
         }
     }
 
-    /// Unpacks the file under the cursor to a temporary directory and views it.
-    fn view_packed(&mut self) {
+    /// Unpacks the file under the cursor to a temporary directory to view or edit it.
+    fn open_packed(&mut self, edit: bool) {
         let p = &self.panels[self.active];
-        let (Some(a), Some(e)) = (&p.arc, p.current()) else { return };
-        if e.dir || !p.is_list() {
-            return;
+        if let Some(e) = p.current().filter(|e| !e.dir && p.is_list()) {
+            let name = e.name.clone();
+            self.open_inside(&name, edit);
         }
+    }
+
+    fn open_inside(&mut self, name: &str, edit: bool) {
+        let p = &self.panels[self.active];
+        let Some(a) = &p.arc else { return };
+        let (key, name) = (a.key(name), OsString::from(name.rsplit('/').next().unwrap_or(name)));
         let dir = match TempDir::new() {
             Ok(d) => d,
             Err(e) => return self.error(e),
         };
-        let picks = vec![(a.key(&e.name), dir.path().join(&e.os))];
-        let job = Job::extract(a.path.clone(), picks, false);
-        self.viewing = Some(Viewing { dir, name: e.name.clone(), shown: p.location().join(&e.os) });
+        let there = a.has_file(&key);
+        let picks = vec![(key.clone(), dir.path().join(&name))];
+        let job = Job::extract(a.path.clone(), picks, false, false);
+        let v = Viewing { dir, name, shown: a.path.join(&key), edit: edit.then(|| (a.path.clone(), key)) };
+        if edit && !there {
+            return self.view_ready(v, true);
+        }
+        self.viewing = Some(v);
         self.modals.push(Modal::Job(job, Instant::now()));
     }
 
     /// The temporary file is ready, unless unpacking failed or was stopped.
-    fn view_ready(&mut self, v: Viewing) {
+    fn view_ready(&mut self, v: Viewing, new: bool) {
         let file = v.dir.path().join(&v.name);
+        if let Some((archive, key)) = v.edit {
+            if new || file.exists() {
+                match Editor::open(&file) {
+                    Ok(mut e) => {
+                        e.shown = Some(v.shown);
+                        let stamp = panel::stamp(&file);
+                        self.editing = Some(Editing { dir: v.dir, file, stamp, archive, key });
+                        self.modals.push(Modal::Edit(Box::new(e)));
+                    }
+                    Err(e) => self.error(format!("{}: {e}", v.shown.display())),
+                }
+            }
+            return;
+        }
         if std::fs::symlink_metadata(&file).is_err() {
             return;
         }
@@ -812,18 +897,20 @@ impl App {
         let mut reload = false;
         let mut question = None;
         let mut read = None;
-        for m in &mut self.modals {
+        let mut whole = false;
+        for (i, m) in self.modals.iter_mut().enumerate() {
             match m {
-                Modal::Reading(r) => match r.result.try_recv() {
-                    Ok(l) => read = Some(l),
+                Modal::Reading(r) if read.is_none() => match r.result.try_recv() {
+                    Ok(l) => read = Some((i, l)),
                     Err(TryRecvError::Empty) => {}
-                    Err(TryRecvError::Disconnected) => read = Some(Err("The archive cannot be read".into())),
+                    Err(TryRecvError::Disconnected) => read = Some((i, Err("The archive cannot be read".into()))),
                 },
                 Modal::Job(j, _) => {
                     if let Ok(q) = j.asks.try_recv() {
                         question = Some(q);
                     } else if j.finished() {
                         reload = true;
+                        whole = j.succeeded();
                     }
                 }
                 Modal::Find(s) => {
@@ -841,18 +928,16 @@ impl App {
                 _ => {}
             }
         }
-        if let Some(l) = read {
-            if let Some(i) = self.modals.iter().position(|m| matches!(m, Modal::Reading(_))) {
-                if let Modal::Reading(r) = self.modals.remove(i) {
-                    self.show_archive(r, l);
-                }
+        if let Some((i, l)) = read {
+            if let Modal::Reading(r) = self.modals.remove(i) {
+                self.show_archive(r, l);
             }
         }
         if let Some(q) = question {
             self.job_question(q);
         } else if let Some(v) = self.viewing.take_if(|_| reload) {
             self.modals.retain(|m| !matches!(m, Modal::Job(..) | Modal::Dialog(_, Act::Job(_))));
-            self.view_ready(v);
+            self.view_ready(v, false);
         } else if reload {
             // A question of the job may still be on top when it was stopped.
             self.modals.retain(|m| !matches!(m, Modal::Job(..) | Modal::Dialog(_, Act::Job(_))));
@@ -860,6 +945,11 @@ impl App {
                 p.all.iter_mut().for_each(|e| e.sel = false);
             }
             self.reload_all();
+            if let Some(s) = self.saving.take().filter(|_| !whole) {
+                // The changes of the user must not be lost with the temporary directory.
+                std::mem::forget(s.dir);
+                self.error(format!("The archive was not changed. Your edited file is here: {}", s.file.display()));
+            }
         }
         let now = chrono::Local::now().format("%H:%M").to_string();
         if now != self.last_minute {
@@ -880,14 +970,13 @@ impl App {
         let packing = self.modals.iter().any(|m| matches!(m, Modal::Job(j, _) if j.kind == Kind::Pack));
         use Answer::*;
         let (title, items, buttons, answers): (_, _, &[&str], &'static [Answer]) = match &q {
-            Ask::Exists { src, dst, size, time } => (
+            Ask::Exists { src, dst, size, time, old } => (
                 "Overwrite",
                 {
-                    let old = std::fs::metadata(dst).ok();
                     let mut v = vec![
                         Item::Text("The following file exists:".into()),
                         name(dst),
-                        info(old.as_ref().map_or(0, |m| m.len()), old.and_then(|m| m.modified().ok())),
+                        info(old.0, old.1),
                     ];
                     if packing {
                         v.push(Item::Text("Do you wish to replace it with the new archive?".into()));
@@ -945,19 +1034,13 @@ impl App {
             return;
         }
         let (p, o) = (&self.panels[self.active], &self.panels[1 - self.active]);
-        if o.arc.is_some() && p.arc.is_none() && !here {
-            return self.message(
-                "Copy",
-                "The other panel shows an archive, and files cannot be added to it. Alt-F5 makes a new archive.",
-            );
-        }
-        // From an archive to an archive: next to the source archive.
-        let same = o.dir == p.dir && p.arc.is_none();
-        let other = if o.arc.is_some() { &p.dir } else { &o.dir };
-        let to = if here || same {
+        let to = if here || p.location() == o.location() {
             if let [n] = &names[..] { n.to_string_lossy().into_owned() } else { String::new() }
+        } else if o.arc.is_some() {
+            // The slash at the end tells an archive from a file to be overwritten.
+            format!("{}{}", o.location().display(), std::path::MAIN_SEPARATOR)
         } else {
-            other.to_string_lossy().into_owned()
+            o.dir.to_string_lossy().into_owned()
         };
         let (title, verb) = if kind == Kind::Copy { ("Copy", "Copy") } else { ("Rename", "Rename or move") };
         let items = vec![
@@ -966,15 +1049,12 @@ impl App {
             Item::Text(String::new()),
             Item::Check("Only newer files".into(), false),
         ];
-        let dir = self.cwd();
-        let act = match &self.panels[self.active].arc {
-            Some(a) => {
-                let picks = names.into_iter().map(|n| (n.clone(), a.key(&n.to_string_lossy()))).collect();
-                Act::Extract(a.path.clone(), dir, picks)
-            }
-            None => Act::Transfer(kind, dir, names),
+        let source = Source {
+            packed: p.arc.as_ref().map(|a| (a.path.clone(), names.iter().map(|n| a.key(&n.to_string_lossy())).collect())),
+            dir: p.location(),
+            names,
         };
-        self.ask(title, items, &[title, "Cancel"], act);
+        self.ask(title, items, &[title, "Cancel"], Act::Transfer(kind, source));
     }
 
     /// Directory offered as a target: the other panel's.
@@ -1026,12 +1106,11 @@ impl App {
         if self.panels[self.active].arc.is_some() {
             use Cmd::*;
             match c {
-                View | ViewIn => return self.view_packed(),
+                View | ViewIn => return self.open_packed(false),
+                Edit | EditIn => return self.open_packed(true),
                 Unpack => return self.transfer(Kind::Copy, false),
                 // These would reach files of the real directory that happen to have the same name.
-                Edit | EditIn | EditNew | Move | MoveHere | Mkdir | Delete | Pack | UserMenu | Find => {
-                    return self.message("Archive", READ_ONLY)
-                }
+                Pack | UserMenu | Find => return self.message("Archive", NOT_INSIDE),
                 _ => {}
             }
         }
@@ -1083,8 +1162,14 @@ impl App {
                     let what = if names.len() == 1 { "" } else { "You have selected " };
                     let mut items = vec![Item::Text(format!("{what}{}", quoted(&names)))];
                     items.push(Item::Text("Do you wish to delete it for good?".replace("it", if names.len() == 1 { "it" } else { "them" })));
-                    let dir = self.cwd();
-                    self.ask("Delete", items, &["Delete", "Cancel"], Act::Delete(dir, names));
+                    let act = match &self.cur().arc {
+                        Some(a) => {
+                            let keys = names.iter().map(|n| a.key(&n.to_string_lossy())).collect();
+                            Act::Remove(a.path.clone(), keys)
+                        }
+                        None => Act::Delete(self.cwd(), names),
+                    };
+                    self.ask("Delete", items, &["Delete", "Cancel"], act);
                 }
             }
             Cmd::PullDown => self.pull_down(),
@@ -1132,7 +1217,7 @@ impl App {
             }
             Cmd::SortBy(i, s) => self.panels[i].set_sort(s, look),
             Cmd::Reread(i) => {
-                self.panels[i].reload(look);
+                self.reload_panel(i);
                 self.trees = [None, None];
                 self.peek_path = None;
             }
@@ -1224,7 +1309,9 @@ impl App {
 
     /// The window's close button.
     pub fn close_request(&mut self) {
-        let unsaved = self.modals.iter().any(|m| matches!(m, Modal::Edit(e) if e.dirty()));
+        // Saved to the temporary file is not in the archive yet.
+        let waiting = self.editing.as_ref().is_some_and(|e| panel::stamp(&e.file) != e.stamp);
+        let unsaved = waiting || self.modals.iter().any(|m| matches!(m, Modal::Edit(e) if e.dirty()));
         if unsaved || self.busy() {
             if !matches!(self.modals.last(), Some(Modal::Dialog(_, Act::Quit))) {
                 let text = if unsaved { "A file is being edited and is not saved." } else { "Something is still running." };
@@ -1539,7 +1626,12 @@ impl App {
             Modal::Reading(r) => {
                 if matches!(key.k, K::Esc | K::F(10)) {
                     r.cancel.store(true, Ordering::Relaxed);
+                    let (i, again) = (r.panel, r.again);
                     self.modals.pop();
+                    if again {
+                        let look = self.look();
+                        self.panels[i].reload(look);
+                    }
                 }
             }
         }
@@ -1547,8 +1639,16 @@ impl App {
 
     fn edit_close(&mut self) {
         self.modals.pop();
-        let look = self.look();
-        self.panels.iter_mut().for_each(|p| p.reload(look));
+        if let Some(e) = self.editing.take() {
+            if panel::stamp(&e.file) != e.stamp {
+                let to = Dest { archive: e.archive.clone(), inner: e.key.clone(), slash: false };
+                let from = vec![e.file.clone()];
+                self.start_change(Change::Add { from, to, delete: false, replace: true }, false);
+                self.saving = Some(e);
+            }
+            return;
+        }
+        self.reload_panels();
         self.peek_path = None;
     }
 
@@ -1614,6 +1714,51 @@ impl App {
         }
     }
 
+    fn start_change(&mut self, c: Change, newer_only: bool) {
+        self.modals.push(Modal::Job(Job::change(c, newer_only), Instant::now()));
+    }
+
+    fn start_transfer(&mut self, kind: Kind, s: Source, text: &str, newer_only: bool) {
+        let text = text.trim();
+        if text.is_empty() {
+            return self.error("No target was given");
+        }
+        let delete = kind == Kind::Move;
+        if let Some(to) = ops::archive_target(&s.dir, text) {
+            // After renaming in place the cursor follows the new name.
+            if let ([_], true, false) = (&s.names[..], delete, to.slash) {
+                self.land = to.inner.rsplit('/').next().map(OsString::from);
+            }
+            let from = s.names.iter().map(|n| s.dir.join(n)).collect();
+            return self.start_change(
+                match s.packed {
+                    Some((archive, keys)) => Change::Shift { archive, keys, to, delete },
+                    None => Change::Add { from, to, delete, replace: false },
+                },
+                newer_only,
+            );
+        }
+        let items = match ops::plan(&s.dir, &s.names, text) {
+            Ok(i) => i,
+            Err(e) => return self.error(e),
+        };
+        let job = match s.packed {
+            Some((archive, keys)) => {
+                let picks = keys.into_iter().zip(items).map(|(k, i)| (k, i.1)).collect();
+                Job::extract(archive, picks, newer_only, delete)
+            }
+            None => {
+                if let ([(_, dst)], true) = (&items[..], delete) {
+                    if dst.parent() == Some(&s.dir) {
+                        self.land = dst.file_name().map(OsString::from);
+                    }
+                }
+                Job::start(kind, items, newer_only)
+            }
+        };
+        self.modals.push(Modal::Job(job, Instant::now()));
+    }
+
     fn dialog_out(&mut self, o: Out) {
         if o == Out::Open {
             return;
@@ -1638,35 +1783,8 @@ impl App {
         match act {
             Act::None | Act::Job(_) => {}
             Act::Quit => self.quit(),
-            Act::Transfer(kind, dir, names) => match ops::plan(&dir, &names, &text) {
-                Ok(items) => {
-                    // After renaming in place the cursor follows the new name.
-                    if let [(_, dst)] = &items[..] {
-                        if kind == Kind::Move && dst.parent() == Some(&dir) {
-                            if let Some(n) = dst.file_name() {
-                                let n = n.to_os_string();
-                                let p = self.cur();
-                                if let Some(e) = p.all.get_mut(p.cur).filter(|e| e.os == names[0]) {
-                                    e.os = n;
-                                }
-                            }
-                        }
-                    }
-                    self.modals.push(Modal::Job(Job::start(kind, items, d.check(0)), Instant::now()));
-                }
-                Err(e) => self.error(e),
-            },
-            Act::Extract(archive, dir, picks) => {
-                let names: Vec<OsString> = picks.iter().map(|p| p.0.clone()).collect();
-                match ops::plan(&dir, &names, &text) {
-                    Ok(items) => {
-                        let picks = picks.into_iter().zip(items).map(|(p, i)| (p.1, i.1)).collect();
-                        let job = Job::extract(archive, picks, d.check(0));
-                        self.modals.push(Modal::Job(job, Instant::now()));
-                    }
-                    Err(e) => self.error(e),
-                }
-            }
+            Act::Transfer(kind, source) => self.start_transfer(kind, source, &text, d.check(0)),
+            Act::Remove(archive, keys) => self.start_change(Change::Remove(archive, keys), false),
             Act::Delete(dir, names) => {
                 let items = names.iter().map(|n| (dir.join(n), PathBuf::new())).collect();
                 self.modals.push(Modal::Job(Job::start(Kind::Delete, items, false), Instant::now()));
@@ -1708,6 +1826,15 @@ impl App {
                 if name.is_empty() {
                     return;
                 }
+                if self.cur().arc.is_some() {
+                    return match ops::archive_target(&self.panels[self.active].location(), name) {
+                        Some(to) => {
+                            self.land = to.inner.split('/').next_back().map(OsString::from);
+                            self.start_change(Change::Mkdir(to.archive, to.inner), false);
+                        }
+                        None => self.error("This place is outside the archive"),
+                    };
+                }
                 let p = platform::normalize(&self.cwd().join(name));
                 if p.exists() {
                     return self.error("A file or directory with this name already exists");
@@ -1715,14 +1842,20 @@ impl App {
                 if let Err(e) = std::fs::create_dir_all(&p) {
                     return self.error(e);
                 }
-                self.panels.iter_mut().for_each(|p| p.reload(look));
+                self.reload_panels();
                 let dir = self.cwd();
                 if let Some(c) = p.strip_prefix(&dir).ok().and_then(|r| r.components().next()) {
                     self.cur().goto(&c.as_os_str().to_os_string());
                 }
             }
             Act::EditNew => {
-                if !text.trim().is_empty() {
+                if self.cur().arc.is_some() {
+                    let name = text.trim().replace(std::path::MAIN_SEPARATOR, "/");
+                    if name.split('/').any(|p| p.is_empty() || p == "..") {
+                        return self.error("This name cannot be used");
+                    }
+                    self.open_inside(&name, true);
+                } else if !text.trim().is_empty() {
                     let p = platform::normalize(&self.cwd().join(text.trim()));
                     self.edit(&p);
                 }
@@ -2151,7 +2284,7 @@ impl App {
             Modal::Edit(e) => {
                 e.draw(b, Rect::new(0, 1, w, h - 2), 0x1B);
                 let star = if e.dirty() { "*" } else { "" };
-                title_line(b, &format!("Edit: {}{star}", e.path.display()), &e.status());
+                title_line(b, &format!("Edit: {}{star}", e.shown.as_ref().unwrap_or(&e.path).display()), &e.status());
                 key_bar(b, &["Help", "Save", "Mark", "", "Copy", "Cut", "Search", "Delete", "", "Quit"]);
             }
             Modal::Reading(r) => {
@@ -2179,6 +2312,7 @@ impl App {
                     Kind::Delete => "Delete",
                     Kind::Pack => "Compress",
                     Kind::Unpack => "Decompress",
+                    Kind::Change => "Update archive",
                 };
                 let r = Rect::centered(60.min(w), if j.kind == Kind::Delete { 7 } else { 12 }, w, h - 2);
                 b.shadow(r);

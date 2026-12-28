@@ -9,7 +9,12 @@ use std::time::SystemTime;
 
 #[path = "archive.rs"]
 mod archive;
+#[path = "pack.rs"]
+mod pack;
+#[path = "modify.rs"]
+mod modify;
 pub use archive::{base_name, list, Format, Inside, Listing};
+pub use modify::{archive_target, Change, Dest};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -22,6 +27,8 @@ pub enum Kind {
     Unpack,
     /// Copies some files out of an archive; see `Job::extract`.
     Extract,
+    /// Changes the inside of an archive; see `Job::change`.
+    Change,
 }
 
 #[derive(Clone, Default)]
@@ -39,7 +46,7 @@ pub struct Progress {
 #[derive(Clone, Debug)]
 pub enum Ask {
     /// The target file exists.
-    Exists { src: PathBuf, dst: PathBuf, size: u64, time: Option<SystemTime> },
+    Exists { src: PathBuf, dst: PathBuf, size: u64, time: Option<SystemTime>, old: (u64, Option<SystemTime>) },
     /// A directory that is not empty is about to be deleted.
     DelDir(PathBuf),
     ReadOnly(PathBuf),
@@ -63,22 +70,32 @@ pub struct Job {
     pub cancel: Arc<AtomicBool>,
     pub asks: Receiver<Ask>,
     pub answers: Sender<Answer>,
+    done: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Job {
     /// Starts the work. `items` are pairs of source and target; the target is ignored when deleting.
     pub fn start(kind: Kind, items: Vec<(PathBuf, PathBuf)>, newer_only: bool) -> Job {
-        Job::spawn(kind, newer_only, move |w| w.run(items))
+        Job::spawn(kind, newer_only, move |w| w.run(items).map(|()| true))
     }
 
     /// Copies out of an archive. `picks` are pairs of a name in the archive and its target;
-    /// all targets must lie in the same directory.
-    pub fn extract(archive: PathBuf, picks: Vec<(String, PathBuf)>, newer_only: bool) -> Job {
-        Job::spawn(Kind::Extract, newer_only, move |w| w.unpack_some(&archive, picks).map(drop))
+    /// all targets must lie in the same directory. A `move` deletes them from the archive.
+    pub fn extract(archive: PathBuf, picks: Vec<(String, PathBuf)>, newer_only: bool, delete: bool) -> Job {
+        Job::spawn(Kind::Extract, newer_only, move |w| {
+            let keys = picks.iter().map(|p| p.0.clone()).collect();
+            let all = w.unpack_some(&archive, picks)?;
+            if all && delete { w.drop_entries(&archive, keys) } else { Ok(all) }
+        })
     }
 
-    fn spawn(kind: Kind, newer_only: bool, work: impl FnOnce(&mut Worker) -> Result<(), Stop> + Send + 'static) -> Job {
+    /// Changes an archive. The old file stays until the new one is complete.
+    pub fn change(c: Change, newer_only: bool) -> Job {
+        Job::spawn(Kind::Change, newer_only, move |w| w.change(c))
+    }
+
+    fn spawn(kind: Kind, newer_only: bool, work: impl FnOnce(&mut Worker) -> Res + Send + 'static) -> Job {
         let progress = Arc::new(Mutex::new(Progress::default()));
         let cancel = Arc::new(AtomicBool::new(false));
         let (ask_tx, asks) = channel();
@@ -95,13 +112,21 @@ impl Job {
             readonly: None,
             error: None,
         };
+        let done = Arc::new(AtomicBool::new(false));
+        let d = done.clone();
         let thread = std::thread::spawn(move || {
-            let _ = work(&mut w);
+            if let Ok(true) = work(&mut w) {
+                d.store(true, Ordering::Relaxed);
+            }
         });
-        Job { kind, progress, cancel, asks, answers, thread: Some(thread) }
+        Job { kind, progress, cancel, asks, answers, done, thread: Some(thread) }
     }
     pub fn finished(&self) -> bool {
         self.thread.as_ref().is_none_or(|t| t.is_finished())
+    }
+    /// Everything was done and nothing was skipped. Valid when the job is finished.
+    pub fn succeeded(&self) -> bool {
+        self.done.load(Ordering::Relaxed)
     }
     pub fn stop(&self) {
         self.cancel.store(true, Ordering::Relaxed);
@@ -110,6 +135,7 @@ impl Job {
 }
 
 struct Stop;
+type Info = (u64, Option<SystemTime>);
 /// `Ok(true)`: everything done; `Ok(false)`: something was skipped, so a move must keep the source.
 type Res = Result<bool, Stop>;
 
@@ -342,8 +368,18 @@ impl Worker {
         if dm.is_dir() {
             return self.refuse(dst, "A directory with this name already exists");
         }
+        let ok = self.replace(src, dst, (size, time), (dm.len(), dm.modified().ok()))?;
+        if ok && dm.permissions().readonly() {
+            return self.may_touch_readonly(dst);
+        }
+        Ok(ok)
+    }
+
+    /// Asks whether one file may take the place of another. Both are described by size and time.
+    fn replace(&mut self, src: &Path, dst: &Path, new: Info, old: Info) -> Result<bool, Stop> {
+        let (size, time) = new;
         if self.newer_only {
-            if let (Some(a), Ok(b)) = (time, dm.modified()) {
+            if let (Some(a), Some(b)) = (time, old.1) {
                 if a <= b {
                     return Ok(false);
                 }
@@ -351,7 +387,7 @@ impl Worker {
         }
         let ok = match self.exists {
             Some(x) => x,
-            None => match self.question(Ask::Exists { src: src.into(), dst: dst.into(), size, time })? {
+            None => match self.question(Ask::Exists { src: src.into(), dst: dst.into(), size, time, old })? {
                 Answer::All => {
                     self.exists = Some(true);
                     true
@@ -363,9 +399,6 @@ impl Worker {
                 a => a == Answer::Yes,
             },
         };
-        if ok && dm.permissions().readonly() {
-            return self.may_touch_readonly(dst);
-        }
         Ok(ok)
     }
 
@@ -634,12 +667,20 @@ pub mod tests {
 
     /// Runs a job to its end, answering every question from the list in turn.
     pub fn run(kind: Kind, items: Vec<(PathBuf, PathBuf)>, answers: &[Answer]) -> Vec<Ask> {
-        let j = Job::start(kind, items, false);
+        finish(Job::start(kind, items, false), answers)
+    }
+
+    pub(super) fn with_worker(answers: &[Answer], f: impl FnOnce(&mut Worker) + Send + 'static) -> Vec<Ask> {
+        finish(Job::spawn(Kind::Pack, false, |w| { f(w); Ok(true) }), answers)
+    }
+
+    pub fn finish(mut j: Job, answers: &[Answer]) -> Vec<Ask> {
         let mut asked = vec![];
         while let Ok(a) = j.asks.recv() {
             j.answers.send(answers.get(asked.len()).copied().unwrap_or(Answer::Cancel)).unwrap();
             asked.push(a);
         }
+        j.thread.take().unwrap().join().unwrap();
         asked
     }
     pub fn leftovers(d: &Path) -> usize {

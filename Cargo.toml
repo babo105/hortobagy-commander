@@ -9,3 +9,7 @@ edition = "2021"
 [profile.release]
 lto = "thin"
 strip = true
+
+# Compression in the tests is far too slow without optimization.
+[profile.dev.package."*"]
+opt-level = 2

@@ -156,6 +156,14 @@ impl ArcView {
         if self.inner.is_empty() { name.into() } else { format!("{}/{name}", self.inner) }
     }
 
+    pub fn has_file(&self, key: &str) -> bool {
+        self.list.items.iter().any(|i| !i.dir && i.name == key)
+    }
+
+    pub fn changed(&self) -> bool {
+        stamp(&self.path) != self.stamp
+    }
+
     fn has_dir(&self, dir: &str) -> bool {
         dir.is_empty()
             || self.list.items.iter().any(|i| match i.name.strip_prefix(dir) {
@@ -323,6 +331,16 @@ impl Panel {
         self.reload(look);
     }
 
+    /// Shows the new contents of the open archive; stays in the same directory if it still exists.
+    pub fn renew_archive(&mut self, list: Listing, stamp: Option<Stamp>, look: Look) {
+        let Some(a) = &mut self.arc else { return };
+        (a.list, a.stamp) = (list, stamp);
+        while !a.has_dir(&a.inner) {
+            a.inner.truncate(a.inner.rfind('/').unwrap_or(0));
+        }
+        self.reload(look);
+    }
+
     pub fn current_path(&self) -> Option<PathBuf> {
         self.current().filter(|e| !e.up()).map(|e| self.dir.join(&e.os))
     }
@@ -343,7 +361,7 @@ impl Panel {
         while !self.dir.is_dir() && self.dir.pop() {}
         let mut cur = self.current().map(|e| e.os.clone());
         // An archive that was changed or deleted is left: its list is no longer true.
-        if let Some(a) = self.arc.take_if(|a| stamp(&a.path) != a.stamp) {
+        if let Some(a) = self.arc.take_if(|a| a.changed()) {
             cur = a.path.file_name().map(OsString::from);
             self.all.clear();
         }
