@@ -1,0 +1,15 @@
+name = BASIC
+files = *.bas *.vb *.vbs *.frm *.cls *.bi
+case = any
+comment = '
+comment = rem
+directive = # first
+string = " "
+words = and any append as base beep binary boolean byref byval call case chain chr$ circle class close cls color common
+words = const data date declare def defdbl defint deflng defsng defstr dim do double draw each else elseif end environ
+words = erase error exit field file files for function get gosub goto if imp implements imports in inherits inkey$ input
+words = integer is key kill let line locate long loop lprint lset me mod module name namespace new next not nothing object
+words = of on open option or out output paint peek play poke preserve preset print private property pset public put
+words = randomize read redim resume return rset run screen seek select shared single sleep sound static step stop
+words = string sub swap system then to try type until using view wait wend while width window with write xor
+letters = $

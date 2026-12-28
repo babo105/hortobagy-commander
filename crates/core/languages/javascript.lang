@@ -1,0 +1,14 @@
+# With the tags of React.
+name = JavaScript
+files = *.js *.mjs *.cjs *.jsx
+scripts = node
+tags = yes
+comment = /* */
+comment = //
+string = " " \
+string = ' ' \
+string = ` ` \ lines
+letters = $
+words = as async await break case catch class const continue debugger default delete do else export extends false
+words = finally for from function get if import in instanceof let new null of return set static super switch this
+words = throw true try typeof undefined var void while with yield

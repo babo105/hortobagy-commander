@@ -1,0 +1,14 @@
+# TAL and pTAL of the Tandem NonStop machines.
+name = TAL
+files = *.tal *.ptal *.tals
+case = any
+letters = ^ $
+comment = ! ! line
+comment = --
+directive = ? @1
+string = " "
+numbers = %
+words = and assert at begin block by bit_deposit call callable cancel code const define do downto drop else end endblk entry
+words = ext external extended fixed for forward goto if int interrupt label land language literal lor main name not of or
+words = otherwise private priv proc procedure public read real resident return returnscc rscan scan shared stack store
+words = string struct structure subproc switch then to unsigned until use using variable while xor extensible with

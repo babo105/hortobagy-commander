@@ -1,7 +1,7 @@
 //! The operations of `std::fs` for local paths and for paths on servers.
-use crate::{platform, remote};
+use crate::{platform, remote, safe};
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -179,6 +179,27 @@ pub fn symlink(target: &Path, link: &Path, dir: bool) -> io::Result<()> {
 
 pub fn open(p: &Path) -> io::Result<Box<dyn Read + Send>> {
     Ok(if remote::is(p) { Box::new(remote::open(p)?) } else { Box::new(std::fs::File::open(p)?) })
+}
+
+/// What a file is read from when any part of it may be needed.
+pub trait Stream: Read + Seek + Send + Sync {}
+impl<T: Read + Seek + Send + Sync> Stream for T {}
+pub type Source = Box<dyn Stream>;
+
+/// For the viewers. Files of servers are fetched first, so only their copies come here.
+pub fn source(p: &Path) -> io::Result<(Source, u64)> {
+    // Files of containers are never fetched: nothing of them may get on the disk.
+    if safe::is(p) {
+        let r = safe::open(p)?;
+        let n = r.len();
+        return Ok((Box::new(r), n));
+    }
+    // Opening a named pipe would wait for ever.
+    let m = std::fs::metadata(p)?;
+    if !m.is_file() {
+        return Err(io::Error::other("Not a regular file"));
+    }
+    Ok((Box::new(std::fs::File::open(p)?), m.len()))
 }
 
 /// Copies the content, the time and the rights to a new file. `Ok(false)`: `on` wanted to stop.

@@ -1,0 +1,19 @@
+# dBASE, Clipper, FoxPro and Harbour.
+name = dBASE and Clipper
+files = *.prg *.ch *.fmt
+case = any
+comment = /* */
+comment = * first
+comment = &&
+comment = //
+directive = # first
+string = " "
+string = ' '
+words = accept activate all alias alternate append appe averag begin box browse case clear close color commit continue
+words = copy count create default define delete deleted dialog dimension display do each edit eject else elseif end
+words = endcase enddo endfor endif endproc endscan endfunc endwith erase exclusive exit external field file filter find
+words = first for from func function get gets gather go goto heading if in index init input into join key keyboard
+words = label last list local locate loop memvar menu message method next nil of off on order other otherwise pack param
+words = parameters picture pop print private procedure proc prompt public push quit range read recall record recover reindex
+words = release rename replace report request rest restore return run save say scan scatter seek select self sequence set
+words = skip sort static step store sum text to total type unlock update use valid wait when while with zap

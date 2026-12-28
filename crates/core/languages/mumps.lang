@@ -1,0 +1,12 @@
+name = MUMPS
+files = *.m *.mps *.mumps *.ros
+case = any
+letters = % $
+commands = yes
+comment = ;
+string = " "
+words = b break c close d do e else f for g goto h halt hang i if j job k kill l lock m merge n new o open q quit r read
+words = s set tc tcommit tr trestart tro trollback ts tstart u use v view w write x xecute
+words = $a $ascii $c $char $d $data $e $extract $f $find $fn $fnumber $g $get $h $horolog $i $io $j $job $justify $l
+words = $length $na $name $o $order $p $piece $ql $qs $q $query $r $random $re $reverse $s $select $st $stack $t $test
+words = $text $tr $translate $v $view $x $y $increment $listbuild $lb $listget $lg $zt $zd $zh

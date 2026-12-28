@@ -1,25 +1,34 @@
 //! The commander itself: ties panels, command line, dialogs and jobs together.
+use crate::brake::Brake;
 use crate::cell::*;
 use crate::config::{self, Config};
 use crate::console::Console;
 use crate::dialog::*;
 use crate::edit::LineEdit;
 use crate::editor::{EdOut, Editor};
-use crate::find::Find;
+use crate::find::{Find, Hit, Query};
+use crate::diff::Diff;
+use crate::hexedit::HexEdit;
+use crate::jobs::{self, Jobs, JobsOut, Work};
 use crate::key::*;
-use crate::ops::{self, Answer, Ask, Change, Dest, Fail, Job, Kind, Listing};
+use crate::ops::{self, Answer, Ask, Change, Dest, Fail, Job, Kind, Listing, SafeTask};
 use crate::panel::{self, *};
+use crate::music::{self, Music, MusicOut};
+use crate::peek::{self, Peek};
+use crate::picture::{self, Picture};
 use crate::platform::{self, TempDir};
+use crate::rename::Rename;
 use crate::secret;
-use crate::{plugin, remote, ssh, vfs};
+use crate::window::{Window, Wish};
+use crate::{plugin, remote, safe, ssh, vfs};
 use crate::syncview::{SyncOut, SyncView};
+use crate::theme::{self, Colors};
 use crate::tree::Tree;
 use crate::viewer::Viewer;
 use crate::{NAME, VERSION};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -43,6 +52,9 @@ pub enum Cmd {
     ViewIn,
     Edit,
     EditIn,
+    Hex,
+    /// Compares the contents of two files.
+    Diff,
     EditNew,
     Pack,
     Unpack,
@@ -61,9 +73,15 @@ pub enum Cmd {
     Verify,
     /// Opens a directory of an SFTP server.
     Connect,
+    /// Everything about encrypted containers.
+    Safe,
     /// Makes the two directories the same.
     Sync,
     Plugins,
+    Music,
+    Jobs,
+    /// Many files by a pattern.
+    Rename,
     PullDown,
     Quit,
     Drive(usize),
@@ -92,11 +110,14 @@ pub enum Cmd {
     AutoSave,
     Trash,
     SaveSetup,
+    Colors,
 }
 
 /// What an open dialog was asking about.
 enum Act {
     None,
+    /// The window under the dialog gets the answer.
+    Window,
     Quit,
     Transfer(Kind, Source),
     Delete(PathBuf, Vec<OsString>),
@@ -123,6 +144,8 @@ enum Act {
     /// A server asks a job something.
     Prompt(ops::Reply, usize),
     Connect(usize),
+    /// Opens the container whose path was typed.
+    Container(usize),
     Compare([PathBuf; 2]),
     SyncStart,
     /// A job needs the password of an archive.
@@ -141,10 +164,30 @@ struct Source {
     packed: Option<(PathBuf, Vec<String>)>,
 }
 
+#[derive(Clone, Copy)]
+enum Safe {
+    New,
+    MyKey,
+    Keys,
+    Password,
+    Person,
+    Recovery,
+    Compact,
+    Verify,
+    Rekey,
+    Close,
+}
+
 enum ListAct {
     Drive(usize, Vec<PathBuf>),
+    /// Files of containers; two more lines are for another and for a new one.
+    Containers(usize, Vec<PathBuf>),
     /// Known servers; the last line is for another one.
     Servers(usize),
+    /// What can be done with containers; the name is that of the open one.
+    Safe(String, Vec<Safe>),
+    /// Keys of a container, one of them to be removed.
+    SafeKeys(String, Vec<usize>),
     History,
     UserMenu(Vec<config::UserItem>),
     Help,
@@ -152,7 +195,11 @@ enum ListAct {
 
 struct Search {
     find: Option<Find>,
-    paths: Vec<PathBuf>,
+    root: PathBuf,
+    query: Query,
+    hits: Vec<Hit>,
+    /// Files that could not be read.
+    unread: u64,
     list: ListBox,
 }
 
@@ -161,7 +208,7 @@ struct Reading {
     panel: usize,
     path: PathBuf,
     stamp: Option<Stamp>,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<Brake>,
     result: Receiver<Result<Listing, Fail>>,
     since: Instant,
     /// The archive is open already and has changed.
@@ -204,8 +251,12 @@ struct Editing {
 }
 
 const NOT_INSIDE: &str = "This does not work inside an archive.";
-const FIRST_HERE: &str = "Make it on this computer first, then copy it to the server (F5).";
-const NOT_THERE: &str = "This does not work on a server. Copy the files to this computer first (F5).";
+const FIRST_HERE: &str = "Make it on this computer first, then copy it to the server or container (F5).";
+/// Line of the containers among the drives.
+const CONTAINERS: &str = "hcv:/";
+const NOT_THERE: &str = "This does not work on a server or in an encrypted container. Copy the files out first (F5).";
+/// Open containers are closed after this time without a key.
+const IDLE: Duration = Duration::from_secs(15 * 60);
 
 enum Modal {
     Dialog(Dialog, Act),
@@ -214,10 +265,16 @@ enum Modal {
     Tree(Tree),
     Find(Search),
     View(Box<Viewer>),
+    Picture(Box<Picture>),
+    /// The window of `App::music`.
+    Music,
     Edit(Box<Editor>),
-    Job(Job, Instant),
+    Job(Work),
+    /// The window of `App::jobs`.
+    Jobs,
     Reading(Reading),
     Sync(Box<SyncView>),
+    Window(Box<dyn Window>),
 }
 
 pub struct App {
@@ -246,8 +303,23 @@ pub struct App {
     land: Option<OsString>,
     quick: Option<String>,
     trees: [Option<Tree>; 2],
-    peek: Option<Result<Viewer, String>>,
-    peek_path: Option<PathBuf>,
+    peek: Option<Peek>,
+    music: Option<Music>,
+    jobs: Jobs,
+    /// Results of background jobs, shown when no window is open.
+    reports: Vec<Vec<String>>,
+    /// A background job has ended: the panels are read again when no window is open.
+    stale: bool,
+    /// The last search; its settings are offered again.
+    query: Query,
+    /// The next viewer starts at this text.
+    needle: Option<String>,
+    /// The cursor goes to this name in the next archive.
+    deep: Option<String>,
+    /// Directory and names of the last renaming.
+    renamed: Option<(PathBuf, ops::Renamed)>,
+    /// Pixels of a character in the window version; a terminal keeps the usual size.
+    pub cell: (i32, i32),
     drive_dirs: HashMap<PathBuf, PathBuf>,
     esc: bool,
     mods: (bool, bool, bool),
@@ -257,6 +329,12 @@ pub struct App {
     clip: String,
     /// Archives with a password in memory.
     unlocked: Vec<PathBuf>,
+    /// Containers opened since the start, for the menu of the drives. Never written to the disk, where they would
+    /// tell that the containers exist.
+    safe_files: Vec<PathBuf>,
+    /// Names of the open encrypted containers.
+    safes: Vec<String>,
+    last_event: Instant,
     last_minute: String,
 }
 
@@ -301,7 +379,15 @@ impl App {
             quick: None,
             trees: [None, None],
             peek: None,
-            peek_path: None,
+            music: None,
+            jobs: Jobs::default(),
+            reports: vec![],
+            stale: false,
+            query: Query::default(),
+            needle: None,
+            deep: None,
+            renamed: None,
+            cell: (8, 16),
             drive_dirs: HashMap::new(),
             esc: false,
             mods: (false, false, false),
@@ -310,6 +396,9 @@ impl App {
             drag_select: None,
             clip: String::new(),
             unlocked: vec![],
+            safes: vec![],
+            safe_files: vec![],
+            last_event: Instant::now(),
             last_minute: String::new(),
         };
         if !a.panels[a.active].is_list() {
@@ -324,7 +413,7 @@ impl App {
     }
     fn reload_all(&mut self) {
         self.reload_panels();
-        self.peek_path = None;
+        self.peek = None;
         self.trees = [None, None];
     }
     fn reload_panels(&mut self) {
@@ -384,6 +473,163 @@ impl App {
         self.push_job(Job::visit(goals, again, found));
     }
 
+    /// Work on a container that ends with showing it.
+    fn enter_safe(&mut self, i: usize, t: SafeTask) {
+        let found = ops::Arrivals::default();
+        self.visiting = Some(Visit { found: found.clone(), again: false });
+        self.push_job(Job::safe(t, i, found));
+    }
+
+    /// Containers for a panel: those opened before, those in the panels, another one, a new one.
+    fn containers(&mut self, i: usize) {
+        let mut files: Vec<PathBuf> = self.safe_files.iter().filter(|f| hc_vault::is_vault(f)).cloned().collect();
+        for p in self.panels.iter().filter(|p| p.arc.is_none() && p.remote.is_none()) {
+            for e in p.all.iter().filter(|e| !e.dir && e.split().1.eq_ignore_ascii_case("hcv")) {
+                let f = p.dir.join(&e.os);
+                let real = f.canonicalize().unwrap_or_else(|_| f.clone());
+                if !files.contains(&real) && hc_vault::is_vault(&f) {
+                    files.push(real);
+                }
+            }
+        }
+        let mut lines: Vec<String> = files.iter().map(|f| cut_left(&platform::shown(f).to_string_lossy(), 60)).collect();
+        lines.extend(["Another container...".into(), "New container...".into()]);
+        self.modals.push(Modal::List(ListBox::new("Encrypted containers", lines), ListAct::Containers(i, files)));
+    }
+
+    fn ask_container(&mut self, i: usize) {
+        let items = vec![Item::Text("File of the container".into()), Item::Input(LineEdit::default())];
+        self.ask("Open a container", items, &["Open", "Cancel"], Act::Container(i));
+    }
+
+    fn open_container(&mut self, i: usize, text: &str) {
+        let text = text.trim().trim_matches('"');
+        if text.is_empty() {
+            return;
+        }
+        let mut p = self.panels[i].dir.join(text);
+        if !p.exists() && p.extension().is_none() {
+            p.set_extension("hcv");
+        }
+        if !hc_vault::is_vault(&p) {
+            return self.error(format!("{} is not an encrypted container", p.display()));
+        }
+        self.enter_safe(i, SafeTask::Open(p));
+    }
+
+    fn new_container(&mut self, i: usize) {
+        if self.panels[i].arc.is_some() || self.panels[i].remote.is_some() {
+            return self.error(FIRST_HERE);
+        }
+        self.enter_safe(i, SafeTask::Create(self.panels[i].dir.clone()));
+    }
+
+    /// Name of the container in a panel.
+    fn safe_of(&self, i: usize) -> Option<String> {
+        let dir = &self.panels[i].remote.as_ref()?.dir;
+        safe::is(dir).then(|| remote::split(dir)).flatten().map(|s| s.0)
+    }
+
+    fn safe_menu(&mut self) {
+        let mut v = vec![];
+        let name = self.safe_of(self.active).unwrap_or_default();
+        if let Some((_, waste)) = safe::space(&name) {
+            v.extend([
+                ("Keys, remove a key...".to_string(), Safe::Keys),
+                ("Add a password...".into(), Safe::Password),
+                ("Add a person by their public key...".into(), Safe::Person),
+                ("Add a new recovery key".into(), Safe::Recovery),
+                (format!("Free the space of deleted files ({} bytes)", commas(waste)), Safe::Compact),
+                ("Check every file".into(), Safe::Verify),
+                ("Encrypt everything again with new keys...".into(), Safe::Rekey),
+                ("Close the container".into(), Safe::Close),
+            ]);
+        } else {
+            v.push(("New container...".into(), Safe::New));
+        }
+        v.push(("My own public key...".into(), Safe::MyKey));
+        let (lines, acts) = v.into_iter().unzip();
+        let title = if name.is_empty() { "Encrypted container".into() } else { cut(&name, 40) };
+        self.modals.push(Modal::List(ListBox::new(&title, lines), ListAct::Safe(name, acts)));
+    }
+
+    fn safe_do(&mut self, n: String, what: Safe) {
+        let t = match what {
+            Safe::New => return self.new_container(self.active),
+            Safe::Close => return self.leave_safe(self.active),
+            Safe::Keys => {
+                let slots = safe::get(&n).map(|v| v.slots()).unwrap_or_default();
+                let lines = slots.iter().map(|s| format!("{} ({})", cut(&s.label, 40), s.kind)).collect();
+                let act = ListAct::SafeKeys(n, slots.iter().map(|s| s.number).collect());
+                return self.modals.push(Modal::List(ListBox::new("Enter removes a key", lines), act));
+            }
+            Safe::MyKey => SafeTask::MyKey(self.cwd()),
+            Safe::Password => SafeTask::AddPassword(n),
+            Safe::Person => SafeTask::AddPerson(n, self.other_dir()),
+            Safe::Recovery => SafeTask::AddRecovery(n),
+            Safe::Compact => SafeTask::Compact(n),
+            Safe::Verify => SafeTask::Verify(n),
+            Safe::Rekey => SafeTask::Rekey(n),
+        };
+        self.push_job(Job::safe(t, self.active, ops::Arrivals::default()));
+    }
+
+    /// The panel goes back to the directory with the file of the container.
+    fn leave_safe(&mut self, i: usize) {
+        let file = self.safe_of(i).and_then(|n| safe::get(&n)).map(|v| v.path.clone());
+        let look = self.look();
+        let p = &mut self.panels[i];
+        let to = file.as_deref().and_then(|f| f.parent()).map_or_else(|| p.dir.clone(), platform::shown);
+        let old = p.dir.clone();
+        if p.chdir(&to, look).or_else(|_| p.chdir(&old, look)).is_ok() {
+            if let Some(n) = file.as_deref().and_then(|f| f.file_name()) {
+                p.goto(&n.to_os_string());
+            }
+        }
+        self.peek = None;
+    }
+
+    /// Closes the containers that no panel and no music needs; `all`: every one. False: something
+    /// could not be written, and the user sees why.
+    fn close_safes(&mut self, all: bool) -> bool {
+        let song = self.music.as_ref().filter(|m| safe::is(&m.path)).and_then(|m| remote::split(&m.path)).map(|s| s.0);
+        let used = [self.safe_of(0), self.safe_of(1), song];
+        let (stay, go): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.safes).into_iter().partition(|n| !all && used.iter().flatten().any(|u| u == n));
+        self.safes = stay;
+        let mut good = true;
+        for n in go {
+            if let Err(e) = safe::close(&n) {
+                self.error(format!("The last changes in {n} could not be saved: {e}"));
+                good = false;
+            }
+        }
+        good
+    }
+
+    /// Nobody is at the computer: the containers close, unless something is still to be saved.
+    fn lock_safes(&mut self) {
+        let busy = self.modals.iter().any(|m| match m {
+            Modal::Edit(e) => e.dirty(),
+            Modal::Window(w) => w.unsaved(),
+            Modal::Job(_) | Modal::Reading(_) => true,
+            _ => false,
+        });
+        if busy || self.editing.is_some() || !self.jobs.list.is_empty() || self.music.as_ref().is_some_and(|m| m.moving()) {
+            return;
+        }
+        self.modals.clear();
+        self.music = None;
+        for i in 0..2 {
+            if self.safe_of(i).is_some() {
+                self.leave_safe(i);
+            }
+        }
+        if self.close_safes(true) {
+            self.message("Encrypted container", "The container was closed, because the program was not used for 15 minutes.");
+        }
+    }
+
     fn visit_again(&mut self, panels: &[usize]) {
         let dir = |i: &usize| self.panels[*i].remote.as_ref().map(|r| (*i, r.dir.clone()));
         let goals: Vec<_> = panels.iter().filter_map(dir).collect();
@@ -395,12 +641,19 @@ impl App {
     fn arrive(&mut self, v: Visit) {
         let look = self.look();
         for a in std::mem::take(&mut *v.found.lock().unwrap()) {
+            if let Some((name, _)) = remote::split(&a.dir).filter(|s| safe::is(&a.dir) && !self.safes.contains(&s.0)) {
+                if let Some(f) = safe::get(&name).map(|v| v.path.clone()) {
+                    self.safe_files.retain(|x| *x != f);
+                    self.safe_files.insert(0, f);
+                }
+                self.safes.push(name);
+            }
             let p = &mut self.panels[a.panel];
             if v.again {
                 p.renew_remote(a.dir, a.list, look);
                 continue;
             }
-            if let Some((host, _)) = remote::split(&a.dir) {
+            if let Some((host, _)) = remote::split(&a.dir).filter(|_| !safe::is(&a.dir)) {
                 self.cfg.hosts.retain(|h| *h != host);
                 self.cfg.hosts.insert(0, host);
                 self.cfg.hosts.truncate(10);
@@ -411,7 +664,7 @@ impl App {
         if let Some(n) = self.land.take() {
             self.cur().goto(&n);
         }
-        self.peek_path = None;
+        self.peek = None;
     }
 
     /// Lets the user choose a server for a panel.
@@ -454,6 +707,10 @@ impl App {
         } else if to == Path::new("..") {
             match remote::parent(&base) {
                 Some(p) => Some(p),
+                None if safe::is(&base) => {
+                    self.leave_safe(self.active);
+                    return true;
+                }
                 None => {
                     // Above the root of the server is the local directory.
                     let (dir, look) = (self.cwd(), self.look());
@@ -479,17 +736,23 @@ impl App {
 
     /// The job that is running, under the windows on top of it.
     fn job(&self) -> Option<&Job> {
-        self.modals.iter().rev().find_map(|m| if let Modal::Job(j, _) = m { Some(j) } else { None })
+        self.modals.iter().rev().find_map(|m| if let Modal::Job(j) = m { Some(&j.job) } else { None })
     }
 
     /// True while something runs that changes the screen by itself.
     pub fn busy(&self) -> bool {
         self.console.running()
             || self.modals.iter().any(|m| match m {
-                Modal::Job(..) | Modal::Reading(_) => true,
+                Modal::Job(j) => !j.job.held(),
+                Modal::Reading(_) => true,
                 Modal::Find(s) => s.find.is_some(),
+                Modal::Picture(p) => p.reading(),
+                Modal::Music => self.music.as_ref().is_some_and(|m| m.moving()),
+                Modal::Window(v) => v.busy(),
                 _ => false,
             })
+            || self.peek.as_ref().is_some_and(|p| p.busy())
+            || self.jobs.busy()
     }
 
     fn message(&mut self, title: &str, text: &str) {
@@ -507,6 +770,9 @@ impl App {
 
     /// Handles one event. The caller redraws afterwards.
     pub fn event(&mut self, e: Event) {
+        if !matches!(e, Event::Resize(..)) {
+            self.last_event = Instant::now();
+        }
         match e {
             Event::Resize(w, h) => self.size = (w.max(1), h.max(1)),
             Event::Mods(c, a, s) => self.mods = (c, a, s),
@@ -529,6 +795,7 @@ impl App {
         match self.modals.last_mut() {
             Some(Modal::Dialog(d, _)) => d.paste(s),
             Some(Modal::Edit(e)) => e.insert(s, false),
+            Some(Modal::Window(v)) => v.paste(s),
             Some(_) => {}
             // Line ends are dropped: pasted text never starts a command by itself.
             None => self.line.insert(s.lines().next().unwrap_or("")),
@@ -642,7 +909,10 @@ impl App {
                 _ => return None,
             },
             (false, false, true, K::F(n)) => match n {
+                2 => Cmd::Rename,
+                3 => Cmd::Hex,
                 4 => Cmd::EditNew,
+                7 => Cmd::Diff,
                 5 => Cmd::CopyHere,
                 6 => Cmd::MoveHere,
                 8 => Cmd::Wipe,
@@ -672,6 +942,7 @@ impl App {
                 7 => Cmd::SortBy(a, Sort::None),
                 8 => Cmd::Sync,
                 9 => Cmd::Connect,
+                10 => Cmd::Jobs,
                 _ => return None,
             },
             (true, false, _, K::Char(c)) => match c {
@@ -755,6 +1026,12 @@ impl App {
         }
         if key.ctrl {
             match key.k {
+                // From a list of found files to the place of this one.
+                K::PgUp if self.cur().found.is_some() && self.cur().current().is_some_and(|e| !e.up()) => {
+                    if let Some(p) = self.cur().current_path() {
+                        self.go_file(&p);
+                    }
+                }
                 K::PgUp => self.chdir(Path::new("..")),
                 K::PgDn => {
                     let Some(e) = self.cur().current().cloned() else { return true };
@@ -765,7 +1042,11 @@ impl App {
                     } else {
                         // Any archive, whatever its name is.
                         let p = self.cwd().join(&e.os);
-                        self.open_archive(p);
+                        if hc_vault::is_vault(&p) {
+                            self.enter_safe(self.active, SafeTask::Open(p));
+                        } else {
+                            self.open_archive(p);
+                        }
                     }
                 }
                 K::Char('\\') | K::Home => {
@@ -773,7 +1054,7 @@ impl App {
                     self.chdir(&r);
                 }
                 K::Enter | K::Char('j') => {
-                    if let Some(n) = self.cur().current().map(|e| platform::quote(&e.name)) {
+                    if let Some(n) = self.cur().current().map(|e| platform::quote(&e.os.to_string_lossy())) {
                         self.line.insert(&format!("{n} "));
                     }
                 }
@@ -801,7 +1082,7 @@ impl App {
             Mode::Quick => {
                 let moves =
                     matches!(key.k, K::Up | K::Down | K::PgUp | K::PgDn | K::Home | K::End | K::Left | K::Right);
-                return moves && self.peek.as_mut().and_then(|p| p.as_mut().ok()).is_some_and(|v| v.key(key));
+                return moves && self.peek.as_mut().is_some_and(|p| p.key(key));
             }
             Mode::Info | Mode::Tree => return false,
             _ => {}
@@ -887,7 +1168,7 @@ impl App {
         }
         if self.on_server() {
             if ops::Format::opens(&e.name) {
-                return self.message("Archive", "This archive is on a server. Copy it to this computer first (F5).");
+                return self.message("Archive", "This archive is on a server or in a container. Copy it out first (F5).");
             }
             return self.open_packed(false);
         }
@@ -896,11 +1177,14 @@ impl App {
         if let Some(c) = config::parse_ext(&ext, &e.name) {
             return self.run_macros(&[c]);
         }
+        if e.split().1.eq_ignore_ascii_case("hcv") && hc_vault::is_vault(&path) {
+            return self.enter_safe(self.active, SafeTask::Open(path));
+        }
         if ops::Format::opens(&e.name) {
             return self.open_archive(path);
         }
         if e.exec && !platform::is_gui_program(&path) {
-            let n = platform::quote(&e.name);
+            let n = platform::quote(&e.os.to_string_lossy());
             return self.run(&if cfg!(windows) { n } else { format!("./{n}") });
         }
         if let Err(e) = platform::open(&path) {
@@ -910,11 +1194,12 @@ impl App {
 
     /// Reads the names in an archive, then shows them in the active panel.
     fn open_archive(&mut self, path: PathBuf) {
+        self.deep = None;
         self.read_archive(self.active, path, false);
     }
 
     fn read_archive(&mut self, panel: usize, path: PathBuf, again: bool) {
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(Brake::default());
         let (tx, result) = channel();
         let (p, c) = (path.clone(), cancel.clone());
         let stamp = panel::stamp(&path);
@@ -941,7 +1226,7 @@ impl App {
             if let Some(n) = self.land.take_if(|_| r.panel == self.active) {
                 self.cur().goto(&n);
             }
-            self.peek_path = None;
+            self.peek = None;
             return;
         }
         let mut notes = vec![];
@@ -952,7 +1237,14 @@ impl App {
             notes.push(format!("{} files are not shown: their names point outside the archive.", list.refused));
         }
         self.panels[r.panel].open_archive(r.path, list, r.stamp, look);
-        self.peek_path = None;
+        if let Some(k) = self.deep.take() {
+            let (dir, name) = k.rsplit_once('/').unwrap_or(("", &k));
+            if !dir.is_empty() {
+                let _ = self.panels[r.panel].chdir(Path::new(dir), look);
+            }
+            self.panels[r.panel].goto(&name.into());
+        }
+        self.peek = None;
         if !notes.is_empty() {
             self.error(notes.join(" "));
         }
@@ -983,20 +1275,26 @@ impl App {
         }
         let p = &self.panels[self.active];
         let Some(a) = &p.arc else { return };
-        let (key, name) = (a.key(name), OsString::from(name.rsplit('/').next().unwrap_or(name)));
+        let key = a.key(name);
+        let (archive, there) = (a.path.clone(), a.has_file(&key));
+        self.open_from(archive, key, there, edit);
+    }
+
+    /// `there`: the file is in the archive; a new one can only be edited.
+    fn open_from(&mut self, archive: PathBuf, key: String, there: bool, edit: bool) {
+        let name = OsString::from(key.rsplit('/').next().unwrap_or(&key));
         let dir = match TempDir::new() {
             Ok(d) => d,
             Err(e) => return self.error(e),
         };
-        let there = a.has_file(&key);
         let picks = vec![(key.clone(), dir.path().join(&name))];
-        let job = Job::extract(a.path.clone(), picks, false, false);
-        let v = Viewing { dir, name, shown: a.path.join(&key), edit: edit.then(|| Home::Archive(a.path.clone(), key)), raw: self.raw };
+        let job = Job::extract(archive.clone(), picks, false, false);
+        let v = Viewing { dir, name, shown: archive.join(&key), edit: edit.then_some(Home::Archive(archive, key)), raw: self.raw };
         if edit && !there {
             return self.view_ready(v, true);
         }
         self.viewing = Some(v);
-        self.modals.push(Modal::Job(job, Instant::now()));
+        self.push_job(job);
     }
 
     /// Fetches a file of the shown directory of a server.
@@ -1007,6 +1305,9 @@ impl App {
             return self.error("This name cannot be used");
         }
         let path = vfs::join(&p.base(), e.map_or(name.as_ref(), |e| e.os.as_os_str()));
+        if safe::is(&path) {
+            return if edit { self.edit_inside(&path) } else { self.view_safe(&path) };
+        }
         let old = e.map(|e| (e.size, e.time));
         let dir = match TempDir::new() {
             Ok(d) => d,
@@ -1020,6 +1321,20 @@ impl App {
         }
         self.viewing = Some(v);
         self.push_job(Job::fetch(path, file));
+    }
+
+    /// Shows a file of a container. Nothing of it gets on the disk, so plugins and other programs do
+    /// not get it.
+    fn view_safe(&mut self, p: &Path) {
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        if !self.raw && music::plays(&name) {
+            return self.play(p, self.like(p, music::plays));
+        }
+        if !self.raw && picture::shows(&name) {
+            let files = self.like(p, picture::shows);
+            return self.modals.push(Modal::Picture(Box::new(Picture::open(p, Duration::ZERO).among(files))));
+        }
+        self.view_inside(p);
     }
 
     /// A plugin turns `file` into something that the viewer can show.
@@ -1053,11 +1368,26 @@ impl App {
         if !v.raw && plugin::viewer(&v.name.to_string_lossy()).is_some() {
             return self.render(v.dir, file, v.shown);
         }
+        if !v.raw && music::plays(&v.name.to_string_lossy()) {
+            self.play(&file, vec![]);
+            if let Some(m) = &mut self.music {
+                m.shown = v.shown;
+                m.temp = Some(v.dir);
+            }
+            return;
+        }
+        if !v.raw && picture::shows(&v.name.to_string_lossy()) {
+            let mut p = Picture::open(&file, Duration::ZERO);
+            p.path = v.shown;
+            p.temp = Some(v.dir);
+            return self.modals.push(Modal::Picture(Box::new(p)));
+        }
         match Viewer::open(&file) {
             Ok(mut w) => {
                 w.path = v.shown;
                 w.temp = Some(v.dir);
                 self.modals.push(Modal::View(Box::new(w)));
+                self.seek_needle();
             }
             Err(e) => self.error(format!("{}: {e}", v.shown.display())),
         }
@@ -1065,8 +1395,8 @@ impl App {
 
     fn run_macros(&mut self, cmds: &[String]) {
         let dir = self.cwd();
-        let name = self.cur().current().map(|e| e.name.clone()).unwrap_or_default();
-        let names: Vec<String> = self.cur().targets().iter().map(|e| e.name.clone()).collect();
+        let name = self.cur().current().map(|e| e.os.to_string_lossy().into_owned()).unwrap_or_default();
+        let names: Vec<String> = self.cur().targets().iter().map(|e| e.os.to_string_lossy().into_owned()).collect();
         let mut list = || {
             let p = platform::temp_beside(&std::env::temp_dir().join("list"));
             std::fs::write(&p, names.join("\n") + "\n").map(|()| p)
@@ -1124,6 +1454,10 @@ impl App {
         let arg = arg.trim_matches(if cfg!(windows) { &['"'][..] } else { &['"', '\''][..] });
         if let Some(root) = far {
             // On a server these mean its own directories.
+            if arg == "~" && safe::is(&root) {
+                self.chdir(&root);
+                return true;
+            }
             if arg == "~" || arg.is_empty() && !cfg!(windows) {
                 let host = remote::split(&root).unwrap_or_default().0;
                 self.go_server(self.active, &host);
@@ -1154,25 +1488,65 @@ impl App {
     /// Moves background work forward. Returns true if the screen has to be drawn again.
     pub fn tick(&mut self) -> bool {
         let mut dirty = self.busy();
+        let open = self.modals.iter().any(|m| matches!(m, Modal::Music));
+        if self.music.as_mut().is_some_and(|m| !m.tick()) && !open {
+            // The end of the last song. An open window shows it, or the error.
+            let failed = self.music.as_ref().is_some_and(|m| m.failed());
+            if failed && self.modals.is_empty() {
+                self.modals.push(Modal::Music);
+            } else if !failed {
+                self.music = None;
+            }
+            dirty = true;
+        }
         if self.console.running() && self.console.poll() {
             self.run_since = None;
             self.reload_all();
             dirty = true;
         }
+        for w in self.jobs.tick() {
+            let r = std::mem::take(&mut *w.job.report.lock().unwrap());
+            if !r.is_empty() {
+                self.reports.push(r);
+            }
+            self.stale = true;
+            dirty = true;
+        }
+        if self.modals.is_empty() && !self.console.running() {
+            if std::mem::take(&mut self.stale) {
+                self.reload_all();
+            }
+            if self.modals.is_empty() && !self.reports.is_empty() {
+                let r = self.reports.remove(0);
+                self.show_report(r);
+            }
+        }
         let mut reload = false;
         let mut question = None;
+        let mut wish = None;
         let mut read = None;
         let mut whole = false;
         let mut report = vec![];
+        if let Some(p) = &mut self.peek {
+            p.tick();
+        }
         for (i, m) in self.modals.iter_mut().enumerate() {
             match m {
+                Modal::Picture(p) => p.poll(),
+                Modal::Window(v) => match v.tick() {
+                    Wish::Nothing => {}
+                    w => wish = Some(w),
+                },
                 Modal::Reading(r) if read.is_none() => match r.result.try_recv() {
                     Ok(l) => read = Some((i, l)),
                     Err(TryRecvError::Empty) => {}
                     Err(TryRecvError::Disconnected) => read = Some((i, Err(Fail::from("The archive cannot be read")))),
                 },
-                Modal::Job(j, _) => {
-                    if let Ok(q) = j.asks.try_recv() {
+                Modal::Job(w) => {
+                    let j = &w.job;
+                    if let Some(q) = w.ask.take() {
+                        question = Some(q);
+                    } else if let Ok(q) = j.asks.try_recv() {
                         question = Some(q);
                     } else if j.finished() {
                         reload = true;
@@ -1183,17 +1557,21 @@ impl App {
                 Modal::Find(s) => {
                     let Some(f) = &s.find else { continue };
                     let done = f.finished();
-                    while let Ok(p) = f.hits.try_recv() {
-                        s.list.items.push(p.to_string_lossy().into_owned());
+                    while let Ok(h) = f.hits.try_recv() {
+                        s.list.items.push(h.text(&s.root));
                         s.list.hot.push(None);
-                        s.paths.push(p);
+                        s.hits.push(h);
                     }
+                    s.unread = f.unread.load(std::sync::atomic::Ordering::Relaxed);
                     if done {
                         s.find = None;
                     }
                 }
                 _ => {}
             }
+        }
+        if let Some(w) = wish {
+            self.grant(w);
         }
         if let Some((i, l)) = read {
             if let Modal::Reading(r) = self.modals.remove(i) {
@@ -1237,9 +1615,21 @@ impl App {
         if !report.is_empty() {
             self.show_report(report);
         }
-        if self.modals.is_empty() && !self.unlocked.is_empty() {
+        if self.modals.is_empty() && self.jobs.list.is_empty() && !self.unlocked.is_empty() {
             let open: Vec<&Path> = self.panels.iter().filter_map(|p| p.arc.as_ref()).map(|a| a.path.as_path()).collect();
             secret::keep(&mut self.unlocked, &open);
+        }
+        if !self.safes.is_empty() {
+            if self.modals.is_empty() && self.jobs.list.is_empty() {
+                self.close_safes(false);
+                if let Some(e) = safe::troubles(&self.safes) {
+                    self.error(e);
+                }
+            }
+            if self.last_event.elapsed() > IDLE {
+                self.lock_safes();
+                dirty = true;
+            }
         }
         let now = chrono::Local::now().format("%H:%M").to_string();
         if now != self.last_minute {
@@ -1278,7 +1668,7 @@ impl App {
             });
             Item::Text(format!("{} bytes  {}", commas(size), t.unwrap_or_default()))
         };
-        let packing = self.modals.iter().any(|m| matches!(m, Modal::Job(j, _) if j.kind == Kind::Pack));
+        let packing = self.modals.iter().any(|m| matches!(m, Modal::Job(j) if j.job.kind == Kind::Pack));
         use Answer::*;
         let (title, items, buttons, answers): (_, _, &[&str], &'static [Answer]) = match &q {
             Ask::Exists { src, dst, size, time, old } => (
@@ -1352,7 +1742,7 @@ impl App {
             return;
         }
         let (p, o) = (&self.panels[self.active], &self.panels[1 - self.active]);
-        let to = if here || p.location() == o.location() {
+        let to = if here || p.location() == o.location() && p.found.is_none() {
             if let [n] = &names[..] { n.to_string_lossy().into_owned() } else { String::new() }
         } else if o.arc.is_some() {
             // The slash at the end tells an archive from a file to be overwritten.
@@ -1372,7 +1762,48 @@ impl App {
             dir: p.location(),
             names,
         };
-        self.ask(title, items, &[title, "Cancel"], Act::Transfer(kind, source));
+        self.ask(title, items, &[title, "Queue", "Cancel"], Act::Transfer(kind, source));
+    }
+
+    fn ask_rename(&mut self) {
+        if self.panels[self.active].arc.is_some() {
+            return self.message("Rename", "Many files at once can be renamed only outside of archives.");
+        }
+        let names = self.names();
+        if names.is_empty() {
+            return;
+        }
+        let p = &self.panels[self.active];
+        let dir = p.location();
+        let files = p.all.iter().filter(|e| names.contains(&e.os)).cloned().collect();
+        let undo = self.renamed.as_ref().is_some_and(|(d, v)| *d == dir && !v.lock().unwrap().is_empty());
+        self.modals.push(Modal::Window(Box::new(Rename::new(dir, files, &p.all, undo))));
+    }
+
+    /// Two selected files, or the one under the cursor and its pair in the other panel.
+    fn ask_diff(&mut self) {
+        let (p, o) = (&self.panels[self.active], &self.panels[1 - self.active]);
+        let far = |p: &Panel| p.arc.is_some() || p.remote.as_ref().is_some_and(|r| !safe::is(&r.dir));
+        if far(p) || far(o) {
+            return self.message("Compare files", "Only files of this computer can be compared. Copy them out first (F5).");
+        }
+        let path = |p: &Panel, e: &Entry| vfs::join(&p.base(), &e.os);
+        let sel: Vec<&Entry> = p.all.iter().filter(|e| e.sel && !e.dir).collect();
+        let pair = if let [a, b] = sel[..] {
+            Some((path(p, a), path(p, b)))
+        } else {
+            let file = |p: &Panel| p.current().filter(|e| !e.dir && p.is_list()).cloned();
+            let a = file(p);
+            let same = a.as_ref().and_then(|a| o.all.iter().find(|e| !e.dir && e.name == a.name)).cloned();
+            a.zip(same.or_else(|| file(o))).map(|(a, b)| (path(p, &a), path(o, &b)))
+        };
+        match pair.filter(|(a, b)| a != b) {
+            Some((a, b)) => match Diff::open([a, b]) {
+                Ok(d) => self.modals.push(Modal::Window(Box::new(d))),
+                Err(e) => self.error(e),
+            },
+            None => self.message("Compare files", "Select two files, or put the cursor on a file in both panels."),
+        }
     }
 
     /// Directory offered as a target: the other panel's.
@@ -1391,8 +1822,31 @@ impl App {
         }
     }
 
+    /// Moves the job with the open window to the list.
+    fn put_behind(&mut self, queued: bool) {
+        let bound = self.viewing.is_some() || self.visiting.is_some() || self.comparing.is_some() || self.saving.is_some();
+        if bound || !matches!(self.modals.last(), Some(Modal::Job(_))) {
+            return;
+        }
+        if let Some(Modal::Job(w)) = self.modals.pop() {
+            self.jobs.add(w, queued);
+            self.cur().all.iter_mut().for_each(|e| e.sel = false);
+        }
+    }
+
+    fn jobs_out(&mut self, o: JobsOut) {
+        match o {
+            JobsOut::Open => {}
+            JobsOut::Close => drop(self.modals.pop()),
+            JobsOut::Front(w) => {
+                self.modals.pop();
+                self.modals.push(Modal::Job(*w));
+            }
+        }
+    }
+
     fn push_job(&mut self, j: Job) {
-        self.modals.push(Modal::Job(j, Instant::now()));
+        self.modals.push(Modal::Job(Work::new(j)));
     }
 
     fn ask_delete(&mut self, trash: bool) {
@@ -1407,6 +1861,11 @@ impl App {
             Some(a) => {
                 items.push(Item::Text(format!("Do you wish to delete {it} for good?")));
                 Act::Remove(a.path.clone(), names.iter().map(|n| a.key(&n.to_string_lossy())).collect())
+            }
+            None if safe::is(&self.base()) => {
+                items.push(Item::Text(format!("Do you wish to delete {it} for good?")));
+                items.push(Item::Text(format!("The key is destroyed: not even the password brings {it} back.")));
+                Act::Delete(self.base(), names)
             }
             None if self.on_server() => {
                 items.push(Item::Text(format!("Do you wish to delete {it} on the server for good?")));
@@ -1561,6 +2020,17 @@ impl App {
                     self.view_inside(&p);
                 }
             }
+            Cmd::Hex => match self.file_under_cursor() {
+                _ if self.panels[self.active].arc.is_some() || self.on_server() => {
+                    self.message("Hex editor", "Only files of this computer can be edited here. Copy the file out first (F5).");
+                }
+                Some(p) => match HexEdit::open(&p) {
+                    Ok(e) => self.modals.push(Modal::Window(Box::new(e))),
+                    Err(e) => self.error(format!("{}: {e}", p.display())),
+                },
+                None => {}
+            },
+            Cmd::Diff => self.ask_diff(),
             Cmd::EditIn => {
                 if let Some(p) = self.file_under_cursor() {
                     self.edit_inside(&p);
@@ -1569,7 +2039,7 @@ impl App {
             Cmd::Pack => self.ask_pack(),
             Cmd::Unpack => self.ask_unpack(),
             Cmd::EditNew => {
-                let n = self.cur().current().filter(|e| !e.dir).map(|e| e.name.clone()).unwrap_or_default();
+                let n = self.cur().current().filter(|e| !e.dir).map(|e| e.os.to_string_lossy().into_owned()).unwrap_or_default();
                 let items = vec![Item::Text("Edit the file:".into()), Item::Input(LineEdit::new(&n))];
                 self.ask("Edit", items, &["Edit", "Cancel"], Act::EditNew);
             }
@@ -1634,10 +2104,24 @@ impl App {
                 self.push_job(Job::verify(p));
             }
             Cmd::Connect => self.connect(self.active),
+            Cmd::Safe => self.safe_menu(),
             Cmd::Sync => self.ask_sync(),
             Cmd::Plugins => self.show_plugins(),
+            Cmd::Colors => self.modals.push(Modal::Window(Box::new(Colors::new(&self.cfg.theme, self.cfg.colors)))),
+            Cmd::Rename => self.ask_rename(),
+            Cmd::Jobs => self.modals.push(Modal::Jobs),
+            Cmd::Music => {
+                if self.music.is_some() {
+                    self.modals.push(Modal::Music);
+                } else {
+                    self.message("Music", "Nothing is playing. F3 on a sound file starts it.");
+                }
+            }
             Cmd::PullDown => self.pull_down(),
             Cmd::Quit => {
+                if !self.jobs.list.is_empty() {
+                    return self.close_request();
+                }
                 let items = vec![Item::Text("Do you want to quit the Commander?".into())];
                 self.ask(NAME, items, &["Yes", "No"], Act::Quit);
             }
@@ -1673,7 +2157,7 @@ impl App {
                     p.list_mode = p.mode;
                 }
                 p.visible = true;
-                self.peek_path = None;
+                self.peek = None;
                 self.trees[i] = None;
                 if !self.panels[self.active].is_list() && self.panels[self.active].mode != Mode::Tree {
                     self.active = 1 - self.active;
@@ -1683,7 +2167,7 @@ impl App {
             Cmd::Reread(i) => {
                 self.reload_panel(i);
                 self.trees = [None, None];
-                self.peek_path = None;
+                self.peek = None;
             }
             Cmd::Filter(i) => {
                 let f = self.panels[i].filter.clone();
@@ -1699,13 +2183,18 @@ impl App {
                 self.active = 1 - self.active;
             }
             Cmd::Find => {
+                let q = &self.query;
                 let items = vec![
-                    Item::Text("File name (* and ? allowed)".into()),
-                    Item::Input(LineEdit::new("*")),
+                    Item::Text("File names, like *.rs;*.toml".into()),
+                    Item::Input(LineEdit::new(if q.mask.is_empty() { "*" } else { &q.mask })),
                     Item::Text("Containing text".into()),
-                    Item::Input(LineEdit::default()),
+                    Item::Input(LineEdit::new(&q.text)),
                     Item::Text(String::new()),
                     Item::Check("Search the entire disk".into(), false),
+                    Item::Check("Case sensitive".into(), q.case),
+                    Item::Check("Whole words".into(), q.words),
+                    Item::Check("Regular expression".into(), q.regex),
+                    Item::Check("Search in archives, too".into(), q.inside),
                 ];
                 self.ask("Find File", items, &["Find", "Cancel"], Act::Find);
             }
@@ -1768,6 +2257,11 @@ impl App {
             // Leaving must work even where the settings cannot be written.
             let _ = self.save_setup();
         }
+        self.jobs.stop_all();
+        // The second try leaves, even if the changes are lost.
+        if !self.close_safes(true) {
+            return;
+        }
         self.console.kill();
         self.requests.push(Request::Quit);
     }
@@ -1776,8 +2270,12 @@ impl App {
     pub fn close_request(&mut self) {
         // Saved to the temporary file is not in the archive yet.
         let waiting = self.editing.as_ref().is_some_and(|e| panel::stamp(&e.file) != e.stamp);
-        let unsaved = waiting || self.modals.iter().any(|m| matches!(m, Modal::Edit(e) if e.dirty()));
-        if unsaved || self.busy() {
+        let unsaved = waiting || self.modals.iter().any(|m| match m {
+            Modal::Edit(e) => e.dirty(),
+            Modal::Window(w) => w.unsaved(),
+            _ => false,
+        });
+        if unsaved || self.busy() || !self.jobs.list.is_empty() {
             if !matches!(self.modals.last(), Some(Modal::Dialog(_, Act::Quit))) {
                 let text = if unsaved { "A file is being edited and is not saved." } else { "Something is still running." };
                 let items = vec![Item::Text(text.into()), Item::Text("Do you want to quit the Commander?".into())];
@@ -1810,6 +2308,14 @@ impl App {
         if !ext.is_empty() && self.modals.is_empty() {
             return self.external(&ext, p);
         }
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        if music::plays(&name) {
+            return self.play(p, self.like(p, music::plays));
+        }
+        if picture::shows(&name) {
+            let files = self.like(p, picture::shows);
+            return self.modals.push(Modal::Picture(Box::new(Picture::open(p, Duration::ZERO).among(files))));
+        }
         self.view_inside(p);
     }
 
@@ -1818,6 +2324,21 @@ impl App {
             Ok(v) => self.modals.push(Modal::View(Box::new(v))),
             Err(e) => self.error(format!("{}: {e}", p.display())),
         }
+    }
+
+    /// Files of the same kind in the directory of the active panel, in the order of the panel.
+    fn like(&self, p: &Path, kind: fn(&str) -> bool) -> Vec<PathBuf> {
+        let panel = &self.panels[self.active];
+        let dir = panel.base();
+        if panel.arc.is_some() || vfs::parent(p).as_ref() != Some(&dir) {
+            return vec![];
+        }
+        panel.all.iter().filter(|e| !e.dir && kind(&e.name)).map(|e| vfs::join(&dir, &e.os)).collect()
+    }
+
+    fn play(&mut self, p: &Path, files: Vec<PathBuf>) {
+        self.music = Some(Music::play(p, files, self.cfg.volume));
+        self.modals.push(Modal::Music);
     }
 
     fn edit(&mut self, p: &Path) {
@@ -1865,8 +2386,10 @@ impl App {
     fn drives(&mut self, i: usize) {
         let mut v = platform::drives();
         v.push(("SFTP".into(), "sftp:/".into()));
+        v.extend(self.safes.iter().map(|n| (cut(n, 12), safe::root(n))));
+        v.push(("Container...".into(), CONTAINERS.into()));
         let title = if i == 0 { "Choose left drive" } else { "Choose right drive" };
-        let root = platform::root(&self.panels[i].dir);
+        let root = self.safe_of(i).map_or_else(|| platform::root(&self.panels[i].dir), |n| safe::root(&n));
         let at = v.iter().position(|d| d.1 == root).unwrap_or(0);
         let paths: Vec<PathBuf> = v.iter().map(|d| d.1.clone()).collect();
         if cfg!(windows) {
@@ -1882,6 +2405,12 @@ impl App {
     }
 
     fn go_drive(&mut self, i: usize, p: PathBuf) {
+        if p == Path::new(CONTAINERS) {
+            return self.containers(i);
+        }
+        if safe::is(&p) {
+            return self.visit(vec![(i, p)], false);
+        }
         if remote::is(&p) {
             return self.connect(i);
         }
@@ -2041,14 +2570,17 @@ impl App {
             it("User menu", "F2", Cmd::UserMenu),
             it("View", "F3", Cmd::View),
             it("Edit", "F4", Cmd::Edit),
+            it("heX edit", "Shift-F3", Cmd::Hex),
             it("Copy", "F5", Cmd::Copy),
             it("Rename or move", "F6", Cmd::Move),
+            it("reName many files", "Shift-F2", Cmd::Rename),
             it("Make directory", "F7", Cmd::Mkdir),
             it("Delete", "F8", Cmd::Delete),
             it("file Attributes", "", Cmd::Attrs),
             sep(),
             it("comPress", "Alt-F5", Cmd::Pack),
             it("decOmpress", "Alt-F6", Cmd::Unpack),
+            it("encrYpted container...", "", Cmd::Safe),
             sep(),
             it("select Group", "Gray +", Cmd::Select(true)),
             it("deselecT group", "Gray -", Cmd::Select(false)),
@@ -2065,7 +2597,10 @@ impl App {
             it("Swap panels", "Ctrl-U", Cmd::Swap),
             it("Panels on/off", "Ctrl-O", Cmd::BothOnOff),
             it("Compare directories", "", Cmd::Compare),
+            it("compare files by cOntent", "Shift-F7", Cmd::Diff),
             it("sYnchronize directories", "Ctrl-F8", Cmd::Sync),
+            it("Background jobs", "Ctrl-F10", Cmd::Jobs),
+            it("mUsic player", "", Cmd::Music),
             it("pluGins", "", Cmd::Plugins),
             it("connecT to SFTP server", "Ctrl-F9", Cmd::Connect),
             sep(),
@@ -2086,6 +2621,7 @@ impl App {
             ck("Clock", "", Cmd::Clock, c.clock),
             ck(if cfg!(windows) { "delete to Recycle Bin" } else { "delete to Trash" }, "", Cmd::Trash, c.trash),
             sep(),
+            it("cOlors", "", Cmd::Colors),
             ck("Auto save setup", "", Cmd::AutoSave, c.auto_save),
             it("Save setup", "Shift-F9", Cmd::SaveSetup),
         ];
@@ -2139,11 +2675,52 @@ impl App {
                 },
                 K::Enter => self.go_found(),
                 K::F(3) => {
-                    if let Some(p) = s.paths.get(s.list.cur).cloned() {
-                        self.view(&p);
+                    if let Some(h) = s.hits.get(s.list.cur).cloned() {
+                        // The viewer opens at the text.
+                        let line = h.line.as_ref().map(|l| l.1.chars().take(80).collect());
+                        self.needle = if s.query.regex { line } else { Some(s.query.text.clone()) }.filter(|t| !t.is_empty());
+                        match h.inside {
+                            Some(key) => self.open_from(h.path, key, true, false),
+                            None => self.view(&h.path),
+                        }
+                        self.seek_needle();
                     }
                 }
+                K::F(5) => self.found_to_panel(),
                 _ => drop(s.list.key(key)),
+            },
+            Modal::Music => {
+                let Some(m) = &mut self.music else { return drop(self.modals.pop()) };
+                if key.k == K::F(1) {
+                    return self.exec(Cmd::Help);
+                }
+                let out = m.key(key);
+                self.cfg.volume = m.volume();
+                match out {
+                    MusicOut::Open => {}
+                    MusicOut::Hide => drop(self.modals.pop()),
+                    MusicOut::Stop => {
+                        self.modals.pop();
+                        self.music = None;
+                    }
+                }
+            }
+            Modal::Picture(p) => match key.k {
+                K::Esc | K::F(10) | K::F(3) => {
+                    let Some(Modal::Picture(p)) = self.modals.pop() else { return };
+                    // The cursor goes to the picture seen last.
+                    if self.modals.is_empty() && p.temp.is_none() && vfs::parent(&p.path) == Some(self.base()) {
+                        if let Some(n) = p.path.file_name().map(OsString::from) {
+                            self.cur().goto(&n);
+                        }
+                    }
+                }
+                K::F(1) => self.exec(Cmd::Help),
+                K::F(4) if p.temp.is_none() => {
+                    let path = p.path.clone();
+                    self.view_inside(&path);
+                }
+                _ => drop(p.key(key, self.size, self.cell)),
             },
             Modal::View(v) => match key.k {
                 K::Esc | K::F(10) | K::F(3) => drop(self.modals.pop()),
@@ -2184,24 +2761,80 @@ impl App {
                 }
             }
             Modal::Sync(_) => self.sync_key(key),
-            Modal::Job(j, _) => {
-                if matches!(key.k, K::Esc | K::F(10)) {
-                    j.stop();
+            Modal::Window(v) => {
+                if (key.ctrl && key.k == K::Char('v')) || (key.shift && key.k == K::Ins) {
+                    let s = self.clipboard();
+                    return self.paste(&s);
+                }
+                let wish = v.key(key);
+                self.grant(wish);
+            }
+            Modal::Jobs => {
+                let o = self.jobs.key(key);
+                self.jobs_out(o);
+            }
+            Modal::Job(w) => {
+                match key.k {
+                    K::Char('p' | 'P' | ' ') => w.job.hold(!w.job.held()),
+                    K::Char('b' | 'B') => self.put_behind(false),
+                    _ => {}
+                }
+                if let (K::Esc | K::F(10), Some(Modal::Job(w))) = (key.k, self.modals.last()) {
+                    w.job.stop();
                     // Nobody has to wait for a server that does not answer.
-                    if self.visiting.take().is_some() {
+                    if w.job.kind != Kind::Safe && self.visiting.take().is_some() {
                         self.modals.pop();
                     }
                 }
             }
             Modal::Reading(r) => {
                 if matches!(key.k, K::Esc | K::F(10)) {
-                    r.cancel.store(true, Ordering::Relaxed);
+                    r.cancel.stop();
                     let (i, again) = (r.panel, r.again);
                     self.modals.pop();
                     if again {
                         let look = self.look();
                         self.panels[i].reload(look);
                     }
+                }
+            }
+        }
+    }
+
+    /// Does what a window asked for.
+    fn grant(&mut self, w: Wish) {
+        match w {
+            Wish::Nothing => {}
+            Wish::Close => drop(self.modals.pop()),
+            Wish::Help => self.exec(Cmd::Help),
+            Wish::Message(t, s) => self.message(&t, &s),
+            Wish::End(t, s) => {
+                self.modals.pop();
+                self.message(&t, &s);
+            }
+            Wish::Ask(q) => {
+                let mut items: Vec<Item> = q.text.into_iter().map(Item::Text).collect();
+                items.extend(q.input.map(|t| Item::Input(LineEdit::new(&t))));
+                self.ask(&q.title, items, q.buttons, Act::Window);
+            }
+            Wish::Colors(name, own) => {
+                self.modals.pop();
+                (self.cfg.theme, self.cfg.colors) = (name, own);
+                if let Err(e) = self.cfg.save() {
+                    self.error(e);
+                }
+            }
+            Wish::Rename(dir, pairs) => {
+                self.modals.pop();
+                let done = ops::Renamed::default();
+                self.renamed = Some((dir.clone(), done.clone()));
+                self.push_job(Job::rename(dir, pairs, done));
+            }
+            Wish::Undo => {
+                self.modals.pop();
+                if let Some((dir, done)) = self.renamed.take() {
+                    let back = done.lock().unwrap().iter().map(|(a, b)| (b.clone(), a.clone())).collect();
+                    self.push_job(Job::rename(dir, back, ops::Renamed::default()));
                 }
             }
         }
@@ -2224,7 +2857,7 @@ impl App {
             return;
         }
         self.reload_panels();
-        self.peek_path = None;
+        self.peek = None;
     }
 
     fn edit_save(&mut self, force: bool) -> bool {
@@ -2251,14 +2884,53 @@ impl App {
 
     fn go_found(&mut self) {
         let Some(Modal::Find(s)) = self.modals.last() else { return };
-        let Some(p) = s.paths.get(s.list.cur).cloned() else { return };
+        let Some(h) = s.hits.get(s.list.cur).cloned() else { return };
         self.modals.pop();
+        self.go_file(&h.path);
+        if h.inside.is_some() {
+            self.deep = h.inside;
+            self.read_archive(self.active, h.path, false);
+        }
+    }
+
+    /// The directory of a file, with the cursor on it.
+    fn go_file(&mut self, p: &Path) {
         if let (Some(d), Some(n)) = (p.parent(), p.file_name()) {
             if !self.panels[self.active].is_list() {
                 self.panels[self.active].mode = self.panels[self.active].list_mode;
             }
             self.chdir(d);
             self.cur().goto(&n.to_os_string());
+        }
+    }
+
+    /// The files found become the contents of the active panel.
+    fn found_to_panel(&mut self) {
+        let Some(Modal::Find(s)) = self.modals.last() else { return };
+        let mut seen = HashSet::new();
+        let paths: Vec<PathBuf> = s.hits.iter().filter_map(|h| h.path.strip_prefix(&s.root).ok()).filter(|p| seen.insert(*p)).map(PathBuf::from).collect();
+        if paths.is_empty() {
+            return;
+        }
+        let what = [&s.query.mask, &s.query.text].into_iter().filter(|t| !t.is_empty()).cloned().collect::<Vec<_>>().join(" ");
+        let found = FoundView { title: format!("Found: {what}"), paths };
+        let (root, look) = (s.root.clone(), self.look());
+        self.modals.pop();
+        let p = self.cur();
+        if !p.is_list() {
+            p.mode = p.list_mode;
+        }
+        p.show_found(root, found, look);
+        p.step(1);
+        self.peek = None;
+    }
+
+    fn seek_needle(&mut self) {
+        if let Some(Modal::View(v)) = self.modals.last_mut() {
+            if let Some(n) = self.needle.take() {
+                v.needle = n;
+                v.search();
+            }
         }
     }
 
@@ -2282,6 +2954,13 @@ impl App {
         match act {
             ListAct::Help => {}
             ListAct::Drive(p, paths) => self.go_drive(p, paths[i].clone()),
+            ListAct::Containers(p, files) => match i.checked_sub(files.len()) {
+                None => self.enter_safe(p, SafeTask::Open(files[i].clone())),
+                Some(0) => self.ask_container(p),
+                Some(_) => self.new_container(p),
+            },
+            ListAct::Safe(n, acts) => self.safe_do(n, acts[i]),
+            ListAct::SafeKeys(n, slots) => self.push_job(Job::safe(SafeTask::RemoveKey(n, slots[i]), self.active, ops::Arrivals::default())),
             ListAct::Servers(p) if i + 1 == l.items.len() => self.ask_server(p),
             ListAct::Servers(p) => self.go_server(p, &l.items[i]),
             // Ctrl-Enter only copies the command to the command line.
@@ -2292,7 +2971,7 @@ impl App {
     }
 
     fn start_change(&mut self, c: Change, newer_only: bool) {
-        self.modals.push(Modal::Job(Job::change(c, newer_only), Instant::now()));
+        self.push_job(Job::change(c, newer_only));
     }
 
     fn start_transfer(&mut self, kind: Kind, s: Source, text: &str, newer_only: bool) {
@@ -2351,7 +3030,7 @@ impl App {
                 Job::start(kind, items, newer_only)
             }
         };
-        self.modals.push(Modal::Job(job, Instant::now()));
+        self.push_job(job);
     }
 
     fn dialog_out(&mut self, o: Out) {
@@ -2401,11 +3080,18 @@ impl App {
             let look = self.look();
             return self.panels[*panel].reload(look);
         }
+        if let Act::Window = act {
+            if let Some(Modal::Window(w)) = self.modals.last_mut() {
+                let wish = w.answer(pick, d.input(0));
+                self.grant(wish);
+            }
+            return;
+        }
         let Some(pick) = pick else { return };
         let text = d.input(0);
         let look = self.look();
         match act {
-            Act::None | Act::Job(_) | Act::Password(_) | Act::Prompt(..) => {}
+            Act::None | Act::Window | Act::Job(_) | Act::Password(_) | Act::Prompt(..) => {}
             Act::Compare(sides) => {
                 let mask = text.trim();
                 let mask = if matches!(mask, "" | "*.*") { "*" } else { mask }.into();
@@ -2420,13 +3106,19 @@ impl App {
                 }
             }
             Act::Connect(i) => self.go_server(i, &text),
+            Act::Container(i) => self.open_container(i, &text),
             Act::Unlock(panel, path, again) => {
                 secret::set(&path, secret::secret(text));
                 self.unlocked.push(path.clone());
                 self.read_archive(panel, path, again);
             }
             Act::Quit => self.quit(),
-            Act::Transfer(kind, source) => self.start_transfer(kind, source, &text, d.check(0)),
+            Act::Transfer(kind, source) => {
+                self.start_transfer(kind, source, &text, d.check(0));
+                if pick == 1 {
+                    self.put_behind(true);
+                }
+            }
             Act::Remove(archive, keys) => self.start_change(Change::Remove(archive, keys), false),
             Act::Delete(dir, names) if d.check(0) => {
                 self.push_job(Job::trash(names.iter().map(|n| dir.join(n)).collect()));
@@ -2465,7 +3157,7 @@ impl App {
             }
             Act::Delete(dir, names) => {
                 let items = names.iter().map(|n| (vfs::join(&dir, n), PathBuf::new())).collect();
-                self.modals.push(Modal::Job(Job::start(Kind::Delete, items, false), Instant::now()));
+                self.push_job(Job::start(Kind::Delete, items, false));
             }
             Act::Pack(dir, names) => {
                 let text = text.trim();
@@ -2510,7 +3202,7 @@ impl App {
                     let base = ops::base_name(&n.to_string_lossy()).to_string();
                     (dir.join(n), if own { to.join(base) } else { to.clone() })
                 });
-                self.modals.push(Modal::Job(Job::start(Kind::Unpack, items.collect(), false), Instant::now()));
+                self.push_job(Job::start(Kind::Unpack, items.collect(), false));
             }
             Act::Mkdir => {
                 let name = text.trim();
@@ -2562,10 +3254,17 @@ impl App {
                 self.panels[i].reload(look);
             }
             Act::Find => {
-                let dir = if d.check(0) { platform::root(&self.cwd()) } else { self.cwd() };
+                let root = if d.check(0) { platform::root(&self.cwd()) } else { self.cwd() };
                 let list = ListBox::new("Find File", vec![]);
-                let find = Some(Find::start(dir, text, d.input(1)));
-                self.modals.push(Modal::Find(Search { find, paths: vec![], list }));
+                let [_, case, words, regex, inside] = [0, 1, 2, 3, 4].map(|i| d.check(i));
+                self.query = Query { mask: text, text: d.input(1), case, words, regex, inside };
+                match Find::start(root.clone(), self.query.clone()) {
+                    Ok(f) => {
+                        let query = self.query.clone();
+                        self.modals.push(Modal::Find(Search { find: Some(f), root, query, hits: vec![], unread: 0, list }));
+                    }
+                    Err(e) => self.error(e),
+                }
             }
             Act::ViewSearch => {
                 if let Some(Modal::View(v)) = self.modals.last_mut() {
@@ -2614,7 +3313,7 @@ impl App {
         }
         let (w, h) = self.size;
         let bar = self.key_bar_shown() && y == h - 1;
-        let is_text = matches!(self.modals.last(), None | Some(Modal::View(_) | Modal::Edit(_) | Modal::Sync(_)));
+        let is_text = self.modals.last().is_none_or(full);
         if bar && m == Mouse::Left && is_text {
             let n = (0..10).rev().find(|i| x >= w * i / 10).unwrap_or(0) as u8 + 1;
             let (c, a, s) = self.mods;
@@ -2629,6 +3328,11 @@ impl App {
             return;
         }
         if y == 0 && m == Mouse::Left {
+            if let Some((s, _)) = self.jobs.mark() {
+                if (w - 7 - width(&s)..w - 7).contains(&x) {
+                    return self.modals.push(Modal::Jobs);
+                }
+            }
             self.pull_down();
             return self.modal_mouse(m, x, y);
         }
@@ -2650,7 +3354,7 @@ impl App {
                 let k = Key::plain(if up { K::Up } else { K::Down });
                 match self.panels[i].mode {
                     Mode::Quick => {
-                        if let Some(Ok(v)) = &mut self.peek {
+                        if let Some(v) = self.peek.as_mut().and_then(|p| p.wheel()) {
                             (0..3).for_each(|_| { v.key(k); });
                         }
                     }
@@ -2721,6 +3425,22 @@ impl App {
                     }
                 }
             }
+            Modal::Music => {
+                if let Some(p) = &mut self.music {
+                    match m {
+                        Mouse::WheelUp => p.louder(5),
+                        Mouse::WheelDown => p.louder(-5),
+                        Mouse::Left => p.click(x, y, self.size),
+                        _ => {}
+                    }
+                    self.cfg.volume = p.volume();
+                }
+            }
+            Modal::Picture(p) => match m {
+                Mouse::WheelUp => p.wheel(true),
+                Mouse::WheelDown => p.wheel(false),
+                _ => {}
+            },
             Modal::View(v) => match m {
                 Mouse::WheelUp => (0..3).for_each(|_| { v.key(Key::plain(K::Up)); }),
                 Mouse::WheelDown => (0..3).for_each(|_| { v.key(Key::plain(K::Down)); }),
@@ -2728,6 +3448,14 @@ impl App {
             },
             Modal::Edit(e) => e.mouse(m, x, y),
             Modal::Sync(v) => v.mouse(m, x, y),
+            Modal::Window(v) => {
+                let wish = v.mouse(m, x, y);
+                self.grant(wish);
+            }
+            Modal::Jobs => {
+                let o = self.jobs.mouse(m, x, y);
+                self.jobs_out(o);
+            }
             Modal::Job(..) | Modal::Reading(_) => {}
         }
     }
@@ -2735,18 +3463,20 @@ impl App {
     // ---------------------------------------------------------------- drawing
 
     fn key_bar_shown(&self) -> bool {
-        self.cfg.key_bar || matches!(self.modals.last(), Some(Modal::View(_) | Modal::Edit(_) | Modal::Sync(_)))
+        self.cfg.key_bar || self.modals.last().is_some_and(full)
     }
 
     pub fn draw(&mut self, w: i32, h: i32) -> Buf {
         self.size = (w, h);
         let mut b = Buf::new(w, h);
+        let shown = self.modals.iter().find_map(|m| if let Modal::Window(v) = m { v.colors() } else { None });
+        b.colors = shown.unwrap_or_else(|| theme::colors(&self.cfg.theme, &self.cfg.colors));
         // Very short commands do not make the panels flicker.
         if self.console.running() && self.run_since.is_some_and(|t| t.elapsed() > Duration::from_millis(120)) {
             self.console.draw_running(&mut b);
             return b;
         }
-        let full = self.modals.iter().rposition(|m| matches!(m, Modal::View(_) | Modal::Edit(_) | Modal::Sync(_)));
+        let full = self.modals.iter().rposition(full);
         if full.is_none() {
             self.draw_main(&mut b);
         }
@@ -2792,6 +3522,12 @@ impl App {
             if self.cfg.clock && self.panels[1].visible {
                 let t = chrono::Local::now().format("%H:%M").to_string();
                 b.text(w - 5, 0, 5, &t, 0x30);
+                if self.music.is_some() {
+                    b.text(w - 7, 0, 2, "♪ ", 0x30);
+                }
+            }
+            if let Some((s, asks)) = self.jobs.mark() {
+                b.text(w - 7 - width(&s), 0, width(&s), &s, if asks { 0x4F } else { 0x30 });
             }
         }
         let p = self.prompt();
@@ -2809,7 +3545,7 @@ impl App {
         }
         if bar == 1 {
             let labels = match self.mods {
-                (true, false, _) => ["Left", "Right", "Name", "Extens", "Time", "Size", "Unsort", "Sync", "SFTP", ""],
+                (true, false, _) => ["Left", "Right", "Name", "Extens", "Time", "Size", "Unsort", "Sync", "SFTP", "Jobs"],
                 // Windows itself closes the window on Alt-F4.
                 (false, true, _) => [
                     "Left",
@@ -2823,7 +3559,7 @@ impl App {
                     "Lines",
                     "Tree",
                 ],
-                (false, false, true) => ["", "", "", "Edit..", "Copy..", "RenMov..", "", "Wipe", "Save", ""],
+                (false, false, true) => ["", "Names", "Hex", "Edit..", "Copy..", "RenMov..", "Diff", "Wipe", "Save", ""],
                 _ => ["Help", "Menu", "View", "Edit", "Copy", "RenMov", "Mkdir", "Delete", "PullDn", "Quit"],
             };
             key_bar(b, &labels);
@@ -2850,7 +3586,11 @@ impl App {
         put(b, &[]);
         let far = p.remote.as_ref().and_then(|r| remote::split(&r.dir));
         if let Some((host, _)) = &far {
-            put(b, &[("SFTP server ", 0x1B), (host, 0x1E)]);
+            let space = self.safe_of(src).and_then(|n| safe::space(&n));
+            put(b, &[(if space.is_some() { "Encrypted container " } else { "SFTP server " }, 0x1B), (host, 0x1E)]);
+            if let Some((used, waste)) = space {
+                put(b, &[(&commas(used), 0x1E), (" bytes used, ", 0x1B), (&commas(waste), 0x1E), (" of deleted files", 0x1B)]);
+            }
         }
         let root = platform::root(&p.dir);
         let drive = root.to_string_lossy().trim_end_matches('\\').to_string();
@@ -2887,29 +3627,29 @@ impl App {
         let p = &self.panels[1 - i];
         let e = p.current().filter(|_| p.is_list());
         let path = e.map(|e| p.location().join(&e.os));
-        let dir = e.is_some_and(|e| e.dir);
-        let packed = p.arc.is_some();
-        let far = p.remote.is_some();
-        if path != self.peek_path || self.peek.is_none() {
-            self.peek = path.as_ref().map(|x| {
-                if dir {
-                    Err("Directory".into())
-                } else if packed {
-                    Err("In an archive: press F3 to view".into())
-                } else if far {
-                    Err("On a server: press F3 to view".into())
-                } else {
-                    Viewer::open(x).map_err(|e| e.to_string())
+        if self.peek.as_ref().is_none_or(|x| x.path != path) {
+            let source = match (&path, e) {
+                (Some(_), Some(e)) if e.name == ".." => peek::Source::Note("The directory above"),
+                (Some(_), Some(e)) if p.arc.is_some() || p.remote.is_some() => {
+                    if e.dir {
+                        peek::Source::Note("Directory")
+                    } else if let Some(a) = &p.arc {
+                        peek::Source::Inside(a.path.clone(), a.key(&e.name), e.size)
+                    } else if safe::is(&p.base()) {
+                        peek::Source::Safe(vfs::join(&p.base(), &e.os))
+                    } else {
+                        peek::Source::Far(vfs::join(&p.base(), &e.os), e.size)
+                    }
                 }
-            });
-            self.peek_path = path.clone();
+                (Some(x), _) => peek::Source::Here(x.clone()),
+                _ => peek::Source::Note(""),
+            };
+            self.peek = Some(Peek::new(path.clone(), source));
         }
         panel_box(b, a, "Quick view", i == self.active);
         let r = Rect::new(a.x + 1, a.y + 1, a.w - 2, a.h - 4);
-        match &mut self.peek {
-            Some(Ok(v)) => v.draw(b, r, 0x1B),
-            Some(Err(e)) => drop(b.text(r.x + 1, r.y + 1, r.w - 2, e, 0x1E)),
-            None => {}
+        if let Some(p) = &mut self.peek {
+            p.draw(b, r, self.cell);
         }
         if let Some(n) = path.as_ref().and_then(|p| p.file_name()) {
             b.text(r.x, a.y + a.h - 2, r.w, &cut(&n.to_string_lossy(), r.w), 0x1B);
@@ -2921,7 +3661,7 @@ impl App {
         match m {
             Modal::Dialog(d, _) => d.draw(b),
             Modal::List(l, ListAct::Help) => {
-                let hw = 74.min(w);
+                let hw = 78.min(w);
                 l.draw(b, Some(Rect::centered(hw, (h - 4).max(5), w, h - 1)));
             }
             Modal::List(l, act) => {
@@ -2932,6 +3672,7 @@ impl App {
             }
             Modal::Menu(m) => m.draw(b),
             Modal::Sync(v) => v.draw(b),
+            Modal::Window(v) => v.draw(b),
             Modal::Tree(t) => {
                 let r = Rect::centered((w - 16).clamp(30.min(w), 70), (h - 6).max(8), w, h - 1);
                 b.shadow(r);
@@ -2949,8 +3690,9 @@ impl App {
             Modal::Find(s) => {
                 let r = Rect::centered((w - 8).max(30.min(w)), (h - 6).max(8), w, h - 1);
                 s.list.title = match &s.find {
-                    Some(_) => format!("Searching... {} found", s.paths.len()),
-                    None => format!("{} files found", s.paths.len()),
+                    Some(_) => format!("Searching... {} found", s.hits.len()),
+                    None if s.unread > 0 => format!("{} files found, {} could not be read", s.hits.len(), s.unread),
+                    None => format!("{} files found", s.hits.len()),
                 };
                 s.list.draw(b, Some(r));
                 if let Some(f) = &s.find {
@@ -2958,7 +3700,13 @@ impl App {
                     b.text(r.x + 2, r.y + r.h - 1, r.w - 4, &format!(" {now} "), 0x30);
                 }
                 if self.cfg.key_bar {
-                    key_bar(b, &["", "", "View", "", "", "", "", "", "", "Quit"]);
+                    key_bar(b, &["", "", "View", "", "Panel", "", "", "", "", "Quit"]);
+                }
+            }
+            Modal::Picture(p) => p.draw(b, self.cell),
+            Modal::Music => {
+                if let Some(m) = &mut self.music {
+                    m.draw(b);
                 }
             }
             Modal::View(v) => {
@@ -2972,7 +3720,7 @@ impl App {
                         if v.wrap { "Unwrap" } else { "Wrap" },
                         "Quit",
                         if v.hex { "Text" } else { "Hex" },
-                        "",
+                        v.color_key(),
                         "",
                         "Search",
                         "Encode",
@@ -3002,60 +3750,48 @@ impl App {
                 b.text(a.x + 4, a.y + 3, a.w - 8, &cut_left(&r.path.to_string_lossy(), a.w - 8), 0x70);
                 b.text(a.x + a.w / 2 - 5, a.y + a.h - 2, 20, "Esc: stop", 0x70);
             }
-            Modal::Job(j, t) => {
+            Modal::Jobs => self.jobs.draw(b),
+            Modal::Job(k) => {
                 b.cursor = None;
-                if t.elapsed() < Duration::from_millis(200) {
+                if !k.late() {
                     return;
                 }
+                let j = &k.job;
                 let g = j.progress.lock().unwrap().clone();
-                let title = match j.kind {
-                    Kind::Copy | Kind::Extract => "Copy",
-                    Kind::Move => "Rename/Move",
-                    Kind::Delete => "Delete",
-                    Kind::Pack => "Compress",
-                    Kind::Unpack => "Decompress",
-                    Kind::Change => "Update archive",
-                    Kind::Trash => "Delete",
-                    Kind::Visit => "SFTP",
-                    Kind::Render => "View",
-                    Kind::Compare => "Compare",
-                    Kind::Sync => "Synchronize",
-                    Kind::Attrs => "Attributes",
-                    Kind::Split => "Split",
-                    Kind::Join => "Join",
-                    Kind::Sums | Kind::Verify => "Checksums",
-                };
+                let title = jobs::title(j.kind);
                 // These have no target and no bytes to show.
-                let short = matches!(j.kind, Kind::Delete | Kind::Trash | Kind::Attrs | Kind::Visit | Kind::Compare | Kind::Render);
-                let r = Rect::centered(60.min(w), if short { 7 } else { 12 }, w, h - 2);
+                let short = matches!(j.kind, Kind::Delete | Kind::Trash | Kind::Attrs | Kind::Visit | Kind::Compare | Kind::Render | Kind::Safe);
+                let r = Rect::centered(64.min(w), if short { 7 } else { 12 }, w, h - 2);
                 b.shadow(r);
                 b.fill(r, ' ', 0x70);
                 b.frame(Rect::new(r.x + 1, r.y, r.w - 2, r.h), true, 0x70);
-                b.text(r.x + (r.w - title.len() as i32 - 2) / 2, r.y, 20, &format!(" {title} "), 0x70);
+                b.text(r.x + (r.w - title.len() as i32 - 2) / 2, r.y, 24, &format!(" {title} "), 0x70);
                 let (x, iw) = (r.x + 4, r.w - 8);
                 let mut y = r.y + 2;
                 let mut put = |s: &str| {
                     b.text(x, y, iw, s, 0x70);
                     y += 1;
                 };
-                let bar = |a: u64, t: u64| {
-                    let part = if t == 0 { 0.0 } else { (a as f64 / t as f64).min(1.0) };
-                    let n = ((iw - 5) as f64 * part) as usize;
-                    format!("{}{} {:>3}%", "█".repeat(n), "░".repeat((iw - 5) as usize - n), (part * 100.0) as u32)
-                };
                 put(&cut_left(&g.from, iw));
                 if !short {
                     put("to");
                     put(&cut_left(&g.to, iw));
-                    put(&bar(g.file_done, g.file_total));
+                    put(&jobs::bar(g.file_done, g.file_total, iw));
                     put("");
-                    put(&bar(g.done + if g.file_done < g.file_total { g.file_done } else { 0 }, g.total));
+                    put(&jobs::bar(g.done + if g.file_done < g.file_total { g.file_done } else { 0 }, g.total, iw));
                 }
-                if !matches!(j.kind, Kind::Visit | Kind::Compare | Kind::Render) {
+                if j.kind == Kind::Safe {
+                    if g.total > 0 {
+                        put(&jobs::bar(g.done, g.total, iw));
+                    }
+                } else if !matches!(j.kind, Kind::Visit | Kind::Compare | Kind::Render) {
                     put(&format!("{} of {} files, {} bytes", commas(g.files), commas(g.files_total), commas(g.total)));
                 }
-                put("");
-                b.text(x + iw / 2 - 5, r.y + r.h - 2, 20, "Esc: stop", 0x70);
+                let bound = matches!(j.kind, Kind::Visit | Kind::Compare | Kind::Render) || self.viewing.is_some() || self.saving.is_some() || self.visiting.is_some();
+                let keys = if bound { "Esc stop" } else { "B background   P pause   Esc stop" };
+                let state = k.pace.text(j);
+                b.text(x, r.y + r.h - 2, iw, keys, 0x70);
+                b.text(x + iw - width(&state), r.y + r.h - 2, width(&state), &state, 0x70);
             }
         }
     }
@@ -3076,7 +3812,16 @@ fn panel_box(b: &mut Buf, a: Rect, title: &str, active: bool) {
     }
 }
 
-fn title_line(b: &mut Buf, what: &str, path: &str, right: &str) {
+/// Covers the whole screen.
+fn full(m: &Modal) -> bool {
+    match m {
+        Modal::View(_) | Modal::Edit(_) | Modal::Sync(_) | Modal::Picture(_) => true,
+        Modal::Window(v) => v.full(),
+        _ => false,
+    }
+}
+
+pub fn title_line(b: &mut Buf, what: &str, path: &str, right: &str) {
     let w = b.w;
     b.fill(Rect::new(0, 0, w, 1), ' ', 0x30);
     let rw = width(right);
@@ -3099,7 +3844,7 @@ pub fn key_bar(b: &mut Buf, labels: &[&str; 10]) {
 }
 
 /// Breaks a message into lines of at most `w` columns.
-fn wrap(s: &str, w: i32) -> Vec<String> {
+pub fn wrap(s: &str, w: i32) -> Vec<String> {
     let mut v = vec![String::new()];
     for word in s.split_whitespace() {
         let l = v.last_mut().unwrap();

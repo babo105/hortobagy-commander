@@ -1,0 +1,12 @@
+name = Swift
+files = *.swift
+comment = /* */ nested
+comment = //
+string = """ """ \ lines
+string = " " \
+directive = # first
+words = actor any as associatedtype async await break case catch class continue convenience default defer deinit do
+words = else enum extension fallthrough false fileprivate final for func get guard if import in indirect infix init
+words = inout internal is lazy let mutating nil nonisolated open operator override postfix prefix private protocol
+words = public repeat required rethrows return self Self set some static struct subscript super switch throw throws
+words = true try typealias unowned var weak where while

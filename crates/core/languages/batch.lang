@@ -1,0 +1,10 @@
+name = Batch
+files = *.bat *.cmd *.btm autoexec.bat config.sys
+case = any
+comment = rem
+comment = ::
+directive = : first
+string = " "
+words = break call cd chdir choice cls copy date defined del device devicehigh dir dos echo else endlocal erase errorlevel
+words = exist exit files buffers lastdrive for ftype goto if in do loadhigh lh md mkdir move not path pause popd prompt
+words = pushd rd ren rename rmdir set setlocal shift start time title type ver verify vol equ neq lss leq gtr geq

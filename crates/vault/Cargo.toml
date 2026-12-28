@@ -1,0 +1,28 @@
+[package]
+name = "hc-vault"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Encrypted container in one file: post-quantum, versioned, hides names, sizes and structure"
+
+[dependencies]
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "parallel", "zeroize"] }
+data-encoding = "2"
+getrandom = "0.4"
+ring = "0.17"
+subtle = "2"
+unicode-normalization = "0.1"
+x-wing = { version = "0.1.1", features = ["hazmat", "zeroize"] }
+zeroize = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Memory"] }
+
+[dev-dependencies]
+tempfile = "3"

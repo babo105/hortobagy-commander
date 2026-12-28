@@ -1,0 +1,11 @@
+name = C
+files = *.c
+directive = # first escape
+comment = /* */
+comment = //
+string = " " \
+string = ' ' \
+words = asm auto bool break case cdecl char const continue default do double else enum extern far float for goto
+words = huge if inline int interrupt long near pascal register restrict return short signed sizeof static struct
+words = switch typedef union unsigned void volatile while _Bool _Alignas _Alignof _Atomic _Generic _Noreturn
+words = _Static_assert _Thread_local _asm __asm _far _near _cdecl _pascal _interrupt

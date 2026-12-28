@@ -10,13 +10,28 @@ below, and nothing in the way. It runs on Windows and macOS, in two forms that s
 
 ## What it does
 
-- Copy, move, rename, delete, select, compare, find; quick view, tree and info panels.
+- Copy, move, rename, delete, select, compare; tree and info panels.
+- Copying goes on in the background while you work: a queue, pause and go on (Ctrl-F10).
+- Quick view (Ctrl-Q) of texts, pictures, sounds, archives and directories, also inside archives and on servers.
+- Source files in the colours of the old Borland editors, in quick view and in the viewer: 40 languages from Turbo Pascal
+  and Turbo C through COBOL, PL/I, JCL, RPG and TAL to Rust, React and Dart. [New ones](docs/languages.md) are small text
+  files.
+- Search for names and texts on all processor cores, in archives too, with regular expressions. The result opens as a
+  panel, and its files can be copied, renamed or deleted together.
+- Renaming many files by a pattern, with counters, dates and regular expressions; you see the new names first, and can
+  take it back (Shift-F2).
 - F8 deletes to the Recycle Bin or Trash, Shift-F8 for good; the Options menu turns the two around.
 - Viewer (F3) and editor (F4) for UTF-8, Windows-1250, DOS 852 and 437 and UTF-16 text; hex view.
+- Hex editor for files of any size (Shift-F3), and comparison of two files by lines or bytes (Shift-F7).
+- F3 shows pictures (svg, ico, png, jpg, gif, bmp, webp), in the window version pixel by pixel, and plays music (mp3,
+  flac, ogg, wav, m4a, aac, aiff) with a spectrum.
+- Color themes, from the classic blue to an amber monitor, and your own 16 colors.
 - Commands run in a pseudo terminal; their output stays behind the panels (Ctrl-O).
 - Archives open like directories (zip, 7z, tar, tar.gz; gz to read): copy in and out, view, edit, rename, delete.
   Changes go to a new file that replaces the old one only when it is complete.
 - Alt-F5 compresses on all processor cores, Alt-F6 decompresses. Zip and 7z can have a password (AES-256).
+- [Encrypted containers](#encrypted-containers) open like directories: one file that hides names, sizes, times and even
+  the number of the files in it.
 - SFTP servers in the panels (Ctrl-F9): copy, move, view and edit as in any directory. See [SFTP](#sftp).
 - Ctrl-F8 synchronizes two directories, by time or by content, also with a server. You see every step before it starts.
 - File attributes and time, splitting and joining, checksums (SHA-256, SHA-512, SHA-1, MD5, CRC32, BLAKE3).
@@ -36,6 +51,22 @@ ssh-agent (on Windows also Pageant), then asks for a password. It shows the fing
 accepted ones in `~/.ssh/known_hosts`, and refuses a server whose key has changed. Passwords stay in memory only.
 `ProxyJump` and `ProxyCommand` are not supported.
 
+### Encrypted containers
+
+Files, Encrypted container makes a `.hcv` file; Enter on it asks for the password and shows the files in the panel.
+The drive menu (Alt-F1, Alt-F2) opens containers in either panel, like a drive.
+
+- AES-256-GCM for everything, Argon2id (1 GiB) for the password, optionally with a key file, and a recovery key to
+  write down.
+- Others can be let in by their public key. That uses X-Wing (ML-KEM-768 with X25519), so recorded containers stay
+  closed to a future quantum computer, too.
+- Every file has its own key. Deleting destroys it: not even the password brings the file back. Copies of the container
+  made earlier still hold it.
+- Viewing and editing put nothing readable on the disk, though the system may still swap memory out. The container
+  closes when no panel shows it, and after 15 minutes without a key.
+- The format has a version and is [described](docs/vault.md); `scripts/vault-read.py` is a second, independent reader.
+  No outside expert has audited it yet.
+
 ## Install
 
 Take the archive for your system from the Releases page. If Windows SmartScreen asks, choose
@@ -51,17 +82,20 @@ Settings are in `%APPDATA%\Hortobagy Commander`, on a Mac in `~/Library/Applicat
     cargo build --release
     cargo test
 
+On Linux the headers of ALSA are needed (`libasound2-dev`).
+
 `scripts/build-mac.sh` makes universal Mac programs and an application bundle.
 
 | Directory | Content |
 |---|---|
 | `crates/core` | Panels, file operations, archives, viewer, editor, menus. Handles all keys and draws a character screen. |
+| `crates/vault` | The encrypted container, without any user interface. |
 | `crates/tui` | Shows that screen in a terminal (crossterm). |
 | `crates/gui` | Shows it in a window (winit, softbuffer). |
 | `plugins` | Example plugins with their Rust library. `scripts/build-plugins.sh` builds them. |
 
-To release: set the version in `Cargo.toml` (1.0.1) and `VERSION` in `crates/core/src/lib.rs` (1.0b), then start
-the Release workflow on the Actions page (Run workflow) or push the tag `v1.0b`. It builds the Windows and Mac programs,
+To release: set the version in `Cargo.toml` (1.0.2) and `VERSION` in `crates/core/src/lib.rs` (1.0c), then start
+the Release workflow on the Actions page (Run workflow) or push the tag `v1.0c`. It builds the Windows and Mac programs,
 signs them if [signing](docs/signing.md) is set up, and publishes them. With signing set up, only the button on `main`
 works.
 

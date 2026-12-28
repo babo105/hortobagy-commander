@@ -1,0 +1,9 @@
+name = Shell
+files = *.sh *.bash *.zsh *.ksh .bashrc .zshrc .profile .bash_profile
+scripts = sh bash zsh ksh dash ash
+letters = -
+comment = # blank
+string = " " \ lines
+string = ' ' lines
+words = alias break case cd continue declare do done echo elif else esac eval exec exit export fi for function if in
+words = local printf read readonly return select set shift source test then trap unset until while

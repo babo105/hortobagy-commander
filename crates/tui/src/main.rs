@@ -8,7 +8,7 @@ use crossterm::terminal::{self, BeginSynchronizedUpdate, EndSynchronizedUpdate, 
 use crossterm::{cursor, execute, queue, style};
 use hc_core::app::{App, Request};
 use hc_core::{NAME, VERSION};
-use hc_core::cell::{Buf, Cell, Color};
+use hc_core::cell::{Buf, Cell, Color, Palette};
 use hc_core::key::{Event, Key, Mouse, K};
 use std::io::{self, Write};
 use std::time::Duration;
@@ -126,17 +126,18 @@ impl Screen {
         Ok(s)
     }
 
-    fn color(&self, c: Color) -> style::Color {
-        let (r, g, b) = c.rgb();
+    fn color(&self, c: Color, colors: &Palette) -> style::Color {
+        let (r, g, b) = c.rgb(colors);
         if self.truecolor { style::Color::Rgb { r, g, b } } else { style::Color::AnsiValue(ansi256((r, g, b))) }
     }
 
     /// Writes only the cells that changed.
-    fn show(&mut self, b: Buf) -> io::Result<()> {
+    fn show(&mut self, mut b: Buf) -> io::Result<()> {
+        b.half_blocks();
         if self.old.as_ref() == Some(&b) {
             return Ok(());
         }
-        let old = self.old.take().filter(|o| (o.w, o.h) == (b.w, b.h));
+        let old = self.old.take().filter(|o| (o.w, o.h, o.colors) == (b.w, b.h, b.colors));
         queue!(self.out, BeginSynchronizedUpdate, cursor::Hide)?;
         let mut at = None;
         let mut colors = None;
@@ -152,7 +153,7 @@ impl Screen {
                     queue!(self.out, cursor::MoveTo(x as u16, y as u16))?;
                 }
                 if colors != Some((c.fg, c.bg)) {
-                    let (fg, bg) = (self.color(c.fg), self.color(c.bg));
+                    let (fg, bg) = (self.color(c.fg, &b.colors), self.color(c.bg, &b.colors));
                     queue!(self.out, style::SetColors(style::Colors::new(fg, bg)))?;
                     colors = Some((c.fg, c.bg));
                 }

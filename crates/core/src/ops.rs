@@ -1,6 +1,8 @@
 //! Copy, move and delete on a worker thread. The worker asks through a channel when it has to.
+use crate::brake::Brake;
 use crate::secret::Secret;
-use crate::{platform, remote, vfs};
+use crate::{platform, remote, safe, vfs};
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,9 +23,12 @@ mod extra;
 mod login;
 #[path = "sync.rs"]
 mod sync;
+#[path = "safework.rs"]
+mod safework;
 pub use extra::{joined_name, parse_size, Attrs, Hash};
-pub use archive::{base_name, list, local_name, Fail, Format, Inside, Listing};
+pub use archive::{base_name, each_file, list, local_name, Fail, Format, Inside, Listing};
 pub use login::{Arrivals, Reply};
+pub use safework::Task as SafeTask;
 pub use sync::{Row, Rows, Rules, Way};
 pub use modify::{archive_target, Change, Dest};
 
@@ -48,6 +53,8 @@ pub enum Kind {
     Verify,
     /// Connects to servers and reads directories there.
     Visit,
+    /// Opens, makes or changes an encrypted container; see `Job::safe`.
+    Safe,
     /// A plugin prepares a file for the viewer.
     Render,
     /// Compares directory trees.
@@ -98,7 +105,7 @@ pub enum Answer {
 pub struct Job {
     pub kind: Kind,
     pub progress: Arc<Mutex<Progress>>,
-    pub cancel: Arc<AtomicBool>,
+    pub cancel: Arc<Brake>,
     pub asks: Receiver<Ask>,
     pub answers: Sender<Answer>,
     /// Text to show at the end.
@@ -131,6 +138,11 @@ impl Job {
     /// Reads directories on servers for the panels.
     pub fn visit(goals: Vec<(usize, PathBuf)>, again: bool, out: Arrivals) -> Job {
         Job::spawn(Kind::Visit, false, move |w| w.visit(goals, again, &out))
+    }
+
+    /// Work on a whole encrypted container. `out` gets the directory to show in `panel`.
+    pub fn safe(t: SafeTask, panel: usize, out: Arrivals) -> Job {
+        Job::spawn(Kind::Safe, false, move |w| w.safe(t, panel, &out))
     }
 
     /// Copies or moves files of the directory `dir` to or from a server.
@@ -196,6 +208,12 @@ impl Job {
         Job::spawn(Kind::Trash, false, move |w| w.throw_away(&paths))
     }
 
+    /// Renames files in their directory, also when they swap names. Existing files are never replaced.
+    /// `done` gets the pairs that were really renamed.
+    pub fn rename(dir: PathBuf, pairs: Vec<(OsString, OsString)>, done: Renamed) -> Job {
+        Job::spawn(Kind::Move, false, move |w| w.rename_all(&dir, pairs, &done))
+    }
+
     pub fn attrs(paths: Vec<PathBuf>, a: Attrs) -> Job {
         Job::spawn(Kind::Attrs, false, move |w| {
             let mut all = true;
@@ -232,7 +250,7 @@ impl Job {
 
     fn spawn(kind: Kind, newer_only: bool, work: impl FnOnce(&mut Worker) -> Res + Send + 'static) -> Job {
         let progress = Arc::new(Mutex::new(Progress::default()));
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(Brake::default());
         let (ask_tx, asks) = channel();
         let (answers, ans_rx) = channel();
         let report = Arc::new(Mutex::new(vec![]));
@@ -242,6 +260,7 @@ impl Job {
             newer_only,
             key: None,
             mode: None,
+            left: Left::default(),
             progress: progress.clone(),
             cancel: cancel.clone(),
             ask: ask_tx,
@@ -267,11 +286,25 @@ impl Job {
     pub fn succeeded(&self) -> bool {
         self.done.load(Ordering::Relaxed)
     }
+    pub fn hold(&self, on: bool) {
+        self.cancel.hold(on);
+    }
+    pub fn held(&self) -> bool {
+        self.cancel.held()
+    }
+    /// Bytes done and all of them, as far as they are known.
+    pub fn bytes(&self) -> (u64, u64) {
+        let g = self.progress.lock().unwrap();
+        (g.done + if g.file_done < g.file_total { g.file_done } else { 0 }, g.total)
+    }
     pub fn stop(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel.stop();
         let _ = self.answers.send(Answer::Cancel);
     }
 }
+
+/// Old and new names.
+pub type Renamed = Arc<Mutex<Vec<(OsString, OsString)>>>;
 
 struct Stop;
 /// Size and time.
@@ -287,8 +320,9 @@ struct Worker {
     key: Option<pack::Key>,
     /// Rights for copied files instead of their own.
     mode: Option<u32>,
+    left: Left,
     progress: Arc<Mutex<Progress>>,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<Brake>,
     ask: Sender<Ask>,
     ans: Receiver<Answer>,
     // Standing answers after "All" (true) or "Skip all" (false).
@@ -297,6 +331,21 @@ struct Worker {
     readonly: Option<bool>,
     error: Option<bool>,
 }
+
+/// Files already moved into a container but not deleted yet at their old place: first the container
+/// must be on the disk, and doing that for each file would be slow.
+#[derive(Default)]
+struct Left {
+    /// Any path in the container.
+    to: PathBuf,
+    /// Source, and whether it is a directory.
+    list: Vec<(PathBuf, bool)>,
+    bytes: u64,
+}
+
+const LEFT_FILES: usize = 256;
+const LEFT_BYTES: u64 = 256 << 20;
+const IN_USE: &str = "This container is open in a panel. Leave it first";
 
 use vfs::exists;
 
@@ -327,7 +376,7 @@ fn real_entry(p: &Path) -> PathBuf {
 
 impl Worker {
     fn check(&self) -> Result<(), Stop> {
-        if self.cancel.load(Ordering::Relaxed) {
+        if self.cancel.stopped() {
             Err(Stop)
         } else {
             Ok(())
@@ -339,7 +388,7 @@ impl Worker {
         self.ask.send(a).map_err(|_| Stop)?;
         match self.ans.recv() {
             Ok(Answer::Cancel) | Err(_) => {
-                self.cancel.store(true, Ordering::Relaxed);
+                self.cancel.stop();
                 Err(Stop)
             }
             Ok(a) => Ok(a),
@@ -425,6 +474,33 @@ impl Worker {
                 _ => self.transfer_top(s, d)?,
             };
         }
+        Ok(self.settle()? && all)
+    }
+
+    /// The source goes away now, or together with others if the target is in a container.
+    fn leave(&mut self, src: &Path, dst: &Path, dir: bool, len: u64) -> Res {
+        if safe::is(dst) {
+            self.left.to = dst.into();
+            self.left.list.push((src.into(), dir));
+            self.left.bytes += len;
+            let full = self.left.list.len() >= LEFT_FILES || self.left.bytes >= LEFT_BYTES;
+            return if full { self.settle() } else { Ok(true) };
+        }
+        Ok(if dir { self.retry(src, |_| vfs::remove_dir(src))? } else { self.remove_file(src)? }.is_some())
+    }
+
+    fn settle(&mut self) -> Res {
+        let Left { to, list, .. } = std::mem::take(&mut self.left);
+        if list.is_empty() {
+            return Ok(true);
+        }
+        if self.retry(&to, |_| safe::flush(&to))?.is_none() {
+            return Ok(false);
+        }
+        let mut all = true;
+        for (p, dir) in list {
+            all &= if dir { self.retry(&p, |_| vfs::remove_dir(&p))? } else { self.remove_file(&p)? }.is_some();
+        }
         Ok(all)
     }
 
@@ -470,6 +546,9 @@ impl Worker {
             g.file_done = 0;
             g.file_total = if m.dir { 0 } else { m.len };
         }
+        if !m.link && (!m.dir || self.kind == Kind::Move) && safe::in_use(src) {
+            return self.refuse(src, IN_USE);
+        }
         if m.dir {
             return self.transfer_dir(src, dst, &m, free);
         }
@@ -506,7 +585,7 @@ impl Worker {
         };
         self.passed(m.len);
         if ok && self.kind == Kind::Move {
-            return Ok(self.remove_file(src)?.is_some());
+            return self.leave(src, dst, false, m.len);
         }
         Ok(ok)
     }
@@ -523,6 +602,9 @@ impl Worker {
         let Ok(dm) = vfs::lstat(dst) else { return Ok(true) };
         if dm.dir {
             return self.refuse(dst, "A directory with this name already exists");
+        }
+        if !dm.link && safe::in_use(dst) {
+            return self.refuse(dst, IN_USE);
         }
         let ok = self.replace(src, dst, (size, time), (dm.len, dm.time))?;
         if ok && dm.readonly && !dm.link {
@@ -588,7 +670,7 @@ impl Worker {
             let (prog, cancel) = (w.progress.clone(), w.cancel.clone());
             let res = vfs::copy_file(src, &tmp, w.mode, sync, &mut |n| {
                 prog.lock().unwrap().file_done = n;
-                !cancel.load(Ordering::Relaxed)
+                !cancel.stopped()
             });
             // The server can be this computer, or have two names: the new file would then replace the
             // source, and moving would delete it.
@@ -667,7 +749,7 @@ impl Worker {
             if remote::is(dst) {
                 let _ = m.mode.map(|x| vfs::set_attrs(dst, x & 0o777));
                 let _ = m.time.map(|t| vfs::set_time(dst, t));
-                return self.moved(src, all);
+                return self.moved(src, dst, all);
             }
             #[cfg(unix)]
             if let Ok(f) = std::fs::File::open(dst) {
@@ -681,13 +763,13 @@ impl Worker {
             #[cfg(not(unix))]
             let _ = m;
         }
-        self.moved(src, all)
+        self.moved(src, dst, all)
     }
 
     /// The source directory goes away when everything has left it.
-    fn moved(&mut self, src: &Path, all: bool) -> Res {
+    fn moved(&mut self, src: &Path, dst: &Path, all: bool) -> Res {
         if all && self.kind == Kind::Move {
-            return Ok(self.retry(src, |_| vfs::remove_dir(src))?.is_some());
+            return self.leave(src, dst, true, 0);
         }
         Ok(all)
     }
@@ -705,6 +787,9 @@ impl Worker {
     fn delete_as(&mut self, p: &Path, m: Meta, top: bool) -> Res {
         self.check()?;
         self.progress.lock().unwrap().from = p.to_string_lossy().into_owned();
+        if !m.link && safe::in_use(p) {
+            return self.refuse(p, IN_USE);
+        }
         if !m.dir {
             // The read-only flag of a link belongs to its target.
             if !m.link && m.readonly && !self.may_touch_readonly(p)? {
@@ -820,6 +905,8 @@ fn plan_to(dir: &Path, names: &[std::ffi::OsString], target: PathBuf, slash: boo
         .iter()
         .map(|n| {
             let src = vfs::join(dir, n);
+            // Found files are given with their paths.
+            let n = &Path::new(n).file_name().unwrap_or(n).to_os_string();
             let dst = if masked {
                 beside(mask_name(&last, &n.to_string_lossy()))
             } else if into && !same_name_only_case(&src, &target) {

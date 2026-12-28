@@ -2,8 +2,9 @@
 use crate::cell::*;
 use crate::key::{Key, K};
 use crate::platform;
+use crate::syntax::{self, Kind, Scan};
 use crate::text::Enc;
-use std::fs::File;
+use crate::vfs::{self, Source};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -13,7 +14,7 @@ const BLOCK: usize = 256 * 1024;
 
 pub struct Viewer {
     pub path: PathBuf,
-    file: File,
+    file: Source,
     len: u64,
     cache: (u64, Vec<u8>),
     top: u64,
@@ -25,9 +26,20 @@ pub struct Viewer {
     found: Option<(u64, u64)>,
     w: usize,
     h: usize,
+    /// Colours of a source file.
+    source: Option<Marks>,
+    plain: bool,
     /// Holds an unpacked file; removed after `file` is closed.
     pub temp: Option<platform::TempDir>,
 }
+
+/// The state of the colours at some lines of the file, in order; the reading goes on from there.
+struct Marks(Vec<(u64, Scan)>);
+
+/// Distance of the kept places.
+const STEP: u64 = 16 * 1024;
+/// Further away the colours start anew, so that the end of a huge file appears at once.
+const FAR: u64 = 4 << 20;
 
 struct Line {
     chars: Vec<(char, u64)>,
@@ -36,15 +48,11 @@ struct Line {
 
 impl Viewer {
     pub fn open(path: &Path) -> io::Result<Viewer> {
-        let m = std::fs::metadata(path)?;
-        if !m.is_file() {
-            return Err(io::Error::other("Not a regular file"));
-        }
-        let file = File::open(path)?;
+        let (file, len) = vfs::source(path)?;
         let mut v = Viewer {
             path: path.into(),
             file,
-            len: m.len(),
+            len,
             cache: (0, vec![]),
             top: 0,
             col: 0,
@@ -55,11 +63,16 @@ impl Viewer {
             found: None,
             w: 80,
             h: 23,
+            source: None,
+            plain: false,
             temp: None,
         };
         let len = v.len;
         let head = v.bytes(0, 65536);
-        v.enc = Enc::detect(head, head.len() as u64 == len);
+        let enc = Enc::detect(head, head.len() as u64 == len);
+        let first = String::from_utf8_lossy(&head[..head.len().min(200)]).into_owned();
+        v.enc = enc;
+        v.source = syntax::find(&path.file_name().unwrap_or_default().to_string_lossy(), &first).map(|s| Marks(vec![(0, s)]));
         Ok(v)
     }
 
@@ -71,7 +84,7 @@ impl Viewer {
             let start = off.saturating_sub(BLOCK as u64 / 4);
             let mut buf = Vec::new();
             let want = (BLOCK + n) as u64;
-            let r = self.file.seek(SeekFrom::Start(start)).and_then(|_| (&self.file).take(want).read_to_end(&mut buf));
+            let r = self.file.seek(SeekFrom::Start(start)).and_then(|_| (&mut self.file).take(want).read_to_end(&mut buf));
             if r.is_err() {
                 buf.clear();
             }
@@ -115,6 +128,72 @@ impl Viewer {
             i += n;
         }
         Line { chars, next: off + i as u64 }
+    }
+
+    /// A line of the file without the breaks of the screen: its characters, its end and if it is complete.
+    fn whole(&mut self, off: u64) -> (Vec<(char, u64)>, u64, bool) {
+        let enc = self.enc;
+        let b = self.bytes(off, MAX_LINE + 4);
+        let (mut i, mut chars) = (0, Vec::with_capacity(80));
+        while i < b.len() && i < MAX_LINE {
+            let (c, n) = enc.decode(&b[i..]);
+            if c == '\n' {
+                return (chars, off + (i + n) as u64, true);
+            }
+            if c != '\r' && c != '\u{feff}' {
+                chars.push((c, off + i as u64));
+            }
+            i += n;
+        }
+        let next = off + i as u64;
+        (chars, next, next >= self.len)
+    }
+
+    /// The places where the colour changes, from the line of `from` until `to`.
+    fn colors(&mut self, from: u64, to: u64) -> Vec<(u64, Kind)> {
+        let mut out = vec![];
+        let Some(mut marks) = self.source.take() else { return out };
+        let i = marks.0.partition_point(|m| m.0 <= from) - 1;
+        let (mut at, mut scan) = marks.0[i];
+        if from - at > FAR {
+            let fresh = marks.0[0].1;
+            // The place found is the start of a line, so it can be kept.
+            let mut t = from - FAR / 8;
+            while t < from {
+                let (_, next, end) = self.whole(t);
+                t = next;
+                if end || next == t {
+                    break;
+                }
+            }
+            (at, scan) = (t.min(from), fresh);
+            marks.0.insert(i + 1, (at, scan));
+        }
+        while at < to && at < self.len {
+            let (chars, next, end) = self.whole(at);
+            if next <= at {
+                break;
+            }
+            if next <= from {
+                out.clear();
+            }
+            scan.line(&chars, end, &mut out);
+            at = next;
+            let k = marks.0.partition_point(|m| m.0 <= at);
+            if at - marks.0[k - 1].0 >= STEP && marks.0.get(k).is_none_or(|m| m.0 - at >= STEP) {
+                marks.0.insert(k, (at, scan));
+            }
+        }
+        self.source = Some(marks);
+        out
+    }
+
+    /// Label of F5.
+    pub fn color_key(&self) -> &'static str {
+        match &self.source {
+            Some(_) if !self.hex => if self.plain { "Color" } else { "Plain" },
+            _ => "",
+        }
     }
 
     fn prev(&mut self, off: u64) -> u64 {
@@ -200,7 +279,10 @@ impl Viewer {
                 self.hex = !self.hex;
                 self.top = if self.hex { self.top / 16 * 16 } else { self.realign() };
             }
+            K::F(5) if self.source.is_some() => self.plain = !self.plain,
             K::F(8) => {
+                // Other characters, other colours.
+                self.source.iter_mut().for_each(|m| m.0.truncate(1));
                 self.enc = self.enc.next();
                 self.top = self.realign();
                 self.found = None;
@@ -270,6 +352,15 @@ impl Viewer {
         self.h = r.h.max(1) as usize;
         b.fill(r, ' ', attr);
         let mut off = self.top;
+        let mut colors = vec![];
+        if !self.hex && !self.plain && self.source.is_some() {
+            let mut end = off;
+            for _ in 0..self.h {
+                end = self.line(end).next;
+            }
+            colors = self.colors(off, end);
+        }
+        let mut mark = 0;
         for y in r.y..r.y + r.h {
             if off >= self.len {
                 break;
@@ -297,7 +388,11 @@ impl Viewer {
                 if x + w > r.w {
                     break;
                 }
-                let at = if hit(*o, self.found) { 0x30 } else { attr };
+                while colors.get(mark).is_some_and(|m| m.0 <= *o) {
+                    mark += 1;
+                }
+                let own = if mark > 0 { attr & 0xf0 | colors[mark - 1].1.color(&b.colors) } else { attr };
+                let at = if hit(*o, self.found) { 0x30 } else { own };
                 b.put(r.x + x, y, *c, at);
                 if w == 2 {
                     b.put(r.x + x + 1, y, '\0', at);
@@ -317,7 +412,8 @@ impl Viewer {
             end = if self.hex { end + 16 } else { self.line(end).next };
         }
         let pct = if self.len == 0 { 100 } else { (end.min(self.len) as u128 * 100 / self.len as u128) as u64 };
-        format!("{}  Col {}  {} bytes  {pct:>3}%", self.enc.name(), self.col, commas(self.len))
+        let lang = self.source.as_ref().filter(|_| !self.hex && !self.plain).map(|m| format!("{}  ", m.0[0].1.name()));
+        format!("{}{}  Col {}  {} bytes  {pct:>3}%", lang.unwrap_or_default(), self.enc.name(), self.col, commas(self.len))
     }
 }
 
@@ -397,5 +493,44 @@ mod tests {
             v.key(Key::plain(k));
         }
         assert!(v.status().contains("100%"));
+    }
+
+    /// The colours do not depend on the way that led to a place.
+    #[test]
+    fn source_colors() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a.pas");
+        let mut s = String::from("begin { a\n");
+        (0..400_000).for_each(|i| s += &format!("line {i} 'x\n"));
+        s += "} end; begin\n";
+        std::fs::write(&p, &s).unwrap();
+        let color = |v: &mut Viewer, b: &mut Buf, x: i32, y: i32| {
+            v.draw(b, Rect::new(0, 0, b.w, b.h), 0x1B);
+            b.get(x, y).fg
+        };
+        let mut b = Buf::new(20, 4);
+        let mut v = Viewer::open(&p).unwrap();
+        assert_eq!([(0, 0), (6, 0), (0, 1)].map(|(x, y)| color(&mut v, &mut b, x, y)), [15, 7, 7].map(Color::Idx));
+        assert!(v.status().starts_with("Pascal"));
+        for _ in 0..300 {
+            v.key(Key::plain(K::PgDn));
+            assert_eq!(color(&mut v, &mut b, 0, 0), Color::Idx(7));
+        }
+        // Less than 4 MB further: the comment is still known, also with broken lines.
+        v.top = 3 << 20;
+        v.top = v.realign();
+        assert_eq!(color(&mut v, &mut b, 0, 0), Color::Idx(7));
+        v.key(Key::plain(K::F(2)));
+        let mut small = Buf::new(4, 4);
+        color(&mut v, &mut small, 0, 0);
+        v.down();
+        assert_eq!(color(&mut v, &mut small, 0, 0), Color::Idx(7));
+        // The end appears at once, although the start of the comment is far.
+        let mut w = Viewer::open(&p).unwrap();
+        color(&mut w, &mut b, 0, 0);
+        w.key(Key::plain(K::End));
+        assert_eq!(color(&mut w, &mut b, 2, 3), Color::Idx(15));
+        w.key(Key::plain(K::F(5)));
+        assert_eq!((color(&mut w, &mut b, 2, 3), w.color_key()), (Color::Idx(11), "Color"));
     }
 }

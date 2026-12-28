@@ -5,7 +5,8 @@ mod font;
 use font::{Font, HEIGHTS};
 use hc_core::app::{App, Request};
 use hc_core::NAME;
-use hc_core::cell::Buf;
+use hc_core::cell::{Buf, PICTURE};
+use hc_core::picture::OUTSIDE;
 use hc_core::key::{Event, Key, Mouse, K};
 use std::num::NonZeroU32;
 use std::rc::Rc;
@@ -45,14 +46,32 @@ fn pack((r, g, b): (u8, u8, u8)) -> u32 {
 fn paint(b: &Buf, f: &Font, px: &mut [u32], w: usize, h: usize, cursor: bool) {
     px.fill(0);
     let (ox, oy) = offset(b, f, w, h);
+    let pics: Vec<_> = b
+        .pics
+        .iter()
+        .map(|p| (p.area, p.render(p.area.w as usize * f.w, p.area.h as usize * f.h, 1.0)))
+        .collect();
     for cy in 0..b.h as usize {
         for cx in 0..b.w as usize {
             let c = b.get(cx as i32, cy as i32);
             if c.ch == '\0' && cx > 0 {
                 continue;
             }
+            if let Some((a, pic)) = pics.iter().rfind(|p| c.ch == PICTURE && p.0.has(cx as i32, cy as i32)) {
+                let back = pack(c.bg.rgb(&b.colors));
+                let (from, row) = ((cx - a.x as usize) * f.w, a.w as usize * f.w);
+                for y in 0..f.h.min(h.saturating_sub(oy + cy * f.h)) {
+                    let (to, line) = (ox + cx * f.w, (cy - a.y as usize) * f.h + y);
+                    let n = f.w.min(w.saturating_sub(to));
+                    let part = &pic[line * row + from..][..n];
+                    for (o, v) in px[(oy + cy * f.h + y) * w + to..][..n].iter_mut().zip(part) {
+                        *o = if *v == OUTSIDE { back } else { *v };
+                    }
+                }
+                continue;
+            }
             let wide = cx + 1 < b.w as usize && b.get(cx as i32 + 1, cy as i32).ch == '\0';
-            let (fg, bg) = (pack(c.fg.rgb()), pack(c.bg.rgb()));
+            let (fg, bg) = (pack(c.fg.rgb(&b.colors)), pack(c.bg.rgb(&b.colors)));
             let g = f.glyph(c.ch);
             for y in 0..f.h {
                 let py = oy + cy * f.h + y;
@@ -71,7 +90,7 @@ fn paint(b: &Buf, f: &Font, px: &mut [u32], w: usize, h: usize, cursor: bool) {
         }
     }
     if let Some((x, y)) = b.cursor.filter(|(x, y)| cursor && *x >= 0 && *y >= 0 && *x < b.w && *y < b.h) {
-        let fg = pack(b.get(x, y).fg.rgb());
+        let fg = pack(b.get(x, y).fg.rgb(&b.colors));
         for py in f.h - (f.h / 8).max(2)..f.h {
             for p in 0..f.w {
                 let i = (oy + y as usize * f.h + py) * w + ox + x as usize * f.w + p;
@@ -118,6 +137,7 @@ impl Gui {
     fn set_font(&mut self, i: usize) {
         self.font_i = i;
         self.font = Font::new(i);
+        self.app.cell = (self.font.w as i32, self.font.h as i32);
         self.shown = None;
     }
 

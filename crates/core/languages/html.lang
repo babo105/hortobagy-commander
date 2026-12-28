@@ -1,0 +1,11 @@
+name = HTML
+files = *.html *.htm *.xhtml *.vue *.php *.php3 *.phtml *.asp *.jsp
+markup = yes
+comment = <!-- -->
+directive = <! > lines
+string = " "
+string = ' '
+inside = script JavaScript
+inside = style CSS
+inside = <?php ?> PHP code
+inside = <?= ?> PHP code

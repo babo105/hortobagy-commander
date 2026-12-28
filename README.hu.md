@@ -15,6 +15,8 @@ A két program ugyanazt a képernyőt mutatja és ugyanúgy viselkedik, mert min
     cargo build --release
     cargo test
 
+Linuxon az ALSA fejlécei is kellenek (`libasound2-dev`).
+
 Windowson az eredmény `target\release\hc.exe` és `hc-gui.exe`.
 Macen a `scripts/build-mac.sh` univerzális (Intel és Apple Silicon) programokat és `Hortobagy Commander.app` csomagot készít.
 
@@ -23,6 +25,7 @@ Macen a `scripts/build-mac.sh` univerzális (Intel és Apple Silicon) programoka
 | Könyvtár | Feladat |
 |---|---|
 | `crates/core` | Panelek, fájlműveletek, nézőke, szerkesztő, menük. Minden billentyűt kezel, és egy karaktercellás képernyőt rajzol. |
+| `crates/vault` | A titkosított tároló, kezelőfelület nélkül. |
 | `crates/tui` | A képernyő kirajzolása terminálra (crossterm). |
 | `crates/gui` | A képernyő kirajzolása ablakba (winit, softbuffer). |
 | `plugins` | Példa bővítmények és a hozzájuk való Rust könyvtár; a `scripts/build-plugins.sh` fordítja őket. |
@@ -53,6 +56,33 @@ F1 mutatja az összes billentyűt. Amit érdemes tudni:
   Az ismeretlen szerver ujjlenyomatát megmutatja, az elfogadottat a `~/.ssh/known_hosts` fájlba írja; ha egy szerver
   kulcsa megváltozott, nem csatlakozik. A jelszó csak a memóriában marad. `ProxyJump` és `ProxyCommand` nincs.
   A szerveren lévő archívumot előbb át kell másolni.
+- Titkosított tároló (`.hcv`): a Files menü Encrypted container pontja készít egyet, Enter megnyitja, és a panelben
+  könyvtárként működik. Kívülről a nevek, méretek, idők és a fájlok száma sem látszik. AES-256-GCM titkosít, a jelszót
+  Argon2id (1 GiB) védi, kérésre kulcsfájllal együtt; a kiírt helyreállító kulcsot érdemes leírni, mert nélküle és a
+  jelszó nélkül a tartalom elveszett. Más is beengedhető a nyilvános kulcsával (X-Wing: ML-KEM-768 és X25519), így egy
+  későbbi kvantumszámítógép ellen is véd. A törlés a fájl kulcsát semmisíti meg, utána a jelszóval sem hozható vissza;
+  a tároló korábbi másolataiban viszont benne marad. A nézegető és a szerkesztő semmit nem ír belőle a lemezre. A tároló
+  bezárul, ha egyik panel sem mutatja, vagy 15 percig nem nyúltak a programhoz. A formátum verziózott és
+  [le van írva](docs/vault.md) (angolul); független szakértő még nem vizsgálta.
+  A meghajtók menüjéből (Alt-F1, Alt-F2) is megnyitható, bármelyik panelre.
+- Háttérműveletek: a másolás ablakában B a háttérbe teszi a munkát, P szünetelteti; a másolás kérdésénél a Queue gomb a
+  sor végére állítja. Ctrl-F10 mutatja a listát, a jobb felső sarok pedig azt, hogy hol tartanak. Ha egy háttérben futó
+  munka kérdez, megvárja, amíg a listából Enterrel előveszed.
+- Keresés: Alt-F7. Több maszk is megadható (`*.rs;*.toml`), a szöveget minden processzormagon keresi, kérésre
+  archívumokban is, reguláris kifejezéssel is. F3 a találatnál nyitja meg a fájlt, F5 a találatokat panelbe teszi: ott
+  együtt másolhatók, átnevezhetők, törölhetők. Ctrl-PgUp a fájl könyvtárába visz, `..` elhagyja a listát.
+- Csoportos átnevezés: Shift-F2. Minta: `[N]` név, `[N2-5]` a név betűi, `[E]` kiterjesztés, `[C3]` háromjegyű számláló,
+  `[P]` könyvtár, `[Y][M][D][h][m][s]` a fájl ideje. Az új nevek előre látszanak, F8 visszavonja az utolsó átnevezést.
+- Gyorsnézet: Ctrl-Q. Szöveget, képet, zenét, archívumot és könyvtárat is mutat, archívumon belül és szerveren is.
+- Színezett forráskód a gyorsnézetben és az F3 nézőben, a régi Borland szerkesztők színeivel: 40 nyelv a Turbo Pascaltól és
+  a Turbo C-től a COBOL-on, PL/I-on, JCL-en, RPG-n és TAL-on át a Rustig, a Reactig és a Dartig. F5 kapcsolja ki és be.
+  [Új nyelvet](docs/languages.md) egy kis szövegfájl ad hozzá.
+- Képek (svg, ico, png, jpg, gif, bmp, webp): F3. PgDn és PgUp lapoz, + és - nagyít, F2 valódi méret, F5 forgat, F6 az
+  ikon másik mérete. Az ablakos változat képpontra pontosan rajzol, a terminálos fél karakterekkel.
+- Zene (mp3, flac, ogg, wav, m4a, aac, aiff): F3. Szóköz szünet, F6 becsukja az ablakot, és a zene tovább szól.
+- Hexa szerkesztő: Shift-F3, bármekkora fájlhoz; a fájl hossza nem változik. Fájlok összehasonlítása soronként vagy
+  bájtonként: Shift-F7, két kijelölt fájlra vagy a két panel azonos nevű fájljaira.
+- Színek: Options menü, Colors. 11 kész téma és 16 saját szín.
 - Szinkronizálás: Ctrl-F8 összeveti a két panel könyvtárát (idő vagy tartalom szerint, szerverrel is), és minden fájlnál
   megmutatja az irányt. A nyilakkal lehet változtatni, a szóköz kihagy, Enter indít.
 - Files menü: attribútumok és idő. Commands menü: darabolás, egyesítés, ellenőrzőösszegek készítése és ellenőrzése
@@ -75,8 +105,8 @@ A `crates/gui/assets` bitképei a Terminus Font 4.x félkövér változatából 
 
 ## Kiadás
 
-A verziószám két helyen van: a `Cargo.toml` fájlban (1.0.1) és a `crates/core/src/lib.rs` `VERSION` sorában (1.0b).
-Kiadni az Actions oldalon a Release munkafolyamat Run workflow gombjával lehet, vagy a `v1.0b` címke feltöltésével.
+A verziószám két helyen van: a `Cargo.toml` fájlban (1.0.2) és a `crates/core/src/lib.rs` `VERSION` sorában (1.0c).
+Kiadni az Actions oldalon a Release munkafolyamat Run workflow gombjával lehet, vagy a `v1.0c` címke feltöltésével.
 A GitHub ekkor lefordítja a Windows és a Mac változatot, aláírja őket, ha az [aláírás](docs/signing.md) be van állítva,
 és kiadást készít belőlük. Beállított aláírásnál csak a `main` ágon indított gomb működik, a címke nem.
 

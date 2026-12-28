@@ -1,0 +1,6 @@
+name = TypeScript
+like = JavaScript
+files = *.ts *.tsx *.mts *.cts
+scripts = deno tsx bun
+words = abstract any asserts bigint boolean declare enum implements infer interface is keyof namespace never number
+words = object override private protected public readonly satisfies string symbol type unique unknown

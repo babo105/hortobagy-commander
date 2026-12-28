@@ -1,6 +1,8 @@
 //! Settings, the user menu (hc.mnu) and the extension file (hc.ext).
+use crate::cell::{Palette, VGA};
 use crate::panel::{Mode, Sort};
 use crate::platform;
+use crate::theme;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -22,6 +24,11 @@ pub struct Config {
     /// Servers used lately, the last one first.
     pub hosts: Vec<String>,
     pub active: usize,
+    /// Of the music, from 0 to 100.
+    pub volume: u32,
+    pub theme: String,
+    /// The user's own colours, kept while another theme is in use.
+    pub colors: Palette,
 }
 
 const MODES: [(&str, Mode); 5] = [
@@ -65,6 +72,9 @@ impl Config {
             dir: [dir("left_dir"), dir("right_dir")],
             hosts: text("servers").split_whitespace().map(String::from).collect(),
             active: (m.get("active") == Some(&"right")) as usize,
+            volume: text("volume").parse().unwrap_or(80).min(100),
+            theme: text("theme"),
+            colors: theme::parse(&text("colors")).unwrap_or(VGA),
         }
     }
     fn format(&self) -> String {
@@ -73,7 +83,7 @@ impl Config {
         format!(
             "show_hidden={}\nalign_extensions={}\nkey_bar={}\nclock={}\nins_moves_down={}\nauto_save={}\ndelete_to_trash={}\n\
              editor={}\nviewer={}\nleft_mode={}\nright_mode={}\nleft_sort={}\nright_sort={}\n\
-             left_dir={}\nright_dir={}\nservers={}\nactive={}\n",
+             left_dir={}\nright_dir={}\nservers={}\nactive={}\nvolume={}\ntheme={}\ncolors={}\n",
             b(self.hidden),
             b(self.align_ext),
             b(self.key_bar),
@@ -91,6 +101,9 @@ impl Config {
             d(1),
             self.hosts.join(" "),
             if self.active == 1 { "right" } else { "left" },
+            self.volume,
+            self.theme,
+            theme::format(&self.colors),
         )
     }
     pub fn save(&self) -> std::io::Result<()> {
@@ -147,8 +160,9 @@ pub fn parse_ext(s: &str, name: &str) -> Option<String> {
 /// Expands the macros of the original menu file: `!.!` file name, `!` name without extension,
 /// `!:` drive, `!\` directory, `!@` list file of the selected files, `!!` a plain `!`.
 pub fn macros(cmd: &str, name: &str, dir: &Path, list: &mut dyn FnMut() -> std::io::Result<PathBuf>) -> std::io::Result<String> {
+    let at = name.rfind(std::path::is_separator).map_or(0, |i| i + 1);
     let base = match name.rfind('.') {
-        Some(i) if i > 0 => &name[..i],
+        Some(i) if i > at => &name[..i],
         _ => name,
     };
     let d = dir.to_string_lossy();

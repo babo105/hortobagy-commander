@@ -1,0 +1,12 @@
+name = JCL
+files = *.jcl *.prc *.jcs
+case = any
+letters = # @ $
+margins = 0 72
+comment = //* @1
+comment = /* @1
+directive = // @1 word
+string = ' '
+words = job exec dd proc pend set include jclib jcllib if then else endif output cntl endcntl command xmit pgm parm cond
+words = region time class msgclass msglevel notify dsn dsname disp unit space dcb sysout vol volume recfm lrecl blksize
+words = dsorg label dummy new old shr mod keep pass catlg uncatlg delete cyl trk rlse data dlm lib order typrun restart

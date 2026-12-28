@@ -1,4 +1,5 @@
 //! Character cell screen: everything the program shows is drawn into a [`Buf`].
+use crate::picture::{Pic, OUTSIDE};
 use unicode_normalization::UnicodeNormalization;
 use unicode_width::UnicodeWidthChar;
 
@@ -9,8 +10,13 @@ pub enum Color {
     Rgb(u8, u8, u8),
 }
 
+pub type Palette = [(u8, u8, u8); 16];
+
+/// In a cell that belongs to a picture; see `Buf::pics`. Not a character of any text.
+pub const PICTURE: char = '\u{fdd0}';
+
 /// The 16 colours of the VGA text mode palette.
-pub const VGA: [(u8, u8, u8); 16] = [
+pub const VGA: Palette = [
     (0, 0, 0),
     (0, 0, 170),
     (0, 170, 0),
@@ -30,9 +36,9 @@ pub const VGA: [(u8, u8, u8); 16] = [
 ];
 
 impl Color {
-    pub fn rgb(self) -> (u8, u8, u8) {
+    pub fn rgb(self, colors: &Palette) -> (u8, u8, u8) {
         match self {
-            Color::Idx(i) => VGA[(i & 15) as usize],
+            Color::Idx(i) => colors[(i & 15) as usize],
             Color::Rgb(r, g, b) => (r, g, b),
         }
     }
@@ -79,12 +85,14 @@ pub struct Buf {
     pub h: i32,
     pub cells: Vec<Cell>,
     pub cursor: Option<(i32, i32)>,
+    pub colors: Palette,
+    pub pics: Vec<Pic>,
 }
 
 impl Buf {
     pub fn new(w: i32, h: i32) -> Buf {
         let (w, h) = (w.max(1), h.max(1));
-        Buf { w, h, cells: vec![Cell::new(' ', 7); (w * h) as usize], cursor: None }
+        Buf { w, h, cells: vec![Cell::new(' ', 7); (w * h) as usize], cursor: None, colors: VGA, pics: vec![] }
     }
     pub fn get(&self, x: i32, y: i32) -> Cell {
         self.cells[(y * self.w + x) as usize]
@@ -92,6 +100,24 @@ impl Buf {
     pub fn set(&mut self, x: i32, y: i32, c: Cell) {
         if x >= 0 && y >= 0 && x < self.w && y < self.h {
             self.cells[(y * self.w + x) as usize] = c;
+        }
+    }
+    /// Draws the pictures with characters, for terminals: each cell holds two pixels, one above the other.
+    pub fn half_blocks(&mut self) {
+        for p in std::mem::take(&mut self.pics) {
+            let (w, h) = (p.area.w as usize, p.area.h as usize);
+            // A cell counts as 8 x 16 pixels (`App::cell`).
+            let px = p.render(w, 2 * h, 0.125);
+            for y in 0..h {
+                for x in 0..w {
+                    let (cx, cy) = (p.area.x + x as i32, p.area.y + y as i32);
+                    if cx < self.w && cy < self.h && self.get(cx, cy).ch == PICTURE {
+                        let back = self.get(cx, cy).bg;
+                        let c = |v: u32| if v == OUTSIDE { back } else { Color::Rgb((v >> 16) as u8, (v >> 8) as u8, v as u8) };
+                        self.set(cx, cy, Cell { ch: '▀', fg: c(px[2 * y * w + x]), bg: c(px[(2 * y + 1) * w + x]) });
+                    }
+                }
+            }
         }
     }
     pub fn put(&mut self, x: i32, y: i32, ch: char, attr: u8) {

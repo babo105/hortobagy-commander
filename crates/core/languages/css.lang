@@ -1,0 +1,10 @@
+name = CSS
+files = *.css *.scss *.less
+case = any
+letters = -
+keys = :
+numbers = #
+comment = /* */
+string = " " \
+string = ' ' \
+words = @media @import @font-face @keyframes @supports @layer @page

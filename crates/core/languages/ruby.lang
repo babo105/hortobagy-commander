@@ -1,0 +1,9 @@
+name = Ruby
+files = *.rb rakefile gemfile
+scripts = ruby
+comment = =begin =end
+comment = #
+string = " " \ lines
+string = ' ' \ lines
+words = alias and begin BEGIN break case class def defined do else elsif end END ensure false for if in module next
+words = nil not or redo rescue retry return self super then true undef unless until when while yield require

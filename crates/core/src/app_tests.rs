@@ -54,8 +54,7 @@ impl T {
     }
     /// Moves the cursor to a name.
     fn goto(&mut self, n: &str) -> &mut T {
-        self.a.cur().goto(&n.into());
-        assert_eq!(self.on(), n);
+        assert!(self.a.cur().goto(&n.into()), "{n}");
         self
     }
     fn on(&self) -> String {
@@ -156,6 +155,13 @@ fn speed_search() {
 }
 
 #[test]
+fn help_fits_its_window() {
+    for l in include_str!("help.txt").lines() {
+        assert!(l.chars().count() <= 74, "{l}");
+    }
+}
+
+#[test]
 fn every_modal_draws_at_any_size() {
     let keys: Vec<Vec<Key>> = vec![
         vec![],
@@ -174,6 +180,11 @@ fn every_modal_draws_at_any_size() {
         vec![Key::ctrl(K::Char('q')), Key::plain(K::End)],
         vec![Key::ctrl(K::Char('o'))],
         vec![Key::alt(K::Char('a'))],
+        vec![Key::plain(K::End), Key::shift(K::F(3))],
+        vec![Key::plain(K::End), Key::shift(K::F(2))],
+        vec![Key::ctrl(K::F(10))],
+        vec![Key::plain(K::End), Key::plain(K::Ins), Key::plain(K::Up), Key::plain(K::Up), Key::plain(K::Ins), Key::shift(K::F(7))],
+        vec![Key::plain(K::F(9)), Key::plain(K::Right), Key::plain(K::Right), Key::plain(K::Right), Key::plain(K::Char('o'))],
     ];
     for ks in keys {
         let mut t = start();
@@ -305,7 +316,7 @@ fn with_archive(name: &str) -> T {
     fs::write(l.join("docs/mély/ű.txt"), "mélyen").unwrap();
     fs::write(l.join("docs/olvass.txt"), "olvass el").unwrap();
     let items = ["docs", "alma.txt", "beta.rs"].map(|n| (l.join(n), l.join(name))).to_vec();
-    t.a.modals.push(Modal::Job(Job::start(Kind::Pack, items, false), Instant::now()));
+    t.a.modals.push(Modal::Job(Work::new(Job::start(Kind::Pack, items, false))));
     t.settle();
     fs::remove_dir_all(l.join("docs")).unwrap();
     assert!(t.a.panels[0].goto(&name.into()));
@@ -910,4 +921,506 @@ fn plugins_open_and_show() {
     }
     t.a.exec(Cmd::Plugins);
     assert!(t.screen().contains("Toy (toy.wasm)") && t.screen().contains("does not answer"), "{}", t.screen());
+}
+
+/// A PNG of one red pixel.
+fn dot() -> Vec<u8> {
+    let mut b = std::io::Cursor::new(vec![]);
+    image::RgbImage::from_pixel(1, 1, image::Rgb([255, 0, 0])).write_to(&mut b, image::ImageFormat::Png).unwrap();
+    b.into_inner()
+}
+
+#[test]
+fn pictures_and_music() {
+    let mut t = start();
+    for n in ["a.png", "b.png", "c.png"] {
+        fs::write(t.d.path().join("l").join(n), dot()).unwrap();
+    }
+    fs::write(t.d.path().join("l/x.mp3"), "nothing").unwrap();
+    t.a.reload_all();
+    t.goto("a.png").k(K::F(3));
+    let b = t.a.draw(80, 25);
+    assert_eq!(b.pics.len(), 1);
+    assert!(b.row(0).contains("PNG  1 x 1  100%"), "{}", b.row(0));
+    assert_eq!(b.get(40, 12).ch, PICTURE);
+    for (w, h) in [(30, 9), (7, 3), (1, 1)] {
+        t.a.draw(w, h).half_blocks();
+    }
+    // Help lies above the picture.
+    t.k(K::F(1));
+    assert_ne!(t.a.draw(80, 25).get(40, 12).ch, PICTURE);
+    t.k(K::Esc).k(K::Right).k(K::Char(' ')).k(K::Char(' '));
+    assert!(t.screen().contains("c.png"));
+    t.k(K::Esc);
+    assert_eq!(t.on(), "c.png");
+    t.key(Key::alt(K::F(3)));
+    assert!(t.screen().contains("PNG") && t.a.draw(80, 25).pics.is_empty());
+    t.k(K::Esc).key(Key::ctrl(K::Char('q')));
+    t.goto("a.png");
+    t.a.draw(80, 25);
+    t.settle();
+    assert_eq!(t.a.draw(80, 25).pics.len(), 1);
+    t.goto("x.mp3").k(K::F(3));
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(t.screen().contains("Music"));
+    for (w, h) in [(30, 9), (7, 3), (1, 1)] {
+        t.a.draw(w, h);
+    }
+    t.k(K::Esc);
+    assert!(t.a.music.is_none() && t.a.modals.is_empty());
+}
+
+#[test]
+fn quick_view_of_everything() {
+    let mut t = start();
+    fs::write(t.d.path().join("l/docs/hat.txt"), "123456").unwrap();
+    fs::write(t.d.path().join("l/x.box"), "QW").unwrap();
+    fs::write(t.d.path().join("l/a.show"), "abc").unwrap();
+    fs::write(t.d.path().join("l/docs/a.png"), dot()).unwrap();
+    t.a.reload_all();
+    t.goto("docs").key(Key::alt(K::F(5))).k(K::Home);
+    for _ in 0..300 { t.k(K::Del); }
+    t.typed("a.zip").k(K::Enter);
+    t.key(Key::ctrl(K::Char('q')));
+    let mut look = |n: &str| {
+        t.goto(n).screen();
+        std::thread::sleep(Duration::from_millis(120));
+        t.settle();
+        t.screen()
+    };
+    let s = look("docs");
+    assert!(s.contains("2 files") && s.contains("hat.txt"), "{s}");
+    assert!(look("a.show").contains("aabbcc"));
+    let s = look("a.zip");
+    assert!(s.contains("Archive") && s.contains("docs/hat.txt"), "{s}");
+    assert!(look("..").contains("The directory above"));
+    t.goto("a.zip").k(K::Enter).goto("docs").k(K::Enter);
+    let mut look = |n: &str| {
+        t.goto(n).screen();
+        std::thread::sleep(Duration::from_millis(120));
+        t.settle();
+        (t.screen(), t.a.draw(80, 25).pics.len())
+    };
+    assert!(look("hat.txt").0.contains("123456"));
+    let (s, n) = look("a.png");
+    assert_eq!(n, 1, "{s}");
+}
+
+#[test]
+fn jobs_in_the_background() {
+    let mut t = start();
+    let r = t.d.path().join("r");
+    fs::write(r.join("alma.txt"), "old").unwrap();
+    // The first one asks, so the second has to wait.
+    t.goto("alma.txt").k(K::F(5)).k(K::Tab).k(K::Tab).k(K::Tab).k(K::Enter);
+    t.goto("beta.rs").k(K::F(5)).k(K::Tab).k(K::Tab).k(K::Tab).k(K::Enter);
+    t.a.tick();
+    let s = t.screen();
+    assert!(t.a.modals.is_empty() && s.contains("2 jobs asks"), "{s}");
+    assert!(!r.join("beta.rs").exists());
+    // Work goes on meanwhile.
+    t.k(K::F(7)).typed("uj").k(K::Enter);
+    assert!(t.d.path().join("l/uj").is_dir());
+    t.key(Key::ctrl(K::F(10)));
+    let s = t.screen();
+    assert!(s.contains("Asks: press Enter") && s.contains("Waits for the one before"), "{s}");
+    // The window of the job with its question.
+    t.k(K::Enter);
+    assert!(t.screen().contains("Overwrite"));
+    t.k(K::Char('o'));
+    assert_eq!(fs::read(r.join("alma.txt")).unwrap(), fs::read(t.d.path().join("l/alma.txt")).unwrap());
+    t.a.tick();
+    t.settle();
+    assert!(r.join("beta.rs").is_file() && t.a.jobs.list.is_empty());
+    t.a.tick();
+    assert!(t.screen().contains("beta"));
+}
+
+#[test]
+fn a_waiting_job_can_be_stopped() {
+    let mut t = start();
+    let r = t.d.path().join("r");
+    fs::write(r.join("alma.txt"), "old").unwrap();
+    t.goto("alma.txt").k(K::F(5)).k(K::Tab).k(K::Tab).k(K::Tab).k(K::Enter);
+    t.goto("beta.rs").k(K::F(5)).k(K::Tab).k(K::Tab).k(K::Tab).k(K::Enter);
+    t.key(Key::ctrl(K::F(10))).k(K::Down).k(K::Del);
+    while t.a.jobs.list.len() > 1 { t.a.tick(); }
+    t.k(K::Del);
+    while !t.a.jobs.list.is_empty() { t.a.tick(); }
+    assert!(!r.join("beta.rs").exists() && fs::read(r.join("alma.txt")).unwrap() == b"old");
+    assert!(t.screen().contains("Nothing is running"));
+    t.k(K::Esc);
+    assert!(t.a.modals.is_empty());
+}
+
+#[test]
+fn renames_many_files() {
+    let mut t = start();
+    let l = t.d.path().join("l");
+    for (n, s) in [("1.t", "one"), ("2.t", "two"), ("3.t", "three")] {
+        fs::write(l.join(n), s).unwrap();
+    }
+    t.a.reload_all();
+    let read = |n: &str| fs::read_to_string(l.join(n)).unwrap_or_default();
+    for n in ["1.t", "2.t", "3.t"] {
+        t.goto(n).k(K::Ins);
+    }
+    // 1 -> 2, 2 -> 3, 3 -> 4: each takes the name of the next one.
+    t.key(Key::shift(K::F(2))).key(Key::ctrl(K::Char('y'))).typed("[C]");
+    for _ in 0..4 { t.k(K::Tab); }
+    t.key(Key::ctrl(K::Char('y'))).typed("2");
+    let s = t.screen();
+    assert!(s.contains("3 files") && s.contains("4.t"), "{s}");
+    t.k(K::Enter);
+    assert!(t.a.modals.is_empty());
+    assert_eq!((read("1.t"), read("2.t"), read("3.t"), read("4.t")), ("".into(), "one".into(), "two".into(), "three".into()));
+    // And back.
+    t.goto("2.t").key(Key::shift(K::F(2))).k(K::F(8));
+    assert_eq!((read("1.t"), read("2.t"), read("3.t"), read("4.t")), ("one".into(), "two".into(), "three".into(), "".into()));
+    // A name in use is refused.
+    t.goto("1.t").key(Key::shift(K::F(2))).key(Key::ctrl(K::Char('y'))).typed("2");
+    assert!(t.screen().contains("Exists: 2.t"));
+    t.k(K::Enter);
+    assert!(t.screen().contains("cannot be used"));
+    t.k(K::Esc).k(K::Esc);
+    // A cycle, as the job itself sees it.
+    let p = |a: &str, b: &str| (OsString::from(a), OsString::from(b));
+    let done = ops::Renamed::default();
+    t.a.push_job(Job::rename(l.clone(), vec![p("1.t", "2.t"), p("2.t", "1.t"), p("3.t", "3.T")], done.clone()));
+    t.settle();
+    assert_eq!((read("1.t"), read("2.t"), read("3.T")), ("two".into(), "one".into(), "three".into()));
+    assert_eq!(done.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn searches_into_a_panel() {
+    let mut t = start();
+    let l = t.d.path().join("l");
+    fs::write(l.join("docs/a.md"), "egy\nkulcs itt\n").unwrap();
+    fs::write(l.join("src/b.md"), "KULCS").unwrap();
+    t.a.reload_all();
+    t.goto("docs").key(Key::alt(K::F(5))).k(K::Home);
+    for _ in 0..300 { t.k(K::Del); }
+    t.typed("a.zip").k(K::Enter);
+    let find = |t: &mut T, inside: bool| {
+        t.key(Key::alt(K::F(7))).key(Key::ctrl(K::Char('y'))).typed("*.md").k(K::Tab).key(Key::ctrl(K::Char('y'))).typed("kulcs");
+        if inside {
+            for _ in 0..5 { t.k(K::Tab); }
+            t.k(K::Char(' '));
+        }
+        t.k(K::Enter);
+    };
+    find(&mut t, true);
+    let s = t.screen();
+    assert!(s.contains("3 files found") && s.contains("a.md:2: kulcs itt"), "{s}");
+    // F3 shows the text itself, also from an archive.
+    t.k(K::Home).k(K::F(3));
+    assert!(matches!(t.a.modals.last(), Some(Modal::View(_))));
+    assert!(t.screen().contains("kulcs itt"));
+    t.k(K::Esc).k(K::Enter);
+    let on = t.a.panels[0].location();
+    assert!(on.ends_with("a.zip/docs") || on.ends_with("docs"), "{on:?}");
+    assert_eq!(t.on(), "a.md");
+    t.a.chdir(&l);
+    // As a panel: copying and deleting work from several directories at once.
+    find(&mut t, false);
+    t.k(K::F(5));
+    let s = t.screen();
+    assert!(s.contains("Found: *.md kulcs") && t.a.panels[0].all.len() == 4, "{s}");
+    t.goto(&["docs", "a.md"].join(std::path::MAIN_SEPARATOR_STR)).k(K::Ins);
+    t.goto(&["src", "b.md"].join(std::path::MAIN_SEPARATOR_STR)).k(K::Ins);
+    t.k(K::F(5)).k(K::Enter);
+    let r = t.d.path().join("r");
+    assert!(r.join("a.md").is_file() && r.join("b.md").is_file());
+    // The cursor is on the last file: its directory.
+    t.goto(&["src", "b.md"].join(std::path::MAIN_SEPARATOR_STR)).key(Key::ctrl(K::PgUp));
+    assert_eq!((t.on(), t.a.panels[0].dir.clone()), ("b.md".into(), l.join("src")));
+    // `..` leaves the list.
+    t.a.chdir(&l);
+    find(&mut t, false);
+    t.k(K::F(5)).k(K::Home).k(K::Enter);
+    assert!(t.a.panels[0].found.is_none() && t.a.panels[0].dir == l);
+}
+
+#[test]
+fn hex_editor_and_comparison() {
+    let mut t = start();
+    let (l, r) = (t.d.path().join("l"), t.d.path().join("r"));
+    fs::write(l.join("beta.rs"), "abc\nd").unwrap();
+    fs::write(r.join("beta.rs"), "abc\nx").unwrap();
+    t.a.reload_all();
+    t.goto("beta.rs").key(Key::shift(K::F(7)));
+    let s = t.screen();
+    assert!(s.contains("1 differences") && s.contains("2 d"), "{s}");
+    t.k(K::Esc).key(Key::shift(K::F(3))).typed("78");
+    let s = t.screen();
+    assert!(s.contains("Hex edit") && s.contains("0000000000: 78 62 63 0A"), "{s}");
+    // Closing asks first; "Save" closes the window, too.
+    t.k(K::Esc);
+    assert!(t.screen().contains("Continue editing"));
+    t.k(K::Enter);
+    assert!(t.a.modals.is_empty());
+    assert_eq!(fs::read(l.join("beta.rs")).unwrap(), b"xbc\nd");
+    t.key(Key::shift(K::F(3))).k(K::F(5)).typed("4").k(K::Enter).k(K::F(7)).typed("62").k(K::Enter);
+    assert!(t.screen().contains("not found"));
+    t.k(K::Enter).k(K::Esc);
+    fs::copy(l.join("beta.rs"), r.join("beta.rs")).unwrap();
+    t.key(Key::shift(K::F(7)));
+    assert!(t.screen().contains("are the same"));
+    t.k(K::Enter);
+    assert!(t.a.modals.is_empty());
+}
+
+/// A new container `name` on the left, with its recovery key.
+fn in_safe(name: &str) -> (T, String) {
+    let mut t = start();
+    t.a.exec(Cmd::Safe);
+    t.k(K::Enter);
+    t.typed(name).k(K::Enter);
+    assert!(t.screen().contains("The same again"), "{}", t.screen());
+    t.typed("titok").k(K::Tab).typed("titkos").k(K::Enter);
+    assert!(t.screen().contains("were not the same"), "{}", t.screen());
+    t.typed("titok").k(K::Tab).typed("titok").k(K::Enter);
+    let s = t.screen();
+    let key = s.lines().find(|l| l.matches('-').count() == 7 || l.matches(' ').count() > 7 && l.contains("-")).unwrap_or(&s).to_string();
+    assert!(s.contains("recovery key opens"), "{s}");
+    t.k(K::Enter);
+    (t, key)
+}
+
+fn bytes_in(p: &Path, what: &[u8]) -> bool {
+    fs::read(p).unwrap().windows(what.len()).any(|w| w == what)
+}
+
+#[test]
+fn works_in_a_container() {
+    let (mut t, _) = in_safe("széf");
+    let names = |t: &T, i: usize| t.a.panels[i].all.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+    let file = t.d.path().join("l/széf.hcv");
+    assert!(t.a.base().to_str().unwrap().starts_with("hcv://"), "{}", t.screen());
+    assert!(t.a.cfg.hosts.iter().all(|h| !h.contains("széf")));
+    assert_eq!(names(&t, 0), [".."]);
+
+    // Moved in: gone from the disk, and neither its name nor its content is readable.
+    fs::create_dir_all(t.d.path().join("r/iratok/mély")).unwrap();
+    fs::write(t.d.path().join("r/iratok/mély/szerződés.txt"), "nagyon titkos szöveg").unwrap();
+    t.k(K::Tab).key(Key::ctrl(K::Char('r'))).goto("iratok").k(K::F(6)).k(K::Enter);
+    assert!(!t.has("r/iratok"), "{}", t.screen());
+    assert_eq!(names(&t, 0), ["..", "iratok"]);
+
+    // Viewed and edited in place.
+    t.k(K::Tab).goto("iratok").k(K::Enter).goto("mély").k(K::Enter).goto("szerződés.txt").k(K::F(3));
+    assert!(t.screen().contains("nagyon titkos szöveg"), "{}", t.screen());
+    assert!(matches!(t.a.modals.last(), Some(Modal::View(v)) if v.temp.is_none()));
+    t.k(K::Esc).k(K::F(4)).typed("Ez ").k(K::F(2)).k(K::F(10));
+    assert!(t.a.modals.is_empty() && t.a.editing.is_none(), "{}", t.screen());
+    assert_eq!(t.on(), "szerződés.txt");
+    t.a.exec(Cmd::PanelMode(1, Mode::Quick));
+    assert!(t.screen().contains("Ez nagyon titkos"), "{}", t.screen());
+    t.a.exec(Cmd::PanelMode(1, Mode::Quick));
+    // Rename, new directory, new file, attributes of the program stay away from the disk.
+    t.key(Key::shift(K::F(6))).typed("uj.txt").k(K::Enter);
+    assert_eq!(t.on(), "uj.txt", "{}", t.screen());
+    t.k(K::F(7)).typed("mappa").k(K::Enter);
+    assert_eq!(names(&t, 0), ["..", "mappa", "uj.txt"]);
+    // Out again.
+    t.goto("uj.txt").k(K::F(5)).k(K::Enter);
+    assert_eq!(fs::read_to_string(t.d.path().join("r/uj.txt")).unwrap(), "Ez nagyon titkos szöveg", "{}", t.screen());
+    t.k(K::F(8));
+    assert!(t.screen().contains("not even the password"), "{}", t.screen());
+    t.k(K::Enter);
+    assert_eq!(names(&t, 0), ["..", "mappa"]);
+
+    // The open container cannot get into itself or be deleted.
+    t.k(K::Tab);
+    let dir = t.d.path().join("l");
+    t.a.chdir(&dir);
+    t.goto("széf.hcv").k(K::F(5)).k(K::Enter);
+    assert!(t.screen().contains("open in a panel"), "{}", t.screen());
+    t.k(K::Esc).key(Key::shift(K::F(8))).k(K::Enter);
+    assert!(t.screen().contains("open in a panel") && file.exists(), "{}", t.screen());
+    t.k(K::Esc);
+    // Things that would need the disk are refused.
+    t.k(K::Tab);
+    t.a.exec(Cmd::Find);
+    assert!(t.screen().contains("does not work"), "{}", t.screen());
+    t.k(K::Enter);
+
+    // Above the root is the file of the container, and the container closes.
+    t.typed("cd /").k(K::Enter).k(K::Home).k(K::Enter);
+    assert_eq!(t.on(), "széf.hcv", "{}", t.screen());
+    t.a.tick();
+    assert!(t.a.safes.is_empty() && safe::at_file(&file).is_none());
+    // Read only now, because Windows locks it while it is open. Deleted files are still in it, encrypted.
+    assert!(!bytes_in(&file, "titkos".as_bytes()) && !bytes_in(&file, "szerz".as_bytes()));
+
+    // Again with the password; first with a wrong one.
+    t.k(K::Enter).typed("rossz").k(K::Enter);
+    assert!(t.screen().contains("does not open it"), "{}", t.screen());
+    t.typed("titok").k(K::Enter);
+    assert_eq!(names(&t, 0), ["..", "iratok"], "{}", t.screen());
+    // Nobody is there for a long time.
+    t.a.last_event = Instant::now() - IDLE - Duration::from_secs(1);
+    t.a.tick();
+    assert!(t.a.safes.is_empty() && !t.a.on_server(), "{}", t.screen());
+    t.k(K::Enter);
+    // Stopping at the password leaves everything as it was.
+    t.k(K::Enter).k(K::Esc);
+    assert!(t.a.modals.is_empty() && !t.a.on_server(), "{}", t.screen());
+}
+
+#[test]
+fn keys_of_a_container() {
+    let (mut t, key) = in_safe("kulcsos");
+    let key: String = key.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    let pick = |t: &mut T, n: usize| {
+        t.a.exec(Cmd::Safe);
+        for _ in 0..n {
+            t.k(K::Down);
+        }
+        t.k(K::Enter);
+    };
+    // Another password, then the first is removed.
+    pick(&mut t, 1);
+    t.typed("másik").k(K::Tab).typed("másik").k(K::Enter);
+    pick(&mut t, 0);
+    assert!(t.screen().contains("Recovery key (recovery key)"), "{}", t.screen());
+    t.k(K::Enter).typed("y");
+    assert!(t.a.modals.is_empty(), "{}", t.screen());
+    // The own key, which then opens the container.
+    let mine = platform::config_dir().join("my.hck");
+    let _ = fs::remove_file(&mine);
+    pick(&mut t, 8);
+    t.typed("enyém").k(K::Tab).typed("enyém").k(K::Enter).typed("Teszt Elek").k(K::Enter);
+    assert!(t.screen().contains("Your public key: Teszt Elek.hcvpub"), "{}", t.screen());
+    t.k(K::Enter);
+    fs::rename(t.d.path().join("l/Teszt Elek.hcvpub"), t.d.path().join("r/te.hcvpub")).unwrap();
+    pick(&mut t, 2);
+    t.typed("te.hcvpub").k(K::Enter);
+    assert!(t.screen().contains("Teszt Elek will be able"), "{}", t.screen());
+    t.typed("y");
+    for (pass, good) in [("titok", false), (&key[..], true), ("másik", true), ("enyém", true)] {
+        t.a.exec(Cmd::Safe);
+        for _ in 0..7 {
+            t.k(K::Down);
+        }
+        t.k(K::Enter);
+        t.a.tick();
+        assert!(t.a.safes.is_empty() && t.on() == "kulcsos.hcv", "{}", t.screen());
+        t.k(K::Enter).typed(pass).k(K::Enter);
+        if !good {
+            assert!(t.screen().contains("does not open it"), "{}", t.screen());
+            t.typed("másik").k(K::Enter);
+        }
+        assert!(t.a.on_server(), "{pass}: {}", t.screen());
+    }
+    let _ = fs::remove_file(&mine);
+    // Space, check, new keys.
+    fs::write(t.d.path().join("r/nagy"), vec![7; 200_000]).unwrap();
+    t.k(K::Tab).key(Key::ctrl(K::Char('r'))).goto("nagy").k(K::F(5)).k(K::Enter).k(K::Tab).goto("nagy");
+    let file = t.d.path().join("l/kulcsos.hcv");
+    t.k(K::F(8)).k(K::Enter);
+    let before = fs::metadata(&file).unwrap().len();
+    pick(&mut t, 4);
+    assert!(fs::metadata(&file).unwrap().len() + 200_000 <= before, "{}", t.screen());
+    pick(&mut t, 5);
+    assert!(t.screen().contains("is whole"), "{}", t.screen());
+    t.k(K::Enter);
+    pick(&mut t, 6);
+    t.typed("y").typed("új").k(K::Tab).typed("új").k(K::Enter);
+    assert!(t.screen().contains("recovery key opens"), "{}", t.screen());
+    t.k(K::Enter).k(K::F(7)).typed("még").k(K::Enter);
+    assert_eq!(t.on(), "még", "{}", t.screen());
+    t.a.quit();
+    assert!(t.a.requests.contains(&Request::Quit) && safe::at_file(&file).is_none());
+}
+
+#[test]
+fn containers_and_the_rest() {
+    let (mut t, _) = in_safe("sok");
+    let r = t.d.path().join("r");
+    // More than what is deleted at once after a move.
+    fs::create_dir_all(r.join("sok/al")).unwrap();
+    for i in 0..600 {
+        fs::write(r.join(format!("sok/al/{i}")), format!("{i}. fájl")).unwrap();
+    }
+    t.k(K::Tab).key(Key::ctrl(K::Char('r'))).goto("sok").k(K::F(6)).k(K::Enter);
+    assert!(!t.has("r/sok") && t.a.modals.is_empty(), "{}", t.screen());
+    let dir = t.a.panels[0].base();
+    let list = vfs::read_dir(&vfs::join(&vfs::join(&dir, "sok"), "al")).unwrap();
+    assert!(list.len() == 600 && list.iter().all(|e| e.1.len > 7), "{}", list.len());
+    // Between an archive and the container only after a question.
+    let mut z = zip::ZipWriter::new(fs::File::create(r.join("z.zip")).unwrap());
+    z.start_file("kép.svg", zip::write::SimpleFileOptions::default()).unwrap();
+    std::io::Write::write_all(&mut z, br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"/>"#).unwrap();
+    z.finish().unwrap();
+    t.key(Key::ctrl(K::Char('r'))).goto("z.zip").k(K::Enter).goto("kép.svg").k(K::F(5)).k(K::Enter);
+    assert!(t.screen().contains("not encrypted"), "{}", t.screen());
+    t.k(K::Enter);
+    assert_eq!(t.a.panels[0].all.len(), 2, "{}", t.screen());
+    t.k(K::F(5)).k(K::Enter).typed("y");
+    assert_eq!(t.a.panels[0].all.len(), 3, "{}", t.screen());
+    // Pictures without a temporary file, and synchronizing out.
+    t.k(K::Tab).goto("kép.svg").k(K::F(3));
+    assert!(matches!(t.a.modals.last(), Some(Modal::Picture(p)) if p.temp.is_none()), "{}", t.screen());
+    t.k(K::Esc);
+    assert_eq!(t.on(), "kép.svg");
+    t.k(K::Tab).key(Key::ctrl(K::PgUp)).k(K::Tab).key(Key::ctrl(K::F(8))).k(K::Enter);
+    assert!(matches!(t.a.modals.last(), Some(Modal::Sync(_))), "{}", t.screen());
+    t.k(K::Enter).k(K::Enter);
+    assert!(t.has("r/sok/al/599") && t.has("r/kép.svg"), "{}", t.screen());
+}
+
+/// A container is chosen like a drive, for either panel.
+#[test]
+fn containers_among_the_drives() {
+    let (mut t, _) = in_safe("menu");
+    let shows = |t: &T, i: usize| t.a.panels[i].base().to_string_lossy().starts_with("hcv://menu");
+    // Chooses by the line of the menu, as Enter does.
+    let pick = |t: &mut T, panel: usize, what: &str| {
+        t.a.drives(panel);
+        let at = match t.a.modals.last() {
+            Some(Modal::List(_, ListAct::Drive(_, p)) | Modal::Dialog(_, Act::Drive(_, p))) => p.iter().position(|p| p == Path::new(what)),
+            _ => None,
+        };
+        let at = at.unwrap_or_else(|| panic!("{}", t.screen()));
+        if let Some(Modal::List(l, _)) = t.a.modals.last_mut() {
+            l.cur = at;
+            t.k(K::Enter);
+        } else {
+            t.a.modals.clear();
+            t.a.go_drive(panel, what.into());
+        }
+        t.settle();
+        at
+    };
+    // The open one, by name, in the other panel.
+    assert!(pick(&mut t, 1, "hcv://menu/") > 0);
+    assert!(shows(&t, 0) && shows(&t, 1), "{}", t.screen());
+    // Both panels leave it, so it closes, but the menu still knows it.
+    let dir = t.d.path().join("r");
+    for i in 0..2 {
+        let look = t.a.look();
+        t.a.panels[i].chdir(&dir, look).unwrap();
+    }
+    t.a.tick();
+    assert!(t.a.safes.is_empty());
+    pick(&mut t, 1, CONTAINERS);
+    assert!(t.screen().contains("menu.hcv") && t.screen().contains("Another container..."), "{}", t.screen());
+    t.k(K::Enter).typed("titok").k(K::Enter);
+    assert!(!shows(&t, 0) && shows(&t, 1), "{}", t.screen());
+    // By its path, from the last lines of the list.
+    t.a.panels[1].chdir(&dir, t.a.look()).unwrap();
+    t.a.tick();
+    pick(&mut t, 0, CONTAINERS);
+    t.k(K::End).k(K::Up).k(K::Enter).typed("../l/menu").k(K::Enter);
+    assert!(t.screen().contains("assword"), "{}", t.screen());
+    t.typed("titok").k(K::Enter);
+    assert!(shows(&t, 0), "{}", t.screen());
+    t.a.close_safes(true);
+    t.a.panels[0].chdir(&dir, t.a.look()).unwrap();
+    pick(&mut t, 0, CONTAINERS);
+    t.k(K::End).k(K::Up).k(K::Enter).typed("nothing").k(K::Enter);
+    // The message is broken where the path ends, so only its title is sure.
+    assert!(t.screen().contains(" Error ") && !t.a.on_server(), "{}", t.screen());
 }

@@ -1,0 +1,8 @@
+name = Markdown
+files = *.md *.markdown
+title = # first
+title = ** **
+comment = <!-- -->
+comment = > first
+string = ``` ``` lines
+string = ` `

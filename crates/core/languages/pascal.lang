@@ -1,0 +1,17 @@
+# Turbo Pascal, Free Pascal and Delphi with its form files.
+name = Pascal
+files = *.pas *.pp *.inc *.dpr *.dpk *.lpr *.dfm *.lfm *.fmx
+case = any
+directive = {$ }
+directive = (*$ *)
+comment = { }
+comment = (* *)
+comment = //
+string = ' '
+numbers = $ #
+assembler = asm end
+words = and array as asm begin case class const constructor destructor dispinterface div do downto else end except
+words = exports file finalization finally for forward function goto if implementation in inherited initialization
+words = inline interface is label library mod nil not object of operator or packed private procedure program property
+words = protected public published raise record repeat resourcestring set shl shr string then threadvar to try type
+words = unit until uses var virtual while with xor
