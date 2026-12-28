@@ -166,6 +166,7 @@ struct Source {
 
 #[derive(Clone, Copy)]
 enum Safe {
+    Open,
     New,
     MyKey,
     Keys,
@@ -545,7 +546,7 @@ impl App {
                 ("Close the container".into(), Safe::Close),
             ]);
         } else {
-            v.push(("New container...".into(), Safe::New));
+            v.extend([("Open a container...".to_string(), Safe::Open), ("New container...".into(), Safe::New)]);
         }
         v.push(("My own public key...".into(), Safe::MyKey));
         let (lines, acts) = v.into_iter().unzip();
@@ -555,6 +556,7 @@ impl App {
 
     fn safe_do(&mut self, n: String, what: Safe) {
         let t = match what {
+            Safe::Open => return self.containers(self.active),
             Safe::New => return self.new_container(self.active),
             Safe::Close => return self.leave_safe(self.active),
             Safe::Keys => {
@@ -953,6 +955,8 @@ impl App {
                 'q' => Cmd::PanelMode(1 - a, Mode::Quick),
                 'r' => Cmd::Reread(a),
                 'b' => Cmd::KeyBar,
+                // In a command it deletes a word, as it always did.
+                't' if self.line.is_empty() => Cmd::Safe,
                 _ => return None,
             },
             _ => return None,
@@ -1060,6 +1064,9 @@ impl App {
                 }
                 _ => return false,
             }
+            return true;
+        }
+        if key == Key::plain(K::Char(' ')) && empty && self.play_peek() {
             return true;
         }
         match self.panels[self.active].mode {
@@ -1372,7 +1379,7 @@ impl App {
             self.play(&file, vec![]);
             if let Some(m) = &mut self.music {
                 m.shown = v.shown;
-                m.temp = Some(v.dir);
+                m.temp = Some(Arc::new(v.dir));
             }
             return;
         }
@@ -1499,6 +1506,7 @@ impl App {
             }
             dirty = true;
         }
+        dirty |= self.peek_music();
         if self.console.running() && self.console.poll() {
             self.run_since = None;
             self.reload_all();
@@ -2336,6 +2344,29 @@ impl App {
         panel.all.iter().filter(|e| !e.dir && kind(&e.name)).map(|e| vfs::join(&dir, &e.os)).collect()
     }
 
+    /// Starts or stops the song of the quick view. The window of the player stays closed.
+    fn play_peek(&mut self) -> bool {
+        let shown = !self.hidden_both && self.panels.iter().any(|p| p.visible && p.mode == Mode::Quick);
+        let Some(p) = self.peek.as_ref().filter(|_| shown) else { return false };
+        let (Some(song), Some(path)) = (p.song.clone(), p.path.clone()) else { return false };
+        if self.music.as_ref().is_some_and(|m| m.shown == path) {
+            self.music = None;
+        } else {
+            let mut m = Music::play(&song.file, vec![], self.cfg.volume);
+            (m.shown, m.temp) = (path, song.temp);
+            self.music = Some(m);
+        }
+        true
+    }
+
+    /// Tells the quick view what is playing. True: something has changed there.
+    fn peek_music(&mut self) -> bool {
+        let Some(p) = &mut self.peek else { return false };
+        let m = self.music.as_ref().filter(|m| p.song.is_some() && Some(&m.shown) == p.path.as_ref());
+        let now = m.map(|m| m.time());
+        std::mem::replace(&mut p.playing, now.clone()) != now
+    }
+
     fn play(&mut self, p: &Path, files: Vec<PathBuf>) {
         self.music = Some(Music::play(p, files, self.cfg.volume));
         self.modals.push(Modal::Music);
@@ -2580,7 +2611,7 @@ impl App {
             sep(),
             it("comPress", "Alt-F5", Cmd::Pack),
             it("decOmpress", "Alt-F6", Cmd::Unpack),
-            it("encrYpted container...", "", Cmd::Safe),
+            it("encrYpted container...", "Ctrl-T", Cmd::Safe),
             sep(),
             it("select Group", "Gray +", Cmd::Select(true)),
             it("deselecT group", "Gray -", Cmd::Select(false)),
@@ -3367,6 +3398,10 @@ impl App {
                 }
             }
             Mouse::Left | Mouse::Right => {
+                if self.panels[i].mode == Mode::Quick && self.peek.as_ref().is_some_and(|p| p.hit(x, y)) {
+                    self.play_peek();
+                    return;
+                }
                 let double = m == Mouse::Left && self.double(x, y);
                 self.active = i;
                 if self.panels[i].mode == Mode::Tree {
@@ -3648,6 +3683,7 @@ impl App {
         }
         panel_box(b, a, "Quick view", i == self.active);
         let r = Rect::new(a.x + 1, a.y + 1, a.w - 2, a.h - 4);
+        self.peek_music();
         if let Some(p) = &mut self.peek {
             p.draw(b, r, self.cell);
         }

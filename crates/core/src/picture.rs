@@ -1,5 +1,5 @@
 //! Pictures: reading them in the background, and drawing the visible part in any size.
-//! The window version shows real pixels, a terminal two pixels in each character cell.
+//! The window version and some terminals show real pixels, other terminals up to four in each character cell.
 use crate::cell::*;
 use crate::key::{Key, K};
 use crate::platform::TempDir;
@@ -128,10 +128,9 @@ impl PartialEq for Pic {
 }
 
 impl Pic {
-    /// The visible part as `w` x `h` pixels. `unit`: the size of these pixels against those of the window version.
-    pub fn render(&self, w: usize, h: usize, unit: f64) -> Arc<Vec<u32>> {
-        let mut v = self.view;
-        v.scale *= unit;
+    /// The visible part as `w` x `h` pixels.
+    pub fn render(&self, w: usize, h: usize) -> Arc<Vec<u32>> {
+        let v = self.view;
         let mut last = self.image.last.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, _, _, px)) = last.as_ref().filter(|l| (l.0, l.1, l.2) == (v, w, h)) {
             return px.clone();
@@ -540,7 +539,7 @@ mod tests {
     fn shown(v: &mut Picture, w: i32, h: i32) -> (Buf, Arc<Vec<u32>>) {
         let mut b = Buf::new(w, h);
         v.draw_in(&mut b, Rect::new(0, 0, w, h), (1, 1), 7);
-        let px = b.pics[0].render(w as usize, h as usize, 1.0);
+        let px = b.pics[0].render(w as usize, h as usize);
         (b, px)
     }
 
@@ -560,10 +559,21 @@ mod tests {
         assert_eq!(shown(&mut v, 4, 2).1[..4], [OUTSIDE, 0xFF0000, 0xFF00, OUTSIDE]);
         v.scale = Some(2.0);
         assert_eq!(shown(&mut v, 4, 4).1[..5], [0xFF0000, 0xFF0000, 0xFF00, 0xFF00, 0xFF0000]);
-        // Two pixels in a cell.
-        let (mut b, _) = shown(&mut v, 4, 2);
-        b.half_blocks();
-        assert_eq!(b.get(0, 0).ch, '▀');
+        // As characters: the one that is nearest to the picture.
+        let mut one = |back, scale, quarters| {
+            (v.view.back, v.scale) = (back, Some(scale));
+            let mut b = Buf::new(3, 1);
+            v.draw_in(&mut b, Rect::new(0, 0, 3, 1), (4, 4), 7);
+            b.blocks((4, 4), quarters);
+            (b.get(0, 0), b.get(1, 0))
+        };
+        // Red and green above, blue and white below.
+        let (out, c) = one(2, 2.0, false);
+        assert_eq!((out.ch, out.bg), (' ', Color::Idx(0)));
+        assert_eq!((c.ch, c.bg), ('▀', Color::Rgb(128, 128, 255)));
+        // Red, green / blue, grey: only a quarter keeps one of them pure.
+        let c = one(1, 2.0, true).1;
+        assert!("▘▚▛▜▙".contains(c.ch), "{c:?}");
     }
 
     #[test]

@@ -14,6 +14,11 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
+      tested: ${{ steps.tested.outputs.tested }}
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@v5
       # Azure accepts the sign-in from main only (docs/signing.md): stop before the builds, not after them.
@@ -37,10 +42,19 @@ jobs:
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      # Only the same files count: a merge into a main that had moved on is new code.
+      - name: Was this code tested in its pull request?
+        id: tested
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh scripts/tested.sh "$GITHUB_REPOSITORY" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
 
   build:
     needs: check
     uses: ./.github/workflows/build.yml
+    with:
+      test: ${{ needs.check.outputs.tested != 'true' }}
+      sign: true
     permissions:
       contents: read
       id-token: write

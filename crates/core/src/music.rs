@@ -222,7 +222,7 @@ pub fn describe(p: &Path) -> Result<String, String> {
     let mut s = open(p)?;
     s.next()?;
     let a = s.about;
-    let mut t = String::from("Sound: F3 plays it\n\n");
+    let mut t = String::from("Sound\n\n");
     let length = if a.length > 0.0 { clock(a.length) } else { String::new() };
     let rate = format!("{} Hz, {} channels", a.rate, a.channels);
     for (n, v) in [("Title", &a.title), ("Artist", &a.artist), ("Album", &a.album), ("Year", &a.year), ("Length", &length), ("Quality", &rate)] {
@@ -395,7 +395,7 @@ pub struct Music {
     /// The bars fall slowly.
     bars: Vec<f32>,
     /// Holds a file unpacked for playing.
-    pub temp: Option<TempDir>,
+    pub temp: Option<Arc<TempDir>>,
     pub shown: PathBuf,
 }
 
@@ -428,6 +428,12 @@ impl Music {
 
     pub fn volume(&self) -> u32 {
         self.volume
+    }
+
+    /// Time and length, for a place without the window.
+    pub fn time(&self) -> String {
+        let end = self.s.about.lock().unwrap().as_ref().map_or(0.0, |a| a.length);
+        if end > 0.0 { format!("{} / {}", clock(self.at()), clock(end)) } else { clock(self.at()) }
     }
 
     fn at(&self) -> f64 {

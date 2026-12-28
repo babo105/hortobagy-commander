@@ -3,8 +3,8 @@
 
 pub const NAME: &str = "Hortobágy Commander";
 /// Shown to the user and used as the release tag. Cargo needs three numbers, so 1.0a is 1.0.0
-/// there and 1.0c is 1.0.2.
-pub const VERSION: &str = "1.0c";
+/// there and 1.0d is 1.0.3.
+pub const VERSION: &str = "1.0d";
 
 mod brake;
 pub mod cell;

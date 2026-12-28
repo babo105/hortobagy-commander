@@ -3,16 +3,64 @@ resolver = "2"
 members = ["crates/vault", "crates/core", "crates/tui", "crates/gui"]
 
 [workspace.package]
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/babo105/hortobagy-commander"
 rust-version = "1.93"
 
 [profile.release]
-lto = "thin"
+# Link time optimization took a fifth more time and made nothing faster or smaller (measured for 1.0d).
+lto = false
 strip = true
 
-# Compression in the tests is far too slow without optimization.
-[profile.dev.package."*"]
-opt-level = 2
+# Compression, encryption and pictures are far too slow in the tests without optimization.
+# Optimizing every library would cost more time than the tests take.
+[profile.dev.package]
+adler2 = { opt-level = 2 }
+aes = { opt-level = 2 }
+aes-gcm = { opt-level = 2 }
+argon2 = { opt-level = 2 }
+bcrypt-pbkdf = { opt-level = 2 }
+blake2 = { opt-level = 2 }
+blake3 = { opt-level = 2 }
+block-buffer = { opt-level = 2 }
+blowfish = { opt-level = 2 }
+cbc = { opt-level = 2 }
+cipher = { opt-level = 2 }
+crc32fast = { opt-level = 2 }
+crypto-bigint = { opt-level = 2 }
+ctr = { opt-level = 2 }
+curve25519-dalek = { opt-level = 2 }
+deflate64 = { opt-level = 2 }
+digest = { opt-level = 2 }
+fdeflate = { opt-level = 2 }
+flate2 = { opt-level = 2 }
+ghash = { opt-level = 2 }
+hmac = { opt-level = 2 }
+hybrid-array = { opt-level = 2 }
+inout = { opt-level = 2 }
+keccak = { opt-level = 2 }
+libbz2-rs-sys = { opt-level = 2 }
+lzma-rust2 = { opt-level = 2 }
+md-5 = { opt-level = 2 }
+memchr = { opt-level = 2 }
+miniz_oxide = { opt-level = 2 }
+ml-kem = { opt-level = 2 }
+module-lattice = { opt-level = 2 }
+pbkdf2 = { opt-level = 2 }
+polyval = { opt-level = 2 }
+png = { opt-level = 2 }
+rsa = { opt-level = 2 }
+sevenz-rust2 = { opt-level = 2 }
+sha1 = { opt-level = 2 }
+sha2 = { opt-level = 2 }
+sha3 = { opt-level = 2 }
+simd-adler32 = { opt-level = 2 }
+tiny-skia = { opt-level = 2 }
+wasmi = { opt-level = 2 }
+wasmi_collections = { opt-level = 2 }
+wasmi_core = { opt-level = 2 }
+wasmi_ir = { opt-level = 2 }
+zip = { opt-level = 2 }
+zlib-rs = { opt-level = 2 }

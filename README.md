@@ -23,8 +23,11 @@ below, and nothing in the way. It runs on Windows and macOS, in two forms that s
 - F8 deletes to the Recycle Bin or Trash, Shift-F8 for good; the Options menu turns the two around.
 - Viewer (F3) and editor (F4) for UTF-8, Windows-1250, DOS 852 and 437 and UTF-16 text; hex view.
 - Hex editor for files of any size (Shift-F3), and comparison of two files by lines or bytes (Shift-F7).
-- F3 shows pictures (svg, ico, png, jpg, gif, bmp, webp), in the window version pixel by pixel, and plays music (mp3,
-  flac, ogg, wav, m4a, aac, aiff) with a spectrum.
+- F3 shows pictures (svg, ico, png, jpg, gif, bmp, webp) and plays music (mp3, flac, ogg, wav, m4a, aac, aiff) with a
+  spectrum. Space in the quick view starts and stops a song, too.
+- Pictures are sharp in the terminal as well: with Sixel (Windows Terminal 1.22, iTerm2, WezTerm, foot, xterm) or the
+  Kitty protocol, and in the classic Windows console window. Elsewhere they are made of characters. If a terminal gets
+  it wrong, set `HC_PICTURES` to `blocks`, `sixel` or `kitty`.
 - Color themes, from the classic blue to an amber monitor, and your own 16 colors.
 - Commands run in a pseudo terminal; their output stays behind the panels (Ctrl-O).
 - Archives open like directories (zip, 7z, tar, tar.gz; gz to read): copy in and out, view, edit, rename, delete.
@@ -53,7 +56,7 @@ accepted ones in `~/.ssh/known_hosts`, and refuses a server whose key has change
 
 ### Encrypted containers
 
-Files, Encrypted container makes a `.hcv` file; Enter on it asks for the password and shows the files in the panel.
+Ctrl-T (Files, Encrypted container) makes a `.hcv` file or opens one; Enter on it asks for the password and shows the files in the panel.
 The drive menu (Alt-F1, Alt-F2) opens containers in either panel, like a drive.
 
 - AES-256-GCM for everything, Argon2id (1 GiB) for the password, optionally with a key file, and a recovery key to
@@ -94,10 +97,10 @@ On Linux the headers of ALSA are needed (`libasound2-dev`).
 | `crates/gui` | Shows it in a window (winit, softbuffer). |
 | `plugins` | Example plugins with their Rust library. `scripts/build-plugins.sh` builds them. |
 
-To release: set the version in `Cargo.toml` (1.0.2) and `VERSION` in `crates/core/src/lib.rs` (1.0c), then start
-the Release workflow on the Actions page (Run workflow) or push the tag `v1.0c`. It builds the Windows and Mac programs,
+To release: set the version in `Cargo.toml` (1.0.3) and `VERSION` in `crates/core/src/lib.rs` (1.0d), then start
+the Release workflow on the Actions page (Run workflow) or push the tag `v1.0d`. It builds the Windows and Mac programs,
 signs them if [signing](docs/signing.md) is set up, and publishes them. With signing set up, only the button on `main`
-works.
+works. The tests run in the pull request; the release repeats them only if exactly this code was not tested there.
 
 ## Licence
 

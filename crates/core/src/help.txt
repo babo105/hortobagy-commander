@@ -17,6 +17,7 @@ PANELS
   Ctrl-Q           quick view panel, also for pictures and archives
   Ctrl-R           read the directory again
   Ctrl-B           key bar on and off
+  Ctrl-T           encrypted containers
 
 SELECTING FILES
   Ins              select a file; Shift-Up/Down does the same
@@ -91,12 +92,12 @@ SERVERS (SFTP)
   Choose a drive to leave.
 
 ENCRYPTED CONTAINERS (hcv)
-  Files menu, Encrypted container: makes one, or changes the keys of
-  the open one. Enter on a .hcv file asks for the password and shows its
-  files; copy, move, rename, delete, view and edit work as at home. The
-  drives (Alt-F1, Alt-F2) list containers, too. The list of those opened
-  before is forgotten when the program ends, never written down. From
-  outside not even the number of the files can be seen.
+  Ctrl-T (Files menu, Encrypted container) opens or makes one, or changes
+  the keys of the open one. Enter on a .hcv file asks for the password
+  and shows its files; copy, move, rename, delete, view and edit work as
+  at home. The drives (Alt-F1, Alt-F2) list containers, too. The list of
+  those opened before is forgotten when the program ends, never written
+  down. From outside not even the number of the files can be seen.
   Write down the recovery key: without it and the password the files are
   lost. A deleted file cannot be brought back, not even with the password.
   Viewing and editing put nothing on the disk, so plugins and programs of
@@ -134,11 +135,13 @@ PICTURES (F3: svg, ico, png, jpg, gif, bmp, webp)
   PgDn PgUp next / previous picture   + - zoom   * fit   arrows move
   F2 real size    F4 as text    F5 turn    F6 other size of an icon
   F9 background   Enter hides the lines
+  In a terminal HC_PICTURES=blocks, sixel or kitty overrides the choice.
 
 MUSIC (F3: mp3, flac, ogg, wav, m4a, aac, aiff)
   Space pause    Left Right 5 seconds    PgDn PgUp next / previous
   Up Down volume    F6 the window closes and the music goes on
   Commands menu, Music player brings it back.
+  In the quick view, Space or a click on Play starts and stops it.
 
 EDITOR
   F2 save    F3 mark   F5 copy block   F6 cut block   F8 delete block
