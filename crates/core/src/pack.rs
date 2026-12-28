@@ -753,7 +753,6 @@ mod tests {
     }
 
     /// A file that cannot be read is left out; the others are packed.
-    #[cfg(unix)]
     #[test]
     fn unreadable_files_are_skipped() {
         let d = tempfile::tempdir().unwrap();

@@ -60,6 +60,7 @@ impl TempDir {
     /// In the directory of another file, so on the same volume.
     pub fn new_beside(p: &Path) -> std::io::Result<TempDir> {
         let p = temp_beside(p);
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut b = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
