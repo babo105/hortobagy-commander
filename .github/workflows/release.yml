@@ -17,8 +17,11 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: The tag must be the version of the program
-        run: grep -qF "VERSION: &str = \"${TAG#v}\"" crates/core/src/lib.rs
-      - run: gh release view "$TAG" || gh release create "$TAG" --verify-tag --draft --generate-notes --title "Hortobágy Commander ${TAG#v}"
+        run: |
+          grep -qF "VERSION: &str = \"${TAG#v}\"" crates/core/src/lib.rs
+      - name: Prepare the release
+        run: |
+          gh release view "$TAG" || gh release create "$TAG" --verify-tag --draft --generate-notes --title "Hortobágy Commander ${TAG#v}"
 
   windows:
     needs: draft

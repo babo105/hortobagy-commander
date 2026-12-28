@@ -2260,7 +2260,8 @@ impl App {
             }
             Modal::View(v) => {
                 v.draw(b, Rect::new(0, 1, w, h - 2), 0x1B);
-                title_line(b, &format!("View: {}", v.path.display()), &v.status());
+                let status = v.status();
+                title_line(b, "View: ", &v.path.to_string_lossy(), &status);
                 key_bar(
                     b,
                     &[
@@ -2281,7 +2282,8 @@ impl App {
             Modal::Edit(e) => {
                 e.draw(b, Rect::new(0, 1, w, h - 2), 0x1B);
                 let star = if e.dirty() { "*" } else { "" };
-                title_line(b, &format!("Edit: {}{star}", e.shown.as_ref().unwrap_or(&e.path).display()), &e.status());
+                let path = e.shown.as_ref().unwrap_or(&e.path).display().to_string();
+                title_line(b, "Edit: ", &(path + star), &e.status());
                 key_bar(b, &["Help", "Save", "Mark", "", "Copy", "Cut", "Search", "Delete", "", "Quit"]);
             }
             Modal::Reading(r) => {
@@ -2358,11 +2360,13 @@ fn panel_box(b: &mut Buf, a: Rect, title: &str, active: bool) {
     }
 }
 
-fn title_line(b: &mut Buf, left: &str, right: &str) {
+fn title_line(b: &mut Buf, what: &str, path: &str, right: &str) {
     let w = b.w;
     b.fill(Rect::new(0, 0, w, 1), ' ', 0x30);
     let rw = width(right);
-    b.text(0, 0, w - rw - 2, &cut(left, (w - rw - 2).max(8)), 0x30);
+    // The end of a long path is its interesting part.
+    let n = b.text(0, 0, w - rw - 2, what, 0x30);
+    b.text(n, 0, w - rw - 2 - n, &cut_left(path, (w - rw - 2 - n).max(8)), 0x30);
     b.text(w - rw - 1, 0, rw, right, 0x30);
 }
 
