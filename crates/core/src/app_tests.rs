@@ -833,6 +833,36 @@ fn synchronizes_directories() {
 }
 
 #[test]
+fn synchronizing_deletes_only_what_was_seen() {
+    let mut t = start();
+    for n in ["docs", "src"] {
+        fs::remove_dir(t.d.path().join("l").join(n)).unwrap();
+    }
+    fs::create_dir(t.d.path().join("r/empty")).unwrap();
+    fs::write(t.d.path().join("r/old.txt"), "old").unwrap();
+    #[cfg(unix)]
+    {
+        fs::create_dir(t.d.path().join("r/links")).unwrap();
+        std::os::unix::fs::symlink("/nowhere", t.d.path().join("r/links/x")).unwrap();
+    }
+    t.a.cfg.trash = false;
+    sync(&mut t, false);
+    let Some(Modal::Sync(v)) = t.a.modals.last_mut() else { panic!() };
+    assert!(v.rows.iter().all(|r| r.name != "links"));
+    v.rows.iter_mut().for_each(|r| r.way = ops::Way::Right);
+    // Something arrives while the window is open.
+    fs::write(t.d.path().join("r/empty/new.txt"), "new").unwrap();
+    fs::write(t.d.path().join("r/old.txt"), "newer").unwrap();
+    t.k(K::F(5)).k(K::Left).k(K::Enter);
+    assert!(t.screen().contains("has changed since"), "{}", t.screen());
+    for _ in 0..2 {
+        t.k(K::Right).k(K::Enter);
+    }
+    assert!(t.a.modals.is_empty(), "{}", t.screen());
+    assert!(t.has("r/empty/new.txt") && t.has("r/old.txt") && t.has("r/alma.txt"));
+}
+
+#[test]
 fn synchronizes_with_a_server() {
     let (mut t, _s) = on_server(false);
     t.typed("titok").k(K::Enter);

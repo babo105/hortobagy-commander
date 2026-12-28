@@ -19,6 +19,7 @@ permissions:
 jobs:
   windows:
     runs-on: windows-latest
+    timeout-minutes: 45
     permissions:
       contents: read
       # Signing signs in to Azure with a token from GitHub.
@@ -64,6 +65,7 @@ jobs:
 
   mac:
     runs-on: macos-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - run: rustup toolchain install stable --profile minimal && rustup default stable

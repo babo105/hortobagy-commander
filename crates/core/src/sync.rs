@@ -97,11 +97,13 @@ impl Worker {
             if cfg!(any(windows, target_os = "macos")) { n.to_lowercase() } else { n.into_owned() }
         };
         let mut all: BTreeMap<String, [Option<(OsString, Meta)>; 2]> = BTreeMap::new();
+        let mut empty = true;
         for (i, d) in here.iter().enumerate() {
             let Some(d) = d else { continue };
             // A directory that cannot be read must not look like an empty one.
             let Some(list) = self.retry(d, |_| vfs::read_dir(d))? else { return Ok(false) };
             for (n, m) in list {
+                empty = false;
                 // Links and devices are left alone.
                 if m.link || !(m.dir || m.file) {
                     continue;
@@ -114,7 +116,6 @@ impl Worker {
                 all.entry(k).or_default()[i] = Some((n, m));
             }
         }
-        let empty = all.is_empty();
         for e in all.into_values() {
             self.check()?;
             let Some(os) = e.iter().flatten().next().map(|x| x.0.clone()) else { continue };
@@ -208,10 +209,15 @@ impl Worker {
             let (src, dst) = (&r.path[i], &r.path[o]);
             // The choice was made about the files as they were then.
             let same = |m: &Meta, p: &Path| vfs::lstat(p).is_ok_and(|n| (n.len, n.time) == (m.len, m.time) && n.dir == m.dir);
-            let changed = r.meta[o].as_ref().filter(|m| !m.dir).is_some_and(|m| !same(m, dst));
+            let changed = match &r.meta[o] {
+                // Such a directory was empty.
+                Some(m) if m.dir => vfs::read_dir(dst).is_ok_and(|l| !l.is_empty()),
+                Some(m) => !same(m, dst),
+                None => false,
+            };
             let Some(m) = r.meta[i] else {
                 all &= if changed {
-                    self.refuse(dst, "The file has changed since the comparison")?
+                    self.refuse(dst, "It has changed since the comparison")?
                 } else if trash && !remote::is(dst) {
                     self.throw_away(std::slice::from_ref(dst))?
                 } else {
