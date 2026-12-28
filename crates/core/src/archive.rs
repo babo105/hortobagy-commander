@@ -1,7 +1,8 @@
-//! Compressing and decompressing (Alt-F5, Alt-F6). A part of the job worker.
+//! Compressing, decompressing and looking into archives. A part of the job worker.
 use super::{exists, is_link, Ask, Res, Stop, Worker};
 use crate::platform;
 use crate::text::Enc;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -27,6 +28,11 @@ impl Format {
             .into_iter()
             .find(|(e, _)| n.ends_with(e))
             .map(|x| x.1)
+    }
+
+    /// Does Enter look into a file with this name?
+    pub fn opens(name: &str) -> bool {
+        Format::of_name(name).is_some() || name.to_lowercase().ends_with(".gz")
     }
 
     /// Format of an existing file, by its content.
@@ -95,6 +101,149 @@ fn safe_name(name: &str, windows: bool) -> Option<PathBuf> {
         out.push(s);
     }
     (!out.as_os_str().is_empty()).then_some(out)
+}
+
+const UNKNOWN: &str = "This is not an archive that NC2 can open (zip, 7z, tar, tar.gz, gz)";
+
+/// Old archives have no mark of the code page; on Hungarian systems it is 852.
+fn zip_name(raw: &[u8]) -> String {
+    match std::str::from_utf8(raw) {
+        Ok(s) => s.to_string(),
+        Err(_) => raw.iter().map(|b| Enc::Cp852.decode(&[*b]).0).collect(),
+    }
+}
+
+fn zip_time(d: Option<zip::DateTime>) -> Option<SystemTime> {
+    use chrono::TimeZone;
+    let d = d?;
+    let (h, m, s) = (d.hour() as u32, d.minute() as u32, d.second() as u32);
+    let l = chrono::Local.with_ymd_and_hms(d.year() as i32, d.month() as u32, d.day() as u32, h, m, s);
+    l.earliest().map(SystemTime::from)
+}
+
+fn tar_text(b: &[u8]) -> String {
+    match std::str::from_utf8(b) {
+        Ok(s) => s.to_string(),
+        Err(_) => b.iter().map(|c| Enc::Cp1250.decode(&[*c]).0).collect(),
+    }
+}
+
+fn tar_time(h: &tar::Header) -> Option<SystemTime> {
+    SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(h.mtime().unwrap_or(0)))
+}
+
+/// Unix rights and file type, if the archive has them.
+fn seven_mode(e: &sevenz_rust2::ArchiveEntry) -> Option<u32> {
+    (e.has_windows_attributes && e.windows_attributes & 0x8000 != 0).then_some(e.windows_attributes >> 16)
+}
+
+fn seven_time(e: &sevenz_rust2::ArchiveEntry) -> Option<SystemTime> {
+    e.has_last_modified_date.then(|| e.last_modified_date.into())
+}
+
+fn is_link_mode(m: Option<u32>) -> bool {
+    m.is_some_and(|m| m & 0o170000 == 0o120000)
+}
+
+/// One name in an archive, as a panel shows it.
+pub struct Inside {
+    /// Safe relative name with `/` between the parts.
+    pub name: String,
+    pub dir: bool,
+    pub link: bool,
+    pub size: u64,
+    pub time: Option<SystemTime>,
+}
+
+#[derive(Default)]
+pub struct Listing {
+    pub items: Vec<Inside>,
+    /// Names that point outside of the target directory; they are not listed.
+    pub refused: usize,
+    /// The archive could be read only up to this error.
+    pub damage: Option<String>,
+}
+
+impl Listing {
+    fn add(&mut self, name: &str, dir: bool, link: bool, size: u64, time: Option<SystemTime>) {
+        match safe_name(name, cfg!(windows)) {
+            Some(p) => {
+                let parts: Vec<_> = p.iter().map(|c| c.to_string_lossy()).collect();
+                self.items.push(Inside { name: parts.join("/"), dir, link, size: if dir { 0 } else { size }, time });
+            }
+            None if dir && !name.contains("..") => {}
+            None => self.refused += 1,
+        }
+    }
+}
+
+/// Reads the names in an archive.
+pub fn list(p: &Path, cancel: &Arc<AtomicBool>) -> Result<Listing, String> {
+    let text = |e: &dyn std::fmt::Display| e.to_string();
+    let mut l = Listing::default();
+    let format = Format::detect(p).map_err(|e| text(&e))?.ok_or(UNKNOWN)?;
+    match format {
+        Format::Zip => {
+            let f = File::open(p).map_err(|e| text(&e))?;
+            let z = zip::ZipArchive::new(BufReader::new(f)).map_err(|e| text(&e))?;
+            for i in 0..z.len() {
+                let e = z.by_index_data(i).map_err(|e| text(&e))?;
+                let name = zip_name(e.name_raw());
+                let dir = e.is_dir() || name.ends_with(['/', '\\']);
+                l.add(&name, dir, e.is_symlink(), e.size(), zip_time(e.last_modified()));
+            }
+        }
+        Format::SevenZ => {
+            let a = sevenz_rust2::Archive::open(p).map_err(|e| text(&e))?;
+            for e in a.files.iter().filter(|e| !e.is_anti_item) {
+                l.add(e.name(), e.is_directory(), is_link_mode(seven_mode(e)), e.size, seven_time(e));
+            }
+        }
+        Format::Gz => {
+            let name = base_name(&p.file_name().unwrap_or_default().to_string_lossy()).to_string();
+            // The file ends with the unpacked size, modulo 4 GB.
+            let mut size = [0; 4];
+            let mut f = File::open(p).map_err(|e| text(&e))?;
+            f.seek(SeekFrom::End(-4)).and_then(|_| f.read_exact(&mut size)).map_err(|e| text(&e))?;
+            let time = f.metadata().and_then(|m| m.modified()).ok();
+            l.add(&name, false, false, u32::from_le_bytes(size) as u64, time);
+        }
+        Format::Tar => {
+            let f = File::open(p).map_err(|e| text(&e))?;
+            let mut a = tar::Archive::new(BufReader::new(f));
+            // Jumps over the contents.
+            let r = a.entries_with_seek().and_then(|e| list_tar(e, &mut l, cancel));
+            l.damage = r.err().map(|e| text(&e));
+        }
+        Format::TarGz => {
+            let f = File::open(p).map_err(|e| text(&e))?;
+            let src = Metered { inner: f, count: Arc::new(|_| ()), cancel: cancel.clone() };
+            let mut a = tar::Archive::new(flate2::bufread::MultiGzDecoder::new(BufReader::new(src)));
+            let r = a.entries().and_then(|e| list_tar(e, &mut l, cancel));
+            l.damage = r.err().map(|e| text(&e));
+        }
+    }
+    match l.damage.take() {
+        Some(e) if l.items.is_empty() => Err(e),
+        d => Ok(Listing { damage: d, ..l }),
+    }
+}
+
+fn list_tar<R: Read>(entries: tar::Entries<R>, l: &mut Listing, cancel: &AtomicBool) -> io::Result<()> {
+    for e in entries {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::other("Stopped"));
+        }
+        let e = e?;
+        let kind = e.header().entry_type();
+        let link = matches!(kind, tar::EntryType::Symlink | tar::EntryType::Link);
+        let file = matches!(kind, tar::EntryType::Regular | tar::EntryType::Continuous | tar::EntryType::GNUSparse);
+        let dir = kind == tar::EntryType::Directory;
+        if link || file || dir {
+            l.add(&tar_text(&e.path_bytes()), dir, link, e.size(), tar_time(e.header()));
+        }
+    }
+    Ok(())
 }
 
 /// Counts what was read, and ends with an error when the job is stopped.
@@ -317,6 +466,35 @@ struct Target<'a> {
     dirs: Vec<(PathBuf, Item)>,
     /// Where the archive came from ("Mark of the Web"); passed on to its files.
     zone: Option<Vec<u8>>,
+    /// What to unpack: name in the archive and name below `dir`. `None`: everything.
+    picks: Option<HashMap<PathBuf, PathBuf>>,
+    /// Number of entries that belong to `picks`.
+    found: usize,
+}
+
+enum Place {
+    /// Relative to the target directory.
+    At(PathBuf),
+    /// Not asked for.
+    Other,
+    Unsafe,
+}
+
+impl Target<'_> {
+    fn place(&self, name: &str) -> Place {
+        let rel = safe_name(name, cfg!(windows));
+        let Some(picks) = &self.picks else { return rel.map_or(Place::Unsafe, Place::At) };
+        let Some(rel) = rel else { return Place::Other };
+        let hit = rel.ancestors().find_map(|a| {
+            let to = picks.get(a)?;
+            let rest = rel.strip_prefix(a).ok()?;
+            Some(if rest.as_os_str().is_empty() { to.clone() } else { to.join(rest) })
+        });
+        hit.map_or(Place::Other, Place::At)
+    }
+    fn wants(&self, name: &str) -> bool {
+        !matches!(self.place(name), Place::Other)
+    }
 }
 
 impl Worker {
@@ -488,8 +666,19 @@ impl Worker {
         Ok(sink.finish().map(|()| whole))
     }
 
-    /// Unpacks a whole archive below `dir`.
-    pub(super) fn unpack(&mut self, archive: &Path, dir: &Path) -> Res {
+    /// Unpacks some names of an archive. `picks` are pairs of a name in the archive and its target;
+    /// all targets lie in the same directory.
+    pub(super) fn unpack_some(&mut self, archive: &Path, picks: Vec<(String, PathBuf)>) -> Res {
+        let Some(dir) = picks.first().and_then(|p| p.1.parent()).map(PathBuf::from) else { return Ok(true) };
+        let picks = picks
+            .into_iter()
+            .map(|(n, to)| (PathBuf::from(n), PathBuf::from(to.file_name().unwrap_or_default())))
+            .collect();
+        self.unpack(archive, &dir, Some(picks))
+    }
+
+    /// Unpacks an archive below `dir`.
+    pub(super) fn unpack(&mut self, archive: &Path, dir: &Path, picks: Option<HashMap<PathBuf, PathBuf>>) -> Res {
         {
             let mut g = self.progress.lock().unwrap();
             g.from = archive.to_string_lossy().into_owned();
@@ -498,7 +687,7 @@ impl Worker {
         let format = match self.retry(archive, |_| Format::detect(archive))? {
             Some(Some(f)) => f,
             Some(None) => {
-                self.broken(archive, "This is not an archive that NC2 can open (zip, 7z, tar, tar.gz, gz)")?;
+                self.broken(archive, UNKNOWN)?;
                 return Ok(false);
             }
             None => return Ok(false),
@@ -507,12 +696,16 @@ impl Worker {
             return Ok(false);
         }
         let zone = if cfg!(windows) { std::fs::read(stream(archive)).ok() } else { None };
-        let mut t = Target { archive, dir, links: vec![], dirs: vec![], zone };
+        let mut t = Target { archive, dir, links: vec![], dirs: vec![], zone, picks, found: 0 };
         let mut all = match format {
             Format::Zip => self.unzip(&mut t)?,
             Format::SevenZ => self.un7z(&mut t)?,
             _ => self.untar(&mut t, format)?,
         };
+        if all && t.picks.is_some() && t.found == 0 {
+            self.broken(archive, "The files were not found; the archive has changed")?;
+            all = false;
+        }
         for (path, what) in std::mem::take(&mut t.links) {
             all &= self.make_link(&t, &path, &what)?;
         }
@@ -544,7 +737,7 @@ impl Worker {
             }
         };
         for i in 0..z.len() {
-            if let Ok(e) = z.by_index_raw(i) {
+            if let Some(e) = z.by_index_data(i).ok().filter(|e| t.wants(&zip_name(e.name_raw()))) {
                 let mut g = self.progress.lock().unwrap();
                 g.total += e.size();
                 g.files_total += !e.is_dir() as u64;
@@ -553,6 +746,10 @@ impl Worker {
         let mut all = true;
         for i in 0..z.len() {
             self.check()?;
+            // An entry that is not needed must not raise its errors either.
+            if z.by_index_data(i).is_ok_and(|e| !t.wants(&zip_name(e.name_raw()))) {
+                continue;
+            }
             let mut e = match z.by_index(i) {
                 Ok(e) => e,
                 Err(e) => {
@@ -561,17 +758,8 @@ impl Worker {
                     continue;
                 }
             };
-            // Old archives have no mark of the code page; on Hungarian systems it is 852.
-            let name = match std::str::from_utf8(e.name_raw()) {
-                Ok(s) => s.to_string(),
-                Err(_) => e.name_raw().iter().map(|b| Enc::Cp852.decode(&[*b]).0).collect(),
-            };
-            let time = e.last_modified().and_then(|d| {
-                use chrono::TimeZone;
-                let (h, m, s) = (d.hour() as u32, d.minute() as u32, d.second() as u32);
-                let l = chrono::Local.with_ymd_and_hms(d.year() as i32, d.month() as u32, d.day() as u32, h, m, s);
-                l.earliest().map(SystemTime::from)
-            });
+            let name = zip_name(e.name_raw());
+            let time = zip_time(e.last_modified());
             let what = if e.is_symlink() {
                 let mut s = String::new();
                 match (&mut e).take(65536).read_to_string(&mut s) {
@@ -594,8 +782,10 @@ impl Worker {
     }
 
     fn un7z(&mut self, t: &mut Target) -> Res {
-        let mut r = match sevenz_rust2::ArchiveReader::open(t.archive, sevenz_rust2::Password::empty()) {
-            Ok(r) => r,
+        use sevenz_rust2::{Archive, ArchiveEntry, BlockDecoder, Error, Password};
+        let opened = Archive::open(t.archive).and_then(|a| Ok((a, BufReader::new(File::open(t.archive)?))));
+        let (a, mut src) = match opened {
+            Ok(x) => x,
             Err(e) => {
                 self.broken(t.archive, e)?;
                 return Ok(false);
@@ -603,18 +793,26 @@ impl Worker {
         };
         {
             let mut g = self.progress.lock().unwrap();
-            g.total += r.archive().files.iter().map(|f| f.size).sum::<u64>();
-            g.files_total += r.archive().files.iter().filter(|f| !f.is_directory()).count() as u64;
+            for f in a.files.iter().filter(|f| t.wants(f.name())) {
+                g.total += f.size;
+                g.files_total += !f.is_directory() as u64;
+            }
         }
         let (mut all, mut stopped) = (true, false);
-        let res = r.for_each_entries_with_decision(|e, rd| {
-            use sevenz_rust2::EntryDecision;
-            if e.is_anti_item {
-                return Ok(EntryDecision::Continue);
+        let wanted = |t: &Target, e: &ArchiveEntry| !e.is_anti_item && t.wants(e.name());
+        let mut needed = vec![false; a.blocks.len()];
+        for (f, block) in a.files.iter().zip(&a.stream_map.file_block_index) {
+            if let Some(b) = block.filter(|_| wanted(t, f)) {
+                needed[b] = true;
             }
-            let unix = (e.has_windows_attributes && e.windows_attributes & 0x8000 != 0).then_some(e.windows_attributes >> 16);
-            let link = unix.is_some_and(|m| m & 0o170000 == 0o120000);
-            let what = if link {
+        }
+        // Returns false when the job was stopped.
+        let mut each = |e: &ArchiveEntry, rd: &mut dyn Read| -> Result<bool, Error> {
+            if !wanted(t, e) {
+                return Ok(true);
+            }
+            let unix = seven_mode(e);
+            let what = if is_link_mode(unix) {
                 let mut s = String::new();
                 rd.take(65536).read_to_string(&mut s)?;
                 What::Symlink(s.into())
@@ -627,20 +825,37 @@ impl Worker {
                 name: e.name().to_string(),
                 what,
                 size: e.size,
-                time: e.has_last_modified_date.then(|| e.last_modified_date.into()),
+                time: seven_time(e),
                 mode: unix,
             };
             match self.extract(t, item, rd, true) {
                 Ok(ok) => {
                     all &= ok;
-                    Ok(EntryDecision::Continue)
+                    Ok(true)
                 }
                 Err(Stop) => {
                     stopped = true;
-                    Ok(EntryDecision::Stop)
+                    Ok(false)
                 }
             }
-        });
+        };
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+        let pass = Password::empty();
+        let mut go = || -> Result<(), Error> {
+            // Files packed together must be decoded together; the other blocks are jumped over.
+            for (i, _) in needed.iter().enumerate().filter(|b| *b.1) {
+                if !BlockDecoder::new(threads, i, &a, &pass, &mut src).for_each_entries(&mut each)? {
+                    return Ok(());
+                }
+            }
+            for (f, block) in a.files.iter().zip(&a.stream_map.file_block_index) {
+                if block.is_none() && !each(f, &mut io::empty())? {
+                    return Ok(());
+                }
+            }
+            Ok(())
+        };
+        let res = go();
         if stopped {
             return Err(Stop);
         }
@@ -694,12 +909,8 @@ impl Worker {
                     return Ok(false);
                 }
             };
-            let text = |b: &[u8]| match std::str::from_utf8(b) {
-                Ok(s) => s.to_string(),
-                Err(_) => b.iter().map(|c| Enc::Cp1250.decode(&[*c]).0).collect(),
-            };
-            let name = text(&e.path_bytes());
-            let link = e.link_name_bytes().map(|l| text(&l)).unwrap_or_default();
+            let name = tar_text(&e.path_bytes());
+            let link = e.link_name_bytes().map(|l| tar_text(&l)).unwrap_or_default();
             let kind = e.header().entry_type();
             let what = match kind {
                 tar::EntryType::Directory => What::Dir,
@@ -709,8 +920,7 @@ impl Worker {
                 // Devices, pipes and global headers.
                 _ => continue,
             };
-            let secs = e.header().mtime().unwrap_or(0);
-            let time = SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(secs));
+            let time = tar_time(e.header());
             let item = Item { name, what, size: e.size(), time, mode: e.header().mode().ok() };
             all &= self.extract(t, item, &mut e, false)?;
         }
@@ -726,13 +936,16 @@ impl Worker {
     fn extract(&mut self, t: &mut Target, item: Item, rd: &mut dyn Read, counts: bool) -> Res {
         self.check()?;
         let shown = t.archive.join(&item.name);
-        let Some(rel) = safe_name(&item.name, cfg!(windows)) else {
-            if matches!(item.what, What::Dir) && !item.name.contains("..") {
-                return Ok(true);
+        let rel = match t.place(&item.name) {
+            Place::At(rel) => rel,
+            Place::Other => return Ok(true),
+            Place::Unsafe if matches!(item.what, What::Dir) && !item.name.contains("..") => return Ok(true),
+            Place::Unsafe => {
+                self.broken(&shown, "This name points outside the target directory; the file is not unpacked")?;
+                return Ok(false);
             }
-            self.broken(&shown, "This name points outside the target directory; the file is not unpacked")?;
-            return Ok(false);
         };
+        t.found += 1;
         let dst = t.dir.join(&rel);
         let parent = dst.parent().unwrap_or(t.dir).to_path_buf();
         // A link among the parents could lead the file anywhere.
@@ -758,6 +971,10 @@ impl Worker {
             g.file_done = 0;
             g.file_total = item.size;
             g.files += 1;
+        }
+        if exists(&dst) && same_file::is_same_file(&dst, t.archive).unwrap_or(false) {
+            self.broken(&dst, "This file is the archive that is being unpacked")?;
+            return Ok(false);
         }
         if exists(&dst) && !self.may_replace(&shown, &dst, item.size, item.time)? {
             if counts {
@@ -815,9 +1032,13 @@ impl Worker {
                 }
                 l.clone()
             }
-            What::Hard(n) => match safe_name(n, cfg!(windows)) {
-                Some(r) => t.dir.join(r),
-                None => {
+            What::Hard(n) => match t.place(n) {
+                Place::At(r) => t.dir.join(r),
+                Place::Other => {
+                    self.broken(path, format!("This is another name of {n}; copy that file too"))?;
+                    return Ok(false);
+                }
+                Place::Unsafe => {
                     self.broken(path, "This link points outside the target directory")?;
                     return Ok(false);
                 }
@@ -995,6 +1216,59 @@ mod tests {
         let q = run(Kind::Unpack, vec![(a.join("árvíztűrő.txt"), d.path().join("x"))], &[Answer::Skip]);
         assert!(matches!(q[..], [Ask::Broken { .. }]));
         assert!(!d.path().join("x").exists());
+    }
+
+    /// Files without entries for their directories, hostile names, and hard links.
+    #[test]
+    fn lists_and_picks() {
+        let d = tempfile::tempdir().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let z = d.path().join("a.zip");
+        let mut w = zip::ZipWriter::new(File::create(&z).unwrap());
+        for n in ["../ki.txt", "a/b/c.txt", "a/bb.txt", "/abs.txt"] {
+            w.start_file(n, zip::write::SimpleFileOptions::default()).unwrap();
+            w.write_all(n.as_bytes()).unwrap();
+        }
+        w.finish().unwrap();
+        let l = super::list(&z, &stop).unwrap();
+        let names: Vec<&str> = l.items.iter().map(|i| &i.name[..]).collect();
+        assert_eq!((names, l.refused), (vec!["a/b/c.txt", "a/bb.txt", "abs.txt"], 1));
+        let extract = |a: &Path, picks: &[(&str, PathBuf)]| {
+            let j = super::super::Job::extract(a.into(), picks.iter().map(|p| (p.0.into(), p.1.clone())).collect(), false);
+            let mut n = 0;
+            while j.asks.recv().is_ok() {
+                n += 1;
+                j.answers.send(Answer::Skip).unwrap();
+            }
+            n
+        };
+        // "a/b" is not a prefix of "a/bb.txt".
+        assert_eq!(extract(&z, &[("a/b", d.path().join("o/új"))]), 0);
+        assert_eq!(list(&d.path().join("o")), vec![("új".into(), vec![]), ("új/c.txt".into(), b"a/b/c.txt".to_vec())]);
+        assert_eq!(extract(&z, &[("nincs", d.path().join("o/x"))]), 1);
+
+        let t = d.path().join("h.tar");
+        let mut b = tar::Builder::new(File::create(&t).unwrap());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(1);
+        h.set_mode(0o644);
+        b.append_data(&mut h, "d/egy", &b"x"[..]).unwrap();
+        h.set_size(0);
+        h.set_entry_type(tar::EntryType::Link);
+        b.append_link(&mut h, "d/két", "d/egy").unwrap();
+        b.into_inner().unwrap();
+        assert_eq!(extract(&t, &[("d", d.path().join("h/e"))]), 0);
+        assert_eq!(fs::read(d.path().join("h/e/két")).unwrap(), b"x");
+        assert_eq!(extract(&t, &[("d/két", d.path().join("h/két"))]), 1);
+
+        // A cut tar.gz shows what is before the cut.
+        let a = tree(d.path());
+        let g = d.path().join("g.tar.gz");
+        run(Kind::Pack, vec![(a, g.clone())], &[]);
+        let bytes = fs::read(&g).unwrap();
+        fs::write(&g, &bytes[..bytes.len() / 2]).unwrap();
+        let l = super::list(&g, &stop).unwrap();
+        assert!(l.damage.is_some() && !l.items.is_empty());
     }
 
     #[test]

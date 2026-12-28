@@ -3,9 +3,9 @@ Hold down Alt, Ctrl or Shift: the bottom line shows what F1-F10 do then.
 PANELS
   Tab              other panel
   Up Down          move; Left Right: column, or page in the full view
-  Enter            open directory, run program, open file
+  Enter            open directory or archive, run program, open file
   Ctrl-PgUp        parent directory
-  Ctrl-PgDn        directory under the cursor
+  Ctrl-PgDn        directory under the cursor, or an archive with any name
   Ctrl-\ Ctrl-Home root directory
   Alt-letters      speed search; Ctrl-Enter: next match
   Alt-F1  Alt-F2   drive of the left / right panel
@@ -33,6 +33,12 @@ FILES
   Alt-F6  decompress             Alt-F7   find file
   Alt-F10 directory tree         Alt-F3   built-in viewer
   In the target name * and ? work as in DOS: *.txt to *.bak
+
+ARCHIVES (zip, 7z, tar, tar.gz, gz)
+  Enter on an archive shows its files in the panel, like a directory.
+  F5 copies files and directories out, F3 or Enter views a file.
+  Leave with .. or Ctrl-PgUp. An archive cannot be changed from inside.
+  Commands typed inside an archive run in the directory that holds it.
 
 SORTING
   Ctrl-F3 name   Ctrl-F4 extension   Ctrl-F5 time

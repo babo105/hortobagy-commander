@@ -1,8 +1,10 @@
 //! One file panel: directory contents, cursor, selection and drawing.
 use crate::cell::*;
+use crate::ops::Listing;
 use crate::platform;
+use std::collections::HashMap;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
 #[derive(Clone, Debug)]
@@ -132,8 +134,78 @@ pub struct Look {
     pub align_ext: bool,
 }
 
+/// An archive shown as if it were a directory.
+pub struct ArcView {
+    pub path: PathBuf,
+    /// Directory in the archive, with `/` between the parts; empty at its top.
+    pub inner: String,
+    list: Listing,
+    stamp: Option<Stamp>,
+}
+
+pub type Stamp = (u64, Option<SystemTime>);
+
+/// Tells whether a file has changed.
+pub fn stamp(p: &Path) -> Option<Stamp> {
+    std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()))
+}
+
+impl ArcView {
+    /// Name of an entry of the shown directory in the whole archive.
+    pub fn key(&self, name: &str) -> String {
+        if self.inner.is_empty() { name.into() } else { format!("{}/{name}", self.inner) }
+    }
+
+    fn has_dir(&self, dir: &str) -> bool {
+        dir.is_empty()
+            || self.list.items.iter().any(|i| match i.name.strip_prefix(dir) {
+                Some("") => i.dir,
+                Some(rest) => rest.starts_with('/'),
+                None => false,
+            })
+    }
+
+    fn entries(&self) -> Vec<Entry> {
+        let new = |name: &str, dir, link, size, time| Entry {
+            os: name.into(),
+            name: name.into(),
+            dir,
+            link,
+            hidden: !cfg!(windows) && name.starts_with('.') && name != "..",
+            exec: false,
+            size,
+            time,
+            sel: false,
+        };
+        let mut v = vec![new("..", true, false, 0, self.stamp.and_then(|s| s.1))];
+        let mut at: HashMap<&str, usize> = HashMap::new();
+        let prefix = self.key("");
+        for i in &self.list.items {
+            let Some(rest) = i.name.strip_prefix(&prefix) else { continue };
+            // Many archives do not list their directories, only the files in them.
+            let (name, e) = match rest.split_once('/') {
+                Some((d, _)) => (d, new(d, true, false, 0, None)),
+                None => (rest, new(rest, i.dir, i.link, i.size, i.time)),
+            };
+            match at.get(name) {
+                // A repeated name replaces the earlier one, as unpacking does.
+                Some(&k) if rest == name && (i.dir || !v[k].dir) => v[k] = e,
+                Some(&k) if rest != name && !v[k].dir => v[k] = e,
+                Some(_) => {}
+                None => {
+                    at.insert(name, v.len());
+                    v.push(e);
+                }
+            }
+        }
+        v
+    }
+}
+
 pub struct Panel {
+    /// The real directory. With an archive open, the one that holds the archive.
     pub dir: PathBuf,
+    pub arc: Option<ArcView>,
     pub all: Vec<Entry>,
     pub cur: usize,
     pub top: usize,
@@ -210,6 +282,7 @@ impl Panel {
     pub fn new(dir: PathBuf, mode: Mode, sort: Sort) -> Panel {
         Panel {
             dir,
+            arc: None,
             all: vec![],
             cur: 0,
             top: 0,
@@ -233,6 +306,23 @@ impl Panel {
         self.all.get(self.cur)
     }
 
+    /// What the title shows: the directory, or the place in the archive.
+    pub fn location(&self) -> PathBuf {
+        match &self.arc {
+            Some(a) => a.inner.split('/').filter(|s| !s.is_empty()).fold(a.path.clone(), |p, s| p.join(s)),
+            None => self.dir.clone(),
+        }
+    }
+
+    /// Shows the contents of an archive in the current directory.
+    pub fn open_archive(&mut self, path: PathBuf, list: Listing, stamp: Option<Stamp>, look: Look) {
+        self.arc = Some(ArcView { path, inner: String::new(), list, stamp });
+        self.all.clear();
+        self.cur = 0;
+        self.top = 0;
+        self.reload(look);
+    }
+
     pub fn current_path(&self) -> Option<PathBuf> {
         self.current().filter(|e| !e.up()).map(|e| self.dir.join(&e.os))
     }
@@ -251,10 +341,15 @@ impl Panel {
     pub fn reload(&mut self, look: Look) {
         // A directory deleted by someone else: go up to the first one that still exists.
         while !self.dir.is_dir() && self.dir.pop() {}
-        let cur = self.current().map(|e| e.os.clone());
+        let mut cur = self.current().map(|e| e.os.clone());
+        // An archive that was changed or deleted is left: its list is no longer true.
+        if let Some(a) = self.arc.take_if(|a| stamp(&a.path) != a.stamp) {
+            cur = a.path.file_name().map(OsString::from);
+            self.all.clear();
+        }
         let sel: std::collections::HashSet<OsString> =
             self.all.iter().filter(|e| e.sel).map(|e| e.os.clone()).collect();
-        match read_dir(&self.dir) {
+        match self.arc.as_ref().map_or_else(|| read_dir(&self.dir), |a| Ok(a.entries())) {
             Ok(v) => {
                 self.error = None;
                 self.all = v;
@@ -322,19 +417,55 @@ impl Panel {
 
     /// Changes the directory. When going up, the cursor lands on the directory just left.
     pub fn chdir(&mut self, to: &Path, look: Look) -> std::io::Result<()> {
-        let to = platform::normalize(&self.dir.join(to));
+        let from = self.location();
+        let mut rest = to.to_path_buf();
+        if let Some(a) = self.arc.as_ref().filter(|_| !to.has_root() && !to.is_absolute()) {
+            let mut inner: Vec<String> = a.inner.split('/').filter(|s| !s.is_empty()).map(String::from).collect();
+            let mut parts = to.components();
+            let left = loop {
+                match parts.next() {
+                    Some(Component::ParentDir) if inner.pop().is_none() => break true,
+                    Some(Component::Normal(n)) => inner.push(n.to_string_lossy().into_owned()),
+                    // A drive letter.
+                    Some(Component::Prefix(_)) => break true,
+                    Some(_) => {}
+                    None => break false,
+                }
+            };
+            if !left {
+                let inner = inner.join("/");
+                if !a.has_dir(&inner) {
+                    return Err(std::io::Error::other("There is no such directory in the archive"));
+                }
+                self.arc.as_mut().unwrap().inner = inner;
+                self.arrive(&from, look);
+                return Ok(());
+            }
+            // `..` from the top of the archive leads to its directory.
+            if matches!(to.components().next(), Some(Component::ParentDir)) {
+                rest = parts.as_path().to_path_buf();
+            }
+        }
+        let to = platform::normalize(&self.dir.join(rest));
         std::fs::read_dir(&to)?;
-        let from = std::mem::replace(&mut self.dir, to);
+        self.arc = None;
+        self.dir = to;
+        self.arrive(&from, look);
+        Ok(())
+    }
+
+    /// Reads the new place; the cursor lands on the way back to the old one.
+    fn arrive(&mut self, from: &Path, look: Look) {
         self.all.clear();
         self.cur = 0;
         self.top = 0;
         self.reload(look);
-        if let Ok(rest) = from.strip_prefix(&self.dir) {
+        if let Ok(rest) = from.strip_prefix(self.location()) {
             if let Some(c) = rest.components().next() {
                 self.goto(&c.as_os_str().to_os_string());
             }
         }
-        Ok(())
+        self.clamp();
     }
 
     fn page(&self) -> usize {
@@ -439,7 +570,7 @@ impl Panel {
         self.cols = if self.mode == Mode::Full { 1 } else { ((inner + 1) / 13).clamp(1, 3) as usize };
         self.clamp();
 
-        let title = format!(" {} ", cut_left(&self.dir.to_string_lossy(), inner - 4));
+        let title = format!(" {} ", cut_left(&self.location().to_string_lossy(), inner - 4));
         let tw = width(&title);
         b.text(a.x + (a.w - tw) / 2, a.y, inner, &title, if active { 0x30 } else { 0x1B });
 

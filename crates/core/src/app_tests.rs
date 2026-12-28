@@ -290,3 +290,121 @@ fn key_bar_follows_modifiers() {
     assert!(bar(false, false, true).contains("5Copy.. 6RenMov"));
     assert!(bar(false, false, false).contains("5Copy   6RenMov"));
 }
+
+/// Makes `l/<name>` with a directory tree in it, seen from the left panel.
+fn with_archive(name: &str) -> T {
+    let mut t = start();
+    let l = t.d.path().join("l");
+    fs::create_dir_all(l.join("docs/mély")).unwrap();
+    fs::write(l.join("docs/mély/ű.txt"), "mélyen").unwrap();
+    fs::write(l.join("docs/olvass.txt"), "olvass el").unwrap();
+    let items = ["docs", "alma.txt", "beta.rs"].map(|n| (l.join(n), l.join(name))).to_vec();
+    t.a.modals.push(Modal::Job(Job::start(Kind::Pack, items, false), Instant::now()));
+    t.settle();
+    fs::remove_dir_all(l.join("docs")).unwrap();
+    assert!(t.a.panels[0].goto(&name.into()));
+    t
+}
+
+#[test]
+fn walks_in_archives_and_copies_out() {
+    for name in ["x.zip", "x.7z", "x.tar", "x.tar.gz"] {
+        let mut t = with_archive(name);
+        t.k(K::Enter);
+        let names: Vec<String> = t.a.panels[0].all.iter().map(|e| e.name.clone()).collect();
+        assert_eq!(names, ["..", "docs", "alma.txt", "beta.rs"], "{name}");
+        assert!(t.screen().contains(name));
+        // A directory.
+        t.k(K::Down).k(K::F(5));
+        assert!(t.screen().contains("Copy \"docs\" to"));
+        t.k(K::Enter);
+        assert_eq!(fs::read_to_string(t.d.path().join("r/docs/mély/ű.txt")).unwrap(), "mélyen", "{name}");
+        assert!(!t.has("r/alma.txt"), "{name}");
+        // A file from a deeper place under a new name; the panel stays where it was.
+        t.k(K::Enter);
+        assert_eq!(t.on(), "..");
+        t.k(K::End).k(K::F(5));
+        assert_eq!(t.on(), "olvass.txt");
+        t.key(Key::ctrl(K::Char('y'))).typed("../r/uj.md").k(K::Enter);
+        assert_eq!(fs::read_to_string(t.d.path().join("r/uj.md")).unwrap(), "olvass el", "{name}");
+        // A second copy asks first.
+        t.k(K::F(5));
+        t.key(Key::ctrl(K::Char('y'))).typed("../r/uj.md").k(K::Enter);
+        assert!(t.screen().contains("The following file exists"), "{name}");
+        t.k(K::Esc);
+        // Back up, and out to the archive itself.
+        t.key(Key::ctrl(K::PgUp));
+        assert_eq!(t.on(), "docs");
+        t.k(K::Home).k(K::Enter);
+        assert_eq!(t.on(), name);
+        assert!(t.a.panels[0].arc.is_none());
+    }
+}
+
+#[test]
+fn views_files_in_archives() {
+    let mut t = with_archive("x.zip");
+    t.k(K::Enter).k(K::Down).k(K::Down).k(K::Ins).k(K::Up).k(K::Enter);
+    let Some(Modal::View(v)) = t.a.modals.last() else { panic!("{}", t.screen()) };
+    let temp = v.temp.as_ref().unwrap().path().to_path_buf();
+    assert!(temp.exists());
+    let s = t.screen();
+    assert!(s.contains("piros") && s.contains("x.zip"), "{s}");
+    t.k(K::Esc);
+    assert!(!temp.exists());
+    // Viewing leaves the selection alone.
+    assert!(t.screen().contains("1 selected file"));
+}
+
+#[test]
+fn archives_are_read_only() {
+    let mut t = with_archive("x.zip");
+    t.k(K::Enter).k(K::End);
+    assert_eq!(t.on(), "beta.rs");
+    // The real directory has a file with the same name.
+    for n in [2, 4, 6, 7, 8] {
+        t.k(K::F(n));
+        assert!(t.screen().contains("cannot be changed"), "F{n}");
+        t.k(K::Enter);
+        assert!(t.a.modals.is_empty());
+    }
+    assert!(t.has("l/beta.rs"));
+    t.k(K::Tab).k(K::Tab).key(Key::ctrl(K::Char('q')));
+    t.screen();
+    t.key(Key::ctrl(K::Char('l')));
+    t.screen();
+}
+
+#[test]
+fn copying_into_an_archive_is_refused() {
+    let mut t = with_archive("x.zip");
+    t.k(K::Enter).k(K::Tab);
+    fs::write(t.d.path().join("r/f"), "").unwrap();
+    t.key(Key::ctrl(K::Char('r'))).k(K::End).k(K::F(5));
+    assert!(t.screen().contains("cannot be added"));
+}
+
+#[test]
+fn leaves_an_archive_that_changed() {
+    let mut t = with_archive("x.zip");
+    t.k(K::Enter);
+    fs::write(t.d.path().join("l/x.zip"), "nem archívum").unwrap();
+    t.a.event(Event::Focus);
+    assert_eq!(t.on(), "x.zip");
+    assert!(t.a.panels[0].arc.is_none());
+    t.k(K::Enter);
+    // The message may be broken into lines anywhere.
+    let s = t.screen();
+    assert!(s.contains(" Error ") && s.contains("tar.gz"), "{s}");
+    t.k(K::Enter);
+    // Any name can be tried with Ctrl-PgDn; typed absolute paths leave an archive.
+    let mut t = with_archive("x.zip");
+    fs::rename(t.d.path().join("l/x.zip"), t.d.path().join("l/x.dat")).unwrap();
+    t.key(Key::ctrl(K::Char('r'))).k(K::End);
+    t.a.panels[0].goto(&"x.dat".into());
+    t.key(Key::ctrl(K::PgDn));
+    assert!(t.a.panels[0].arc.is_some());
+    let r = t.d.path().join("r");
+    t.a.run(&format!("cd {}", r.display()));
+    assert!(t.a.panels[0].arc.is_none() && t.a.cwd().ends_with("r"), "{}", t.screen());
+}

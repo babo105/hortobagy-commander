@@ -7,14 +7,17 @@ use crate::edit::LineEdit;
 use crate::editor::{EdOut, Editor};
 use crate::find::Find;
 use crate::key::*;
-use crate::ops::{self, Answer, Ask, Job, Kind};
-use crate::panel::*;
-use crate::platform;
+use crate::ops::{self, Answer, Ask, Job, Kind, Listing};
+use crate::panel::{self, *};
+use crate::platform::{self, TempDir};
 use crate::tree::Tree;
 use crate::viewer::Viewer;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// What the core asks from the terminal or window around it.
@@ -82,6 +85,8 @@ enum Act {
     Delete(PathBuf, Vec<OsString>),
     Pack(PathBuf, Vec<OsString>),
     Unpack(PathBuf, Vec<OsString>),
+    /// Archive, and pairs of the shown name and the name in the archive.
+    Extract(PathBuf, PathBuf, Vec<(OsString, String)>),
     Mkdir,
     EditNew,
     Select(bool),
@@ -109,6 +114,26 @@ struct Search {
     list: ListBox,
 }
 
+/// An archive whose list of files is being read in the background.
+struct Reading {
+    panel: usize,
+    path: PathBuf,
+    stamp: Option<Stamp>,
+    cancel: Arc<AtomicBool>,
+    result: Receiver<Result<Listing, String>>,
+    since: Instant,
+}
+
+/// A file of an archive on its way to the viewer.
+struct Viewing {
+    dir: TempDir,
+    name: String,
+    /// The path shown in the title.
+    shown: PathBuf,
+}
+
+const READ_ONLY: &str = "Inside an archive you can view files (F3) and copy them out (F5). It cannot be changed here.";
+
 enum Modal {
     Dialog(Dialog, Act),
     List(ListBox, ListAct),
@@ -118,6 +143,7 @@ enum Modal {
     View(Box<Viewer>),
     Edit(Box<Editor>),
     Job(Job, Instant),
+    Reading(Reading),
 }
 
 pub struct App {
@@ -133,6 +159,7 @@ pub struct App {
     hidden_both: bool,
     run_since: Option<Instant>,
     modals: Vec<Modal>,
+    viewing: Option<Viewing>,
     quick: Option<String>,
     trees: [Option<Tree>; 2],
     peek: Option<Result<Viewer, String>>,
@@ -177,6 +204,7 @@ impl App {
             hidden_both: false,
             run_since: None,
             modals: vec![],
+            viewing: None,
             quick: None,
             trees: [None, None],
             peek: None,
@@ -221,7 +249,7 @@ impl App {
     pub fn busy(&self) -> bool {
         self.console.running()
             || self.modals.iter().any(|m| match m {
-                Modal::Job(..) => true,
+                Modal::Job(..) | Modal::Reading(_) => true,
                 Modal::Find(s) => s.find.is_some(),
                 _ => false,
             })
@@ -489,8 +517,15 @@ impl App {
             match key.k {
                 K::PgUp => self.chdir(Path::new("..")),
                 K::PgDn => {
-                    if let Some(e) = self.cur().current().filter(|e| e.dir).map(|e| e.os.clone()) {
-                        self.chdir(Path::new(&e));
+                    let Some(e) = self.cur().current().cloned() else { return true };
+                    if e.dir {
+                        self.chdir(Path::new(&e.os));
+                    } else if self.panels[self.active].arc.is_some() {
+                        self.enter();
+                    } else {
+                        // Any archive, whatever its name is.
+                        let p = self.cwd().join(&e.os);
+                        self.open_archive(p);
                     }
                 }
                 K::Char('\\') | K::Home => {
@@ -601,10 +636,19 @@ impl App {
         if e.dir {
             return self.chdir(Path::new(&e.os));
         }
+        if self.panels[self.active].arc.is_some() {
+            if ops::Format::opens(&e.name) {
+                return self.message("Archive", "This archive is inside another one. Copy it out first (F5).");
+            }
+            return self.view_packed();
+        }
         let path = self.cwd().join(&e.os);
         let ext = std::fs::read_to_string(platform::config_dir().join("nc.ext")).unwrap_or_default();
         if let Some(c) = config::parse_ext(&ext, &e.name) {
             return self.run_macros(&[c]);
+        }
+        if ops::Format::opens(&e.name) {
+            return self.open_archive(path);
         }
         if e.exec && !platform::is_gui_program(&path) {
             let n = platform::quote(&e.name);
@@ -612,6 +656,74 @@ impl App {
         }
         if let Err(e) = platform::open(&path) {
             self.error(e);
+        }
+    }
+
+    /// Reads the names in an archive, then shows them in the active panel.
+    fn open_archive(&mut self, path: PathBuf) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, result) = channel();
+        let (p, c) = (path.clone(), cancel.clone());
+        let stamp = panel::stamp(&path);
+        std::thread::spawn(move || drop(tx.send(ops::list(&p, &c))));
+        let r = Reading { panel: self.active, path, stamp, cancel, result, since: Instant::now() };
+        // Most archives are ready at once. A big tar.gz has to be decompressed to the end.
+        match r.result.recv_timeout(Duration::from_millis(100)) {
+            Ok(l) => self.show_archive(r, l),
+            Err(_) => self.modals.push(Modal::Reading(r)),
+        }
+    }
+
+    fn show_archive(&mut self, r: Reading, list: Result<Listing, String>) {
+        let list = match list {
+            Ok(l) => l,
+            Err(e) => return self.error(format!("{}: {e}", r.path.display())),
+        };
+        let mut notes = vec![];
+        if let Some(e) = &list.damage {
+            notes.push(format!("The archive is damaged; only the files before the error are shown ({e})."));
+        }
+        if list.refused > 0 {
+            notes.push(format!("{} files are not shown: their names point outside the archive.", list.refused));
+        }
+        let look = self.look();
+        self.panels[r.panel].open_archive(r.path, list, r.stamp, look);
+        self.peek_path = None;
+        if !notes.is_empty() {
+            self.error(notes.join(" "));
+        }
+    }
+
+    /// Unpacks the file under the cursor to a temporary directory and views it.
+    fn view_packed(&mut self) {
+        let p = &self.panels[self.active];
+        let (Some(a), Some(e)) = (&p.arc, p.current()) else { return };
+        if e.dir || !p.is_list() {
+            return;
+        }
+        let dir = match TempDir::new() {
+            Ok(d) => d,
+            Err(e) => return self.error(e),
+        };
+        let picks = vec![(a.key(&e.name), dir.path().join(&e.os))];
+        let job = Job::extract(a.path.clone(), picks, false);
+        self.viewing = Some(Viewing { dir, name: e.name.clone(), shown: p.location().join(&e.os) });
+        self.modals.push(Modal::Job(job, Instant::now()));
+    }
+
+    /// The temporary file is ready, unless unpacking failed or was stopped.
+    fn view_ready(&mut self, v: Viewing) {
+        let file = v.dir.path().join(&v.name);
+        if std::fs::symlink_metadata(&file).is_err() {
+            return;
+        }
+        match Viewer::open(&file) {
+            Ok(mut w) => {
+                w.path = v.shown;
+                w.temp = Some(v.dir);
+                self.modals.push(Modal::View(Box::new(w)));
+            }
+            Err(e) => self.error(format!("{}: {e}", v.shown.display())),
         }
     }
 
@@ -699,8 +811,14 @@ impl App {
         }
         let mut reload = false;
         let mut question = None;
+        let mut read = None;
         for m in &mut self.modals {
             match m {
+                Modal::Reading(r) => match r.result.try_recv() {
+                    Ok(l) => read = Some(l),
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => read = Some(Err("The archive cannot be read".into())),
+                },
                 Modal::Job(j, _) => {
                     if let Ok(q) = j.asks.try_recv() {
                         question = Some(q);
@@ -723,8 +841,18 @@ impl App {
                 _ => {}
             }
         }
+        if let Some(l) = read {
+            if let Some(i) = self.modals.iter().position(|m| matches!(m, Modal::Reading(_))) {
+                if let Modal::Reading(r) = self.modals.remove(i) {
+                    self.show_archive(r, l);
+                }
+            }
+        }
         if let Some(q) = question {
             self.job_question(q);
+        } else if let Some(v) = self.viewing.take_if(|_| reload) {
+            self.modals.retain(|m| !matches!(m, Modal::Job(..) | Modal::Dialog(_, Act::Job(_))));
+            self.view_ready(v);
         } else if reload {
             // A question of the job may still be on top when it was stopped.
             self.modals.retain(|m| !matches!(m, Modal::Job(..) | Modal::Dialog(_, Act::Job(_))));
@@ -816,12 +944,20 @@ impl App {
         if names.is_empty() {
             return;
         }
-        let o = &self.panels[1 - self.active];
-        let same = o.dir == self.panels[self.active].dir;
+        let (p, o) = (&self.panels[self.active], &self.panels[1 - self.active]);
+        if o.arc.is_some() && p.arc.is_none() && !here {
+            return self.message(
+                "Copy",
+                "The other panel shows an archive, and files cannot be added to it. Alt-F5 makes a new archive.",
+            );
+        }
+        // From an archive to an archive: next to the source archive.
+        let same = o.dir == p.dir && p.arc.is_none();
+        let other = if o.arc.is_some() { &p.dir } else { &o.dir };
         let to = if here || same {
             if let [n] = &names[..] { n.to_string_lossy().into_owned() } else { String::new() }
         } else {
-            o.dir.to_string_lossy().into_owned()
+            other.to_string_lossy().into_owned()
         };
         let (title, verb) = if kind == Kind::Copy { ("Copy", "Copy") } else { ("Rename", "Rename or move") };
         let items = vec![
@@ -831,7 +967,14 @@ impl App {
             Item::Check("Only newer files".into(), false),
         ];
         let dir = self.cwd();
-        self.ask(title, items, &[title, "Cancel"], Act::Transfer(kind, dir, names));
+        let act = match &self.panels[self.active].arc {
+            Some(a) => {
+                let picks = names.into_iter().map(|n| (n.clone(), a.key(&n.to_string_lossy()))).collect();
+                Act::Extract(a.path.clone(), dir, picks)
+            }
+            None => Act::Transfer(kind, dir, names),
+        };
+        self.ask(title, items, &[title, "Cancel"], act);
     }
 
     /// Directory offered as a target: the other panel's.
@@ -880,6 +1023,18 @@ impl App {
 
     pub fn exec(&mut self, c: Cmd) {
         let look = self.look();
+        if self.panels[self.active].arc.is_some() {
+            use Cmd::*;
+            match c {
+                View | ViewIn => return self.view_packed(),
+                Unpack => return self.transfer(Kind::Copy, false),
+                // These would reach files of the real directory that happen to have the same name.
+                Edit | EditIn | EditNew | Move | MoveHere | Mkdir | Delete | Pack | UserMenu | Find => {
+                    return self.message("Archive", READ_ONLY)
+                }
+                _ => {}
+            }
+        }
         match c {
             Cmd::Help => {
                 let mut l = ListBox::new("NC2 Help", HELP.lines().map(String::from).collect());
@@ -1381,6 +1536,12 @@ impl App {
                     j.stop();
                 }
             }
+            Modal::Reading(r) => {
+                if matches!(key.k, K::Esc | K::F(10)) {
+                    r.cancel.store(true, Ordering::Relaxed);
+                    self.modals.pop();
+                }
+            }
         }
     }
 
@@ -1495,6 +1656,17 @@ impl App {
                 }
                 Err(e) => self.error(e),
             },
+            Act::Extract(archive, dir, picks) => {
+                let names: Vec<OsString> = picks.iter().map(|p| p.0.clone()).collect();
+                match ops::plan(&dir, &names, &text) {
+                    Ok(items) => {
+                        let picks = picks.into_iter().zip(items).map(|(p, i)| (p.1, i.1)).collect();
+                        let job = Job::extract(archive, picks, d.check(0));
+                        self.modals.push(Modal::Job(job, Instant::now()));
+                    }
+                    Err(e) => self.error(e),
+                }
+            }
             Act::Delete(dir, names) => {
                 let items = names.iter().map(|n| (dir.join(n), PathBuf::new())).collect();
                 self.modals.push(Modal::Job(Job::start(Kind::Delete, items, false), Instant::now()));
@@ -1731,7 +1903,7 @@ impl App {
                 _ => {}
             },
             Modal::Edit(e) => e.mouse(m, x, y),
-            Modal::Job(..) => {}
+            Modal::Job(..) | Modal::Reading(_) => {}
         }
     }
 
@@ -1860,13 +2032,13 @@ impl App {
         let files: Vec<&Entry> = p.all.iter().filter(|e| !e.dir).collect();
         let bytes: u64 = files.iter().map(|e| e.size).sum();
         put(b, &[(&commas(files.len() as u64), 0x1E), (" files use ", 0x1B), (&commas(bytes), 0x1E), (" bytes in", 0x1B)]);
-        put(b, &[(&cut_left(&p.dir.to_string_lossy(), inner - 2), 0x1B)]);
+        put(b, &[(&cut_left(&p.location().to_string_lossy(), inner - 2), 0x1B)]);
         put(b, &[]);
         if let Some(l) = platform::label(&p.dir) {
             put(b, &[("Volume label: ", 0x1B), (&l, 0x1E)]);
         }
         // The text of the "dirinfo" file belongs to the directory, as in the original.
-        let info = std::fs::read(p.dir.join("dirinfo")).ok().filter(|d| d.len() < 65536);
+        let info = std::fs::read(p.location().join("dirinfo")).ok().filter(|d| d.len() < 65536);
         for x in a.x + 1..a.x + a.w - 1 {
             b.put(x, y, '─', 0x1B);
         }
@@ -1884,10 +2056,19 @@ impl App {
 
     fn draw_peek(&mut self, b: &mut Buf, a: Rect, i: usize) {
         let p = &self.panels[1 - i];
-        let path = if p.is_list() { p.current().map(|e| p.dir.join(&e.os)) } else { None };
+        let e = p.current().filter(|_| p.is_list());
+        let path = e.map(|e| p.location().join(&e.os));
+        let dir = e.is_some_and(|e| e.dir);
+        let packed = p.arc.is_some();
         if path != self.peek_path || self.peek.is_none() {
             self.peek = path.as_ref().map(|x| {
-                if x.is_dir() { Err("Directory".into()) } else { Viewer::open(x).map_err(|e| e.to_string()) }
+                if dir {
+                    Err("Directory".into())
+                } else if packed {
+                    Err("In an archive: press F3 to view".into())
+                } else {
+                    Viewer::open(x).map_err(|e| e.to_string())
+                }
             });
             self.peek_path = path.clone();
         }
@@ -1973,6 +2154,19 @@ impl App {
                 title_line(b, &format!("Edit: {}{star}", e.path.display()), &e.status());
                 key_bar(b, &["Help", "Save", "Mark", "", "Copy", "Cut", "Search", "Delete", "", "Quit"]);
             }
+            Modal::Reading(r) => {
+                b.cursor = None;
+                if r.since.elapsed() < Duration::from_millis(200) {
+                    return;
+                }
+                let a = Rect::centered(60.min(w), 7, w, h - 2);
+                b.shadow(a);
+                b.fill(a, ' ', 0x70);
+                b.frame(Rect::new(a.x + 1, a.y, a.w - 2, a.h), true, 0x70);
+                b.text(a.x + 4, a.y + 2, a.w - 8, "Reading the archive", 0x70);
+                b.text(a.x + 4, a.y + 3, a.w - 8, &cut_left(&r.path.to_string_lossy(), a.w - 8), 0x70);
+                b.text(a.x + a.w / 2 - 5, a.y + a.h - 2, 20, "Esc: stop", 0x70);
+            }
             Modal::Job(j, t) => {
                 b.cursor = None;
                 if t.elapsed() < Duration::from_millis(200) {
@@ -1980,7 +2174,7 @@ impl App {
                 }
                 let g = j.progress.lock().unwrap().clone();
                 let title = match j.kind {
-                    Kind::Copy => "Copy",
+                    Kind::Copy | Kind::Extract => "Copy",
                     Kind::Move => "Rename/Move",
                     Kind::Delete => "Delete",
                     Kind::Pack => "Compress",

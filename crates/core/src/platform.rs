@@ -50,6 +50,29 @@ pub fn root(p: &Path) -> PathBuf {
     p.ancestors().last().filter(|r| !r.as_os_str().is_empty()).map(PathBuf::from).unwrap_or_else(|| "/".into())
 }
 
+/// A private directory, removed when dropped.
+pub struct TempDir(PathBuf);
+
+impl TempDir {
+    pub fn new() -> std::io::Result<TempDir> {
+        let p = temp_beside(&std::env::temp_dir().join("x"));
+        let mut b = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b.create(&p)?;
+        Ok(TempDir(p))
+    }
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// A temporary name next to the target, so that the final rename stays on one volume.
 pub fn temp_beside(dst: &Path) -> PathBuf {
     use std::sync::atomic::{AtomicU32, Ordering};

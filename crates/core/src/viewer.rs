@@ -1,6 +1,7 @@
 //! File viewer (F3) and quick view. Reads only the visible part, so file size does not matter.
 use crate::cell::*;
 use crate::key::{Key, K};
+use crate::platform;
 use crate::text::Enc;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -24,6 +25,8 @@ pub struct Viewer {
     found: Option<(u64, u64)>,
     w: usize,
     h: usize,
+    /// Holds an unpacked file; removed after `file` is closed.
+    pub temp: Option<platform::TempDir>,
 }
 
 struct Line {
@@ -52,6 +55,7 @@ impl Viewer {
             found: None,
             w: 80,
             h: 23,
+            temp: None,
         };
         let len = v.len;
         let head = v.bytes(0, 65536);

@@ -9,7 +9,7 @@ use std::time::SystemTime;
 
 #[path = "archive.rs"]
 mod archive;
-pub use archive::{base_name, Format};
+pub use archive::{base_name, list, Format, Inside, Listing};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -20,6 +20,8 @@ pub enum Kind {
     Pack,
     /// Each source is an archive, each target a directory.
     Unpack,
+    /// Copies some files out of an archive; see `Job::extract`.
+    Extract,
 }
 
 #[derive(Clone, Default)]
@@ -67,6 +69,16 @@ pub struct Job {
 impl Job {
     /// Starts the work. `items` are pairs of source and target; the target is ignored when deleting.
     pub fn start(kind: Kind, items: Vec<(PathBuf, PathBuf)>, newer_only: bool) -> Job {
+        Job::spawn(kind, newer_only, move |w| w.run(items))
+    }
+
+    /// Copies out of an archive. `picks` are pairs of a name in the archive and its target;
+    /// all targets must lie in the same directory.
+    pub fn extract(archive: PathBuf, picks: Vec<(String, PathBuf)>, newer_only: bool) -> Job {
+        Job::spawn(Kind::Extract, newer_only, move |w| w.unpack_some(&archive, picks).map(drop))
+    }
+
+    fn spawn(kind: Kind, newer_only: bool, work: impl FnOnce(&mut Worker) -> Result<(), Stop> + Send + 'static) -> Job {
         let progress = Arc::new(Mutex::new(Progress::default()));
         let cancel = Arc::new(AtomicBool::new(false));
         let (ask_tx, asks) = channel();
@@ -84,7 +96,7 @@ impl Job {
             error: None,
         };
         let thread = std::thread::spawn(move || {
-            let _ = w.run(items);
+            let _ = work(&mut w);
         });
         Job { kind, progress, cancel, asks, answers, thread: Some(thread) }
     }
@@ -221,7 +233,7 @@ impl Worker {
             }
             Kind::Unpack => {
                 for (s, d) in &items {
-                    self.unpack(s, d)?;
+                    self.unpack(s, d, None)?;
                 }
                 return Ok(());
             }
