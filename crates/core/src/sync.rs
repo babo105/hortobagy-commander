@@ -167,7 +167,7 @@ impl Worker {
                     self.progress.lock().unwrap().from = name.clone();
                     let cancel = self.cancel.clone();
                     let same = self.retry(&path[0], |_| {
-                        equal(vfs::open(&path[0])?, vfs::open(&path[1])?, &mut |_| !cancel.load(std::sync::atomic::Ordering::Relaxed))
+                        equal(vfs::open(&path[0])?, vfs::open(&path[1])?, &mut |_| !cancel.stopped())
                     })?;
                     self.check()?;
                     // Skipped: the user decides.

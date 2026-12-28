@@ -1,10 +1,10 @@
 //! Plugins: WebAssembly programs that open more kinds of archives and show more kinds of files.
 //! A plugin sees only the bytes of the one file it is asked about. See docs/plugins.md.
+use crate::brake::Brake;
 use crate::panel;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use wasmi::*;
@@ -172,17 +172,17 @@ fn give_up(mut c: Caller2, ptr: i32, len: i32) -> Result<(), Error> {
 pub struct Session {
     store: Store<Host>,
     instance: Instance,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<Brake>,
     /// How many slices the calls may still take.
     budget: Option<u32>,
 }
 
 impl Plugin {
-    pub fn open(&self, file: &Path, cancel: Arc<AtomicBool>) -> Result<Session, String> {
+    pub fn open(&self, file: &Path, cancel: Arc<Brake>) -> Result<Session, String> {
         self.start(Some(File::open(file).map_err(|e| e.to_string())?), cancel)
     }
 
-    fn start(&self, mut file: Option<File>, cancel: Arc<AtomicBool>) -> Result<Session, String> {
+    fn start(&self, mut file: Option<File>, cancel: Arc<Brake>) -> Result<Session, String> {
         let engine = self.module.engine();
         let len = match &mut file {
             Some(f) => f.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?,
@@ -272,7 +272,7 @@ impl Run<'_> {
     fn step(&mut self) -> io::Result<()> {
         let s = &mut *self.s;
         while let Some(c) = self.call.take() {
-            if s.cancel.load(Ordering::Relaxed) {
+            if s.cancel.stopped() {
                 return Err(io::Error::other("Stopped"));
             }
             let out = |e: &Error| e.downcast_ref::<Out>().map(|o| matches!(o, Out::Full));
@@ -410,7 +410,7 @@ pub mod tests {
         let data: Vec<u8> = (0..100_000u32).map(|i| i as u8).collect();
         std::fs::write(&f, &data).unwrap();
         let p = viewer("x.show").unwrap();
-        let cancel: Arc<AtomicBool> = Arc::default();
+        let cancel: Arc<Brake> = Arc::default();
         let mut s = p.open(&f, cancel.clone()).unwrap();
         let mut b = vec![];
         s.call("hc_view", None).unwrap().read_to_end(&mut b).unwrap();
@@ -418,7 +418,7 @@ pub mod tests {
         let c = cancel.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
-            c.store(true, Ordering::Relaxed);
+            c.stop();
         });
         let e = s.call("hc_extract", Some(5)).unwrap().read_to_end(&mut b).unwrap_err();
         assert_eq!(e.to_string(), "Stopped");

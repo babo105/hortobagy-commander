@@ -1,4 +1,5 @@
 //! Copy, move and delete on a worker thread. The worker asks through a channel when it has to.
+use crate::brake::Brake;
 use crate::secret::Secret;
 use crate::{platform, remote, vfs};
 use std::io;
@@ -98,7 +99,7 @@ pub enum Answer {
 pub struct Job {
     pub kind: Kind,
     pub progress: Arc<Mutex<Progress>>,
-    pub cancel: Arc<AtomicBool>,
+    pub cancel: Arc<Brake>,
     pub asks: Receiver<Ask>,
     pub answers: Sender<Answer>,
     /// Text to show at the end.
@@ -232,7 +233,7 @@ impl Job {
 
     fn spawn(kind: Kind, newer_only: bool, work: impl FnOnce(&mut Worker) -> Res + Send + 'static) -> Job {
         let progress = Arc::new(Mutex::new(Progress::default()));
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(Brake::default());
         let (ask_tx, asks) = channel();
         let (answers, ans_rx) = channel();
         let report = Arc::new(Mutex::new(vec![]));
@@ -267,8 +268,19 @@ impl Job {
     pub fn succeeded(&self) -> bool {
         self.done.load(Ordering::Relaxed)
     }
+    pub fn hold(&self, on: bool) {
+        self.cancel.hold(on);
+    }
+    pub fn held(&self) -> bool {
+        self.cancel.held()
+    }
+    /// Bytes done and all of them, as far as they are known.
+    pub fn bytes(&self) -> (u64, u64) {
+        let g = self.progress.lock().unwrap();
+        (g.done + if g.file_done < g.file_total { g.file_done } else { 0 }, g.total)
+    }
     pub fn stop(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel.stop();
         let _ = self.answers.send(Answer::Cancel);
     }
 }
@@ -288,7 +300,7 @@ struct Worker {
     /// Rights for copied files instead of their own.
     mode: Option<u32>,
     progress: Arc<Mutex<Progress>>,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<Brake>,
     ask: Sender<Ask>,
     ans: Receiver<Answer>,
     // Standing answers after "All" (true) or "Skip all" (false).
@@ -327,7 +339,7 @@ fn real_entry(p: &Path) -> PathBuf {
 
 impl Worker {
     fn check(&self) -> Result<(), Stop> {
-        if self.cancel.load(Ordering::Relaxed) {
+        if self.cancel.stopped() {
             Err(Stop)
         } else {
             Ok(())
@@ -339,7 +351,7 @@ impl Worker {
         self.ask.send(a).map_err(|_| Stop)?;
         match self.ans.recv() {
             Ok(Answer::Cancel) | Err(_) => {
-                self.cancel.store(true, Ordering::Relaxed);
+                self.cancel.stop();
                 Err(Stop)
             }
             Ok(a) => Ok(a),
@@ -588,7 +600,7 @@ impl Worker {
             let (prog, cancel) = (w.progress.clone(), w.cancel.clone());
             let res = vfs::copy_file(src, &tmp, w.mode, sync, &mut |n| {
                 prog.lock().unwrap().file_done = n;
-                !cancel.load(Ordering::Relaxed)
+                !cancel.stopped()
             });
             // The server can be this computer, or have two names: the new file would then replace the
             // source, and moving would delete it.

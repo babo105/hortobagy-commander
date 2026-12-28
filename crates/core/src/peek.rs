@@ -1,4 +1,5 @@
 //! The quick view panel: shows the file under the cursor of the other panel without any key.
+use crate::brake::Brake;
 use crate::cell::*;
 use crate::key::Key;
 use crate::ops::{self, Job};
@@ -7,7 +8,6 @@ use crate::platform::TempDir;
 use crate::viewer::Viewer;
 use crate::{music, plugin};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -40,14 +40,14 @@ enum State {
 pub struct Peek {
     pub path: Option<PathBuf>,
     state: State,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<Brake>,
 }
 
 impl Drop for Peek {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel.stop();
         if let State::Fetch(j, ..) = &self.state {
-            j.cancel.store(true, Ordering::Relaxed);
+            j.cancel.stop();
         }
     }
 }
@@ -57,7 +57,7 @@ fn name_of(p: &Path) -> String {
 }
 
 /// Adds up a directory tree. Links are not followed.
-fn about_dir(p: &Path, stop: &AtomicBool) -> Result<String, String> {
+fn about_dir(p: &Path, stop: &Brake) -> Result<String, String> {
     let (mut files, mut dirs, mut bytes, mut bad) = (0u64, 0u64, 0u64, 0u64);
     let mut large: Vec<(u64, PathBuf)> = vec![];
     let mut todo = vec![p.to_path_buf()];
@@ -67,7 +67,7 @@ fn about_dir(p: &Path, stop: &AtomicBool) -> Result<String, String> {
             continue;
         };
         for e in list.flatten() {
-            if stop.load(Ordering::Relaxed) {
+            if stop.stopped() {
                 return Err(String::new());
             }
             let Ok(m) = e.metadata() else {
@@ -101,7 +101,7 @@ fn about_dir(p: &Path, stop: &AtomicBool) -> Result<String, String> {
     Ok(s)
 }
 
-fn about_archive(p: &Path, stop: &Arc<AtomicBool>) -> Result<String, String> {
+fn about_archive(p: &Path, stop: &Arc<Brake>) -> Result<String, String> {
     let l = ops::list(p, stop).map_err(|e| e.to_string())?;
     let files = l.items.iter().filter(|i| !i.dir);
     let (n, bytes) = files.fold((0, 0), |a, i| (a.0 + 1, a.1 + i.size));
@@ -139,7 +139,7 @@ impl Peek {
         }
     }
 
-    fn text(&self, f: impl FnOnce(&Arc<AtomicBool>) -> Result<String, String> + Send + 'static) -> State {
+    fn text(&self, f: impl FnOnce(&Arc<Brake>) -> Result<String, String> + Send + 'static) -> State {
         let (tx, rx) = channel();
         let c = self.cancel.clone();
         std::thread::spawn(move || drop(tx.send(f(&c))));
@@ -205,7 +205,7 @@ impl Peek {
                     return;
                 }
                 let good = !asks && j.succeeded();
-                j.cancel.store(true, Ordering::Relaxed);
+                j.cancel.stop();
                 let State::Fetch(_, d, name) = std::mem::replace(&mut self.state, State::Note(String::new())) else { return };
                 let f = d.path().join(&name);
                 if !good || !f.is_file() {

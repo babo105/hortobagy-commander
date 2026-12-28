@@ -306,7 +306,7 @@ fn with_archive(name: &str) -> T {
     fs::write(l.join("docs/mély/ű.txt"), "mélyen").unwrap();
     fs::write(l.join("docs/olvass.txt"), "olvass el").unwrap();
     let items = ["docs", "alma.txt", "beta.rs"].map(|n| (l.join(n), l.join(name))).to_vec();
-    t.a.modals.push(Modal::Job(Job::start(Kind::Pack, items, false), Instant::now()));
+    t.a.modals.push(Modal::Job(Work::new(Job::start(Kind::Pack, items, false))));
     t.settle();
     fs::remove_dir_all(l.join("docs")).unwrap();
     assert!(t.a.panels[0].goto(&name.into()));
@@ -993,4 +993,51 @@ fn quick_view_of_everything() {
     };
     assert!(look("hat.txt").0.contains("123456"));
     assert_eq!(look("a.png").1, 1);
+}
+
+#[test]
+fn jobs_in_the_background() {
+    let mut t = start();
+    let r = t.d.path().join("r");
+    fs::write(r.join("alma.txt"), "old").unwrap();
+    // The first one asks, so the second has to wait.
+    t.goto("alma.txt").k(K::F(5)).k(K::Tab).k(K::Tab).k(K::Tab).k(K::Enter);
+    t.goto("beta.rs").k(K::F(5)).k(K::Tab).k(K::Tab).k(K::Tab).k(K::Enter);
+    t.a.tick();
+    let s = t.screen();
+    assert!(t.a.modals.is_empty() && s.contains("2 jobs asks"), "{s}");
+    assert!(!r.join("beta.rs").exists());
+    // Work goes on meanwhile.
+    t.k(K::F(7)).typed("uj").k(K::Enter);
+    assert!(t.d.path().join("l/uj").is_dir());
+    t.key(Key::ctrl(K::F(10)));
+    let s = t.screen();
+    assert!(s.contains("Asks: press Enter") && s.contains("Waits for the one before"), "{s}");
+    // The window of the job with its question.
+    t.k(K::Enter);
+    assert!(t.screen().contains("Overwrite"));
+    t.k(K::Char('o'));
+    assert_eq!(fs::read(r.join("alma.txt")).unwrap(), fs::read(t.d.path().join("l/alma.txt")).unwrap());
+    t.a.tick();
+    t.settle();
+    assert!(r.join("beta.rs").is_file() && t.a.jobs.list.is_empty());
+    t.a.tick();
+    assert!(t.screen().contains("beta"));
+}
+
+#[test]
+fn a_waiting_job_can_be_stopped() {
+    let mut t = start();
+    let r = t.d.path().join("r");
+    fs::write(r.join("alma.txt"), "old").unwrap();
+    t.goto("alma.txt").k(K::F(5)).k(K::Tab).k(K::Tab).k(K::Tab).k(K::Enter);
+    t.goto("beta.rs").k(K::F(5)).k(K::Tab).k(K::Tab).k(K::Tab).k(K::Enter);
+    t.key(Key::ctrl(K::F(10))).k(K::Down).k(K::Del);
+    while t.a.jobs.list.len() > 1 { t.a.tick(); }
+    t.k(K::Del);
+    while !t.a.jobs.list.is_empty() { t.a.tick(); }
+    assert!(!r.join("beta.rs").exists() && fs::read(r.join("alma.txt")).unwrap() == b"old");
+    assert!(t.screen().contains("Nothing is running"));
+    t.k(K::Esc);
+    assert!(t.a.modals.is_empty());
 }

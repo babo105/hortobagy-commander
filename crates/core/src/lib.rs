@@ -6,10 +6,12 @@ pub const NAME: &str = "Hortobágy Commander";
 /// there and 1.0c is 1.0.2.
 pub const VERSION: &str = "1.0c";
 
-pub mod cell;
+pub mod brake;
+mod cell;
 pub mod console;
 pub mod edit;
-pub mod key;
+pub mod jobs;
+mod key;
 pub mod ops;
 pub mod panel;
 pub mod platform;

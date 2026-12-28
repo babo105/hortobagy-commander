@@ -1,4 +1,5 @@
 //! Decompressing and looking into archives. A part of the job worker.
+use crate::brake::Brake;
 use super::{exists, is_link, Ask, Res, Stop, Worker};
 use crate::{platform, plugin};
 use crate::secret::{self, Secret};
@@ -7,7 +8,6 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 use zip::result::ZipError;
@@ -254,7 +254,7 @@ pub(super) fn is_locked(b: &sevenz_rust2::Block) -> bool {
 }
 
 /// Reads the names in an archive.
-pub fn list(p: &Path, cancel: &Arc<AtomicBool>) -> Result<Listing, Fail> {
+pub fn list(p: &Path, cancel: &Arc<Brake>) -> Result<Listing, Fail> {
     let text = |e: &dyn std::fmt::Display| Fail::Other(e.to_string());
     let mut l = Listing::default();
     if let Some(pl) = Format::plugin(p) {
@@ -311,9 +311,9 @@ pub fn list(p: &Path, cancel: &Arc<AtomicBool>) -> Result<Listing, Fail> {
     }
 }
 
-fn list_tar<R: Read>(entries: tar::Entries<R>, l: &mut Listing, cancel: &AtomicBool) -> io::Result<()> {
+fn list_tar<R: Read>(entries: tar::Entries<R>, l: &mut Listing, cancel: &Brake) -> io::Result<()> {
     for e in entries {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.stopped() {
             return Err(io::Error::other("Stopped"));
         }
         let e = e?;
@@ -338,12 +338,12 @@ impl<R: Seek> Seek for Metered<R> {
 pub(super) struct Metered<R> {
     pub inner: R,
     pub count: Arc<dyn Fn(u64) + Send + Sync>,
-    pub cancel: Arc<AtomicBool>,
+    pub cancel: Arc<Brake>,
 }
 
 impl<R: Read> Read for Metered<R> {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
-        if self.cancel.load(Ordering::Relaxed) {
+        if self.cancel.stopped() {
             return Err(io::Error::other("Stopped"));
         }
         let n = self.inner.read(b)?;
@@ -1121,7 +1121,7 @@ mod tests {
     #[test]
     fn lists_and_picks() {
         let d = tempfile::tempdir().unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(Brake::default());
         let z = d.path().join("a.zip");
         let mut w = zip::ZipWriter::new(File::create(&z).unwrap());
         for n in ["../ki.txt", "a/b/c.txt", "a/bb.txt", "/abs.txt"] {

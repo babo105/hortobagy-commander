@@ -1,4 +1,5 @@
 //! The commander itself: ties panels, command line, dialogs and jobs together.
+use crate::brake::Brake;
 use crate::cell::*;
 use crate::config::{self, Config};
 use crate::console::Console;
@@ -6,6 +7,7 @@ use crate::dialog::*;
 use crate::edit::LineEdit;
 use crate::editor::{EdOut, Editor};
 use crate::find::Find;
+use crate::jobs::{self, Jobs, JobsOut, Work};
 use crate::key::*;
 use crate::ops::{self, Answer, Ask, Change, Dest, Fail, Job, Kind, Listing};
 use crate::panel::{self, *};
@@ -24,7 +26,6 @@ use crate::{NAME, VERSION};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -70,6 +71,7 @@ pub enum Cmd {
     Sync,
     Plugins,
     Music,
+    Jobs,
     PullDown,
     Quit,
     Drive(usize),
@@ -168,7 +170,7 @@ struct Reading {
     panel: usize,
     path: PathBuf,
     stamp: Option<Stamp>,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<Brake>,
     result: Receiver<Result<Listing, Fail>>,
     since: Instant,
     /// The archive is open already and has changed.
@@ -225,7 +227,9 @@ enum Modal {
     /// The window of `App::music`.
     Music,
     Edit(Box<Editor>),
-    Job(Job, Instant),
+    Job(Work),
+    /// The window of `App::jobs`.
+    Jobs,
     Reading(Reading),
     Sync(Box<SyncView>),
     Window(Box<dyn Window>),
@@ -259,6 +263,11 @@ pub struct App {
     trees: [Option<Tree>; 2],
     peek: Option<Peek>,
     music: Option<Music>,
+    jobs: Jobs,
+    /// Results of background jobs, shown when no window is open.
+    reports: Vec<Vec<String>>,
+    /// A background job has ended: the panels are read again when no window is open.
+    stale: bool,
     /// Pixels of a character in the window version; a terminal keeps the usual size.
     pub cell: (i32, i32),
     drive_dirs: HashMap<PathBuf, PathBuf>,
@@ -315,6 +324,9 @@ impl App {
             trees: [None, None],
             peek: None,
             music: None,
+            jobs: Jobs::default(),
+            reports: vec![],
+            stale: false,
             cell: (8, 16),
             drive_dirs: HashMap::new(),
             esc: false,
@@ -493,14 +505,15 @@ impl App {
 
     /// The job that is running, under the windows on top of it.
     fn job(&self) -> Option<&Job> {
-        self.modals.iter().rev().find_map(|m| if let Modal::Job(j, _) = m { Some(j) } else { None })
+        self.modals.iter().rev().find_map(|m| if let Modal::Job(j) = m { Some(&j.job) } else { None })
     }
 
     /// True while something runs that changes the screen by itself.
     pub fn busy(&self) -> bool {
         self.console.running()
             || self.modals.iter().any(|m| match m {
-                Modal::Job(..) | Modal::Reading(_) => true,
+                Modal::Job(j) => !j.job.held(),
+                Modal::Reading(_) => true,
                 Modal::Find(s) => s.find.is_some(),
                 Modal::Picture(p) => p.reading(),
                 Modal::Music => self.music.as_ref().is_some_and(|m| m.moving()),
@@ -508,6 +521,7 @@ impl App {
                 _ => false,
             })
             || self.peek.as_ref().is_some_and(|p| p.busy())
+            || self.jobs.busy()
     }
 
     fn message(&mut self, title: &str, text: &str) {
@@ -691,6 +705,7 @@ impl App {
                 7 => Cmd::SortBy(a, Sort::None),
                 8 => Cmd::Sync,
                 9 => Cmd::Connect,
+                10 => Cmd::Jobs,
                 _ => return None,
             },
             (true, false, _, K::Char(c)) => match c {
@@ -933,7 +948,7 @@ impl App {
     }
 
     fn read_archive(&mut self, panel: usize, path: PathBuf, again: bool) {
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(Brake::default());
         let (tx, result) = channel();
         let (p, c) = (path.clone(), cancel.clone());
         let stamp = panel::stamp(&path);
@@ -1015,7 +1030,7 @@ impl App {
             return self.view_ready(v, true);
         }
         self.viewing = Some(v);
-        self.modals.push(Modal::Job(job, Instant::now()));
+        self.push_job(job);
     }
 
     /// Fetches a file of the shown directory of a server.
@@ -1203,6 +1218,23 @@ impl App {
             self.reload_all();
             dirty = true;
         }
+        for w in self.jobs.tick() {
+            let r = std::mem::take(&mut *w.job.report.lock().unwrap());
+            if !r.is_empty() {
+                self.reports.push(r);
+            }
+            self.stale = true;
+            dirty = true;
+        }
+        if self.modals.is_empty() && !self.console.running() {
+            if std::mem::take(&mut self.stale) {
+                self.reload_all();
+            }
+            if self.modals.is_empty() && !self.reports.is_empty() {
+                let r = self.reports.remove(0);
+                self.show_report(r);
+            }
+        }
         let mut reload = false;
         let mut question = None;
         let mut read = None;
@@ -1220,8 +1252,11 @@ impl App {
                     Err(TryRecvError::Empty) => {}
                     Err(TryRecvError::Disconnected) => read = Some((i, Err(Fail::from("The archive cannot be read")))),
                 },
-                Modal::Job(j, _) => {
-                    if let Ok(q) = j.asks.try_recv() {
+                Modal::Job(w) => {
+                    let j = &w.job;
+                    if let Some(q) = w.ask.take() {
+                        question = Some(q);
+                    } else if let Ok(q) = j.asks.try_recv() {
                         question = Some(q);
                     } else if j.finished() {
                         reload = true;
@@ -1286,7 +1321,7 @@ impl App {
         if !report.is_empty() {
             self.show_report(report);
         }
-        if self.modals.is_empty() && !self.unlocked.is_empty() {
+        if self.modals.is_empty() && self.jobs.list.is_empty() && !self.unlocked.is_empty() {
             let open: Vec<&Path> = self.panels.iter().filter_map(|p| p.arc.as_ref()).map(|a| a.path.as_path()).collect();
             secret::keep(&mut self.unlocked, &open);
         }
@@ -1327,7 +1362,7 @@ impl App {
             });
             Item::Text(format!("{} bytes  {}", commas(size), t.unwrap_or_default()))
         };
-        let packing = self.modals.iter().any(|m| matches!(m, Modal::Job(j, _) if j.kind == Kind::Pack));
+        let packing = self.modals.iter().any(|m| matches!(m, Modal::Job(j) if j.job.kind == Kind::Pack));
         use Answer::*;
         let (title, items, buttons, answers): (_, _, &[&str], &'static [Answer]) = match &q {
             Ask::Exists { src, dst, size, time, old } => (
@@ -1421,7 +1456,7 @@ impl App {
             dir: p.location(),
             names,
         };
-        self.ask(title, items, &[title, "Cancel"], Act::Transfer(kind, source));
+        self.ask(title, items, &[title, "Queue", "Cancel"], Act::Transfer(kind, source));
     }
 
     /// Directory offered as a target: the other panel's.
@@ -1440,8 +1475,31 @@ impl App {
         }
     }
 
+    /// Moves the job with the open window to the list.
+    fn to_background(&mut self, queued: bool) {
+        let bound = self.viewing.is_some() || self.visiting.is_some() || self.comparing.is_some() || self.saving.is_some();
+        if bound || !matches!(self.modals.last(), Some(Modal::Job(_))) {
+            return;
+        }
+        if let Some(Modal::Job(w)) = self.modals.pop() {
+            self.jobs.add(w, queued);
+            self.cur().all.iter_mut().for_each(|e| e.sel = false);
+        }
+    }
+
+    fn jobs_out(&mut self, o: JobsOut) {
+        match o {
+            JobsOut::Open => {}
+            JobsOut::Close => drop(self.modals.pop()),
+            JobsOut::Front(w) => {
+                self.modals.pop();
+                self.modals.push(Modal::Job(w));
+            }
+        }
+    }
+
     fn push_job(&mut self, j: Job) {
-        self.modals.push(Modal::Job(j, Instant::now()));
+        self.modals.push(Modal::Job(Work::new(j)));
     }
 
     fn ask_delete(&mut self, trash: bool) {
@@ -1686,6 +1744,7 @@ impl App {
             Cmd::Sync => self.ask_sync(),
             Cmd::Plugins => self.show_plugins(),
             Cmd::Colors => self.modals.push(Modal::Window(Box::new(Colors::new(&self.cfg.theme, self.cfg.colors)))),
+            Cmd::Jobs => self.modals.push(Modal::Jobs),
             Cmd::Music => {
                 if self.music.is_some() {
                     self.modals.push(Modal::Music);
@@ -1695,6 +1754,9 @@ impl App {
             }
             Cmd::PullDown => self.pull_down(),
             Cmd::Quit => {
+                if !self.jobs.list.is_empty() {
+                    return self.close_request();
+                }
                 let items = vec![Item::Text("Do you want to quit the Commander?".into())];
                 self.ask(NAME, items, &["Yes", "No"], Act::Quit);
             }
@@ -1825,6 +1887,7 @@ impl App {
             // Leaving must work even where the settings cannot be written.
             let _ = self.save_setup();
         }
+        self.jobs.stop_all();
         self.console.kill();
         self.requests.push(Request::Quit);
     }
@@ -1834,7 +1897,7 @@ impl App {
         // Saved to the temporary file is not in the archive yet.
         let waiting = self.editing.as_ref().is_some_and(|e| panel::stamp(&e.file) != e.stamp);
         let unsaved = waiting || self.modals.iter().any(|m| matches!(m, Modal::Edit(e) if e.dirty()));
-        if unsaved || self.busy() {
+        if unsaved || self.busy() || !self.jobs.list.is_empty() {
             if !matches!(self.modals.last(), Some(Modal::Dialog(_, Act::Quit))) {
                 let text = if unsaved { "A file is being edited and is not saved." } else { "Something is still running." };
                 let items = vec![Item::Text(text.into()), Item::Text("Do you want to quit the Commander?".into())];
@@ -2145,6 +2208,7 @@ impl App {
             it("Panels on/off", "Ctrl-O", Cmd::BothOnOff),
             it("Compare directories", "", Cmd::Compare),
             it("sYnchronize directories", "Ctrl-F8", Cmd::Sync),
+            it("Background jobs", "Ctrl-F10", Cmd::Jobs),
             it("Music player", "", Cmd::Music),
             it("pluGins", "", Cmd::Plugins),
             it("connecT to SFTP server", "Ctrl-F9", Cmd::Connect),
@@ -2306,9 +2370,18 @@ impl App {
                 let wish = v.key(key);
                 self.grant(wish);
             }
-            Modal::Job(j, _) => {
-                if matches!(key.k, K::Esc | K::F(10)) {
-                    j.stop();
+            Modal::Jobs => {
+                let o = self.jobs.key(key);
+                self.jobs_out(o);
+            }
+            Modal::Job(w) => {
+                match key.k {
+                    K::Char('p' | 'P' | ' ') => w.job.hold(!w.job.held()),
+                    K::Char('b' | 'B') => self.to_background(false),
+                    _ => {}
+                }
+                if let (K::Esc | K::F(10), Some(Modal::Job(w))) = (key.k, self.modals.last()) {
+                    w.job.stop();
                     // Nobody has to wait for a server that does not answer.
                     if self.visiting.take().is_some() {
                         self.modals.pop();
@@ -2317,7 +2390,7 @@ impl App {
             }
             Modal::Reading(r) => {
                 if matches!(key.k, K::Esc | K::F(10)) {
-                    r.cancel.store(true, Ordering::Relaxed);
+                    r.cancel.stop();
                     let (i, again) = (r.panel, r.again);
                     self.modals.pop();
                     if again {
@@ -2432,7 +2505,7 @@ impl App {
     }
 
     fn start_change(&mut self, c: Change, newer_only: bool) {
-        self.modals.push(Modal::Job(Job::change(c, newer_only), Instant::now()));
+        self.push_job(Job::change(c, newer_only));
     }
 
     fn start_transfer(&mut self, kind: Kind, s: Source, text: &str, newer_only: bool) {
@@ -2491,7 +2564,7 @@ impl App {
                 Job::start(kind, items, newer_only)
             }
         };
-        self.modals.push(Modal::Job(job, Instant::now()));
+        self.push_job(job);
     }
 
     fn dialog_out(&mut self, o: Out) {
@@ -2566,7 +2639,12 @@ impl App {
                 self.read_archive(panel, path, again);
             }
             Act::Quit => self.quit(),
-            Act::Transfer(kind, source) => self.start_transfer(kind, source, &text, d.check(0)),
+            Act::Transfer(kind, source) => {
+                self.start_transfer(kind, source, &text, d.check(0));
+                if pick == 1 {
+                    self.to_background(true);
+                }
+            }
             Act::Remove(archive, keys) => self.start_change(Change::Remove(archive, keys), false),
             Act::Delete(dir, names) if d.check(0) => {
                 self.push_job(Job::trash(names.iter().map(|n| dir.join(n)).collect()));
@@ -2605,7 +2683,7 @@ impl App {
             }
             Act::Delete(dir, names) => {
                 let items = names.iter().map(|n| (vfs::join(&dir, n), PathBuf::new())).collect();
-                self.modals.push(Modal::Job(Job::start(Kind::Delete, items, false), Instant::now()));
+                self.push_job(Job::start(Kind::Delete, items, false));
             }
             Act::Pack(dir, names) => {
                 let text = text.trim();
@@ -2650,7 +2728,7 @@ impl App {
                     let base = ops::base_name(&n.to_string_lossy()).to_string();
                     (dir.join(n), if own { to.join(base) } else { to.clone() })
                 });
-                self.modals.push(Modal::Job(Job::start(Kind::Unpack, items.collect(), false), Instant::now()));
+                self.push_job(Job::start(Kind::Unpack, items.collect(), false));
             }
             Act::Mkdir => {
                 let name = text.trim();
@@ -2769,6 +2847,11 @@ impl App {
             return;
         }
         if y == 0 && m == Mouse::Left {
+            if let Some((s, _)) = self.jobs.mark() {
+                if (w - 7 - width(&s)..w - 7).contains(&x) {
+                    return self.modals.push(Modal::Jobs);
+                }
+            }
             self.pull_down();
             return self.modal_mouse(m, x, y);
         }
@@ -2888,6 +2971,10 @@ impl App {
                 let wish = v.mouse(m, x, y);
                 self.grant(wish);
             }
+            Modal::Jobs => {
+                let o = self.jobs.mouse(m, x, y);
+                self.jobs_out(o);
+            }
             Modal::Job(..) | Modal::Reading(_) => {}
         }
     }
@@ -2958,6 +3045,9 @@ impl App {
                     b.text(w - 7, 0, 2, "♪ ", 0x30);
                 }
             }
+            if let Some((s, asks)) = self.jobs.mark() {
+                b.text(w - 7 - width(&s), 0, width(&s), &s, if asks { 0x4F } else { 0x30 });
+            }
         }
         let p = self.prompt();
         let pw = width(&p);
@@ -2974,7 +3064,7 @@ impl App {
         }
         if bar == 1 {
             let labels = match self.mods {
-                (true, false, _) => ["Left", "Right", "Name", "Extens", "Time", "Size", "Unsort", "Sync", "SFTP", ""],
+                (true, false, _) => ["Left", "Right", "Name", "Extens", "Time", "Size", "Unsort", "Sync", "SFTP", "Jobs"],
                 // Windows itself closes the window on Alt-F4.
                 (false, true, _) => [
                     "Left",
@@ -3172,32 +3262,18 @@ impl App {
                 b.text(a.x + 4, a.y + 3, a.w - 8, &cut_left(&r.path.to_string_lossy(), a.w - 8), 0x70);
                 b.text(a.x + a.w / 2 - 5, a.y + a.h - 2, 20, "Esc: stop", 0x70);
             }
-            Modal::Job(j, t) => {
+            Modal::Jobs => self.jobs.draw(b),
+            Modal::Job(k) => {
                 b.cursor = None;
-                if t.elapsed() < Duration::from_millis(200) {
+                if !k.late() {
                     return;
                 }
+                let j = &k.job;
                 let g = j.progress.lock().unwrap().clone();
-                let title = match j.kind {
-                    Kind::Copy | Kind::Extract => "Copy",
-                    Kind::Move => "Rename/Move",
-                    Kind::Delete => "Delete",
-                    Kind::Pack => "Compress",
-                    Kind::Unpack => "Decompress",
-                    Kind::Change => "Update archive",
-                    Kind::Trash => "Delete",
-                    Kind::Visit => "SFTP",
-                    Kind::Render => "View",
-                    Kind::Compare => "Compare",
-                    Kind::Sync => "Synchronize",
-                    Kind::Attrs => "Attributes",
-                    Kind::Split => "Split",
-                    Kind::Join => "Join",
-                    Kind::Sums | Kind::Verify => "Checksums",
-                };
+                let title = jobs::title(j.kind);
                 // These have no target and no bytes to show.
                 let short = matches!(j.kind, Kind::Delete | Kind::Trash | Kind::Attrs | Kind::Visit | Kind::Compare | Kind::Render);
-                let r = Rect::centered(60.min(w), if short { 7 } else { 12 }, w, h - 2);
+                let r = Rect::centered(64.min(w), if short { 7 } else { 12 }, w, h - 2);
                 b.shadow(r);
                 b.fill(r, ' ', 0x70);
                 b.frame(Rect::new(r.x + 1, r.y, r.w - 2, r.h), true, 0x70);
@@ -3208,24 +3284,22 @@ impl App {
                     b.text(x, y, iw, s, 0x70);
                     y += 1;
                 };
-                let bar = |a: u64, t: u64| {
-                    let part = if t == 0 { 0.0 } else { (a as f64 / t as f64).min(1.0) };
-                    let n = ((iw - 5) as f64 * part) as usize;
-                    format!("{}{} {:>3}%", "█".repeat(n), "░".repeat((iw - 5) as usize - n), (part * 100.0) as u32)
-                };
                 put(&cut_left(&g.from, iw));
                 if !short {
                     put("to");
                     put(&cut_left(&g.to, iw));
-                    put(&bar(g.file_done, g.file_total));
+                    put(&jobs::bar(g.file_done, g.file_total, iw));
                     put("");
-                    put(&bar(g.done + if g.file_done < g.file_total { g.file_done } else { 0 }, g.total));
+                    put(&jobs::bar(g.done + if g.file_done < g.file_total { g.file_done } else { 0 }, g.total, iw));
                 }
                 if !matches!(j.kind, Kind::Visit | Kind::Compare | Kind::Render) {
                     put(&format!("{} of {} files, {} bytes", commas(g.files), commas(g.files_total), commas(g.total)));
                 }
-                put("");
-                b.text(x + iw / 2 - 5, r.y + r.h - 2, 20, "Esc: stop", 0x70);
+                let bound = matches!(j.kind, Kind::Visit | Kind::Compare | Kind::Render) || self.viewing.is_some() || self.saving.is_some();
+                let keys = if bound { "Esc stop" } else { "B background   P pause   Esc stop" };
+                let state = k.pace.text(j);
+                b.text(x, r.y + r.h - 2, iw, keys, 0x70);
+                b.text(x + iw - width(&state), r.y + r.h - 2, width(&state), &state, 0x70);
             }
         }
     }

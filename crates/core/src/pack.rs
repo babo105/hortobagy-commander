@@ -2,6 +2,7 @@
 //!
 //! Files are cut into pieces that are read and compressed by worker threads. This thread asks the
 //! questions and writes the pieces in their order, so the result does not depend on timing.
+use crate::brake::Brake;
 use super::archive::{Format, Metered};
 use super::{exists, Res, Stop, Worker};
 use crate::platform;
@@ -15,7 +16,6 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -714,11 +714,11 @@ fn seven_block(
     list: Small,
     methods: Arc<Vec<EncoderConfiguration>>,
     count: &Arc<dyn Fn(u64) + Send + Sync>,
-    cancel: &Arc<std::sync::atomic::AtomicBool>,
+    cancel: &Arc<Brake>,
 ) -> SevenDone {
     let (mut entries, mut readers, mut done, mut failed) = (vec![], vec![], vec![], vec![]);
     for (i, path, size, entry) in list {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.stopped() {
             return (Ok(None), done, failed);
         }
         let mut data = Vec::with_capacity(size as usize);
