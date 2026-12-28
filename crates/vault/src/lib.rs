@@ -23,5 +23,6 @@ pub use vault::{Info, Opened, Slot, Vault};
 /// Does it look like a container? Reads the first bytes only.
 pub fn is_vault(p: &std::path::Path) -> bool {
     let mut b = [0; 8];
-    std::fs::File::open(p).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b)).is_ok() && &b == head::MAGIC
+    // Opening a pipe would wait for ever.
+    p.is_file() && std::fs::File::open(p).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b)).is_ok() && &b == head::MAGIC
 }

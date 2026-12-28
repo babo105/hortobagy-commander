@@ -76,6 +76,17 @@ pub enum SlotKind {
     PublicKey,
 }
 
+impl std::fmt::Display for SlotKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(match self {
+            SlotKind::Password => "password",
+            SlotKind::PasswordAndFile => "password with a key file",
+            SlotKind::Recovery => "recovery key",
+            SlotKind::PublicKey => "public key",
+        })
+    }
+}
+
 /// A new way to open the container.
 pub enum NewSlot<'a> {
     Password(&'a Password, Kdf),

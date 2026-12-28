@@ -2,7 +2,8 @@
 use crate::cell::*;
 use crate::key::{Key, Mouse, K};
 use crate::text::Enc;
-use std::io::{self, Write};
+use crate::{safe, vfs};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
@@ -86,16 +87,20 @@ fn join(f: &Frag) -> String {
 }
 
 fn mtime(p: &Path) -> Option<SystemTime> {
-    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+    vfs::stat(p).ok()?.time
 }
 
 impl Editor {
     /// Opens a file; a missing one starts empty and is created by saving.
     pub fn open(path: &Path) -> io::Result<Editor> {
-        let data = match std::fs::metadata(path) {
-            Ok(m) if !m.is_file() => return Err(io::Error::other("Not a regular file")),
-            Ok(m) if m.len() > LIMIT => return Err(io::Error::other("The file is too large to edit; use F3 View")),
-            Ok(_) => std::fs::read(path)?,
+        let data = match vfs::stat(path) {
+            Ok(m) if !m.file => return Err(io::Error::other("Not a regular file")),
+            Ok(m) if m.len > LIMIT => return Err(io::Error::other("The file is too large to edit; use F3 View")),
+            Ok(m) => {
+                let mut b = Vec::with_capacity(m.len as usize);
+                vfs::open(path)?.read_to_end(&mut b)?;
+                b
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => vec![],
             Err(e) => return Err(e),
         };
@@ -161,6 +166,12 @@ impl Editor {
                 self.enc = Enc::Utf8;
                 data.extend(text.as_bytes());
             }
+        }
+        if safe::is(&self.path) {
+            safe::replace(&self.path, &data).map_err(|e| e.to_string())?;
+            self.clean = Some(self.undo.len());
+            self.disk_time = mtime(&self.path);
+            return Ok(());
         }
         let write = |p: &Path, new: bool| -> io::Result<()> {
             let mut o = std::fs::OpenOptions::new();

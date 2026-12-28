@@ -1,5 +1,5 @@
 //! The operations of `std::fs` for local paths and for paths on servers.
-use crate::{platform, remote};
+use crate::{platform, remote, safe};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -188,6 +188,12 @@ pub type Source = Box<dyn Stream>;
 
 /// For the viewers. Files of servers are fetched first, so only their copies come here.
 pub fn source(p: &Path) -> io::Result<(Source, u64)> {
+    // Files of containers are never fetched: nothing of them may get on the disk.
+    if safe::is(p) {
+        let r = safe::open(p)?;
+        let n = r.len();
+        return Ok((Box::new(r), n));
+    }
     // Opening a named pipe would wait for ever.
     let m = std::fs::metadata(p)?;
     if !m.is_file() {

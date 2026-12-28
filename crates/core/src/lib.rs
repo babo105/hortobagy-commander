@@ -26,6 +26,7 @@ mod diff;
 pub mod editor;
 mod remote;
 mod rename;
+mod safe;
 mod secret;
 #[cfg(test)]
 mod sftp_server;

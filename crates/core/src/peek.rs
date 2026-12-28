@@ -23,6 +23,8 @@ pub enum Source {
     /// Name in an archive, and size.
     Inside(PathBuf, String, u64),
     Far(PathBuf, u64),
+    /// A file in an encrypted container. Nothing of it may get on the disk.
+    Safe(PathBuf),
     Note(&'static str),
 }
 
@@ -125,6 +127,13 @@ impl Peek {
             if f.is_file() && plugin::viewer(&n).is_none() && !picture::shows(&n) && !music::plays(&n) && !ops::Format::opens(&n) {
                 p.state = view(f, None);
             }
+        } else if let State::Rest(_, Source::Safe(f)) = &p.state {
+            let n = name_of(f);
+            if music::plays(&n) {
+                p.state = State::Note("Press F3 to listen".into());
+            } else if !picture::shows(&n) {
+                p.state = view(f, None);
+            }
         } else if let State::Rest(_, Source::Note(n)) = &p.state {
             p.state = State::Note(n.to_string());
         }
@@ -162,6 +171,7 @@ impl Peek {
                 let (a, k) = (a.clone(), key.clone());
                 self.fetch(key.rsplit('/').next().unwrap_or(key), |to| Job::extract(a, vec![(k, to)], false, false))
             }
+            Source::Safe(p) => State::Picture(Box::new(Picture::open(p, Duration::ZERO))),
             Source::Far(p, _) => self.fetch(&name_of(p), |to| Job::fetch(p.clone(), to)),
             Source::Here(p) => {
                 let (n, f) = (name_of(p), p.clone());

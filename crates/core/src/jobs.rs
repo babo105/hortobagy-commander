@@ -76,6 +76,7 @@ pub fn title(k: Kind) -> &'static str {
         Kind::Unpack => "Decompress",
         Kind::Change => "Update archive",
         Kind::Visit => "SFTP",
+        Kind::Safe => "Encrypted container",
         Kind::Render => "View",
         Kind::Compare => "Compare",
         Kind::Sync => "Synchronize",

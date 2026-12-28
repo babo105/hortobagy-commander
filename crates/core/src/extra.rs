@@ -1,7 +1,7 @@
 //! Trash, attributes, splitting, joining and checksums. A part of the job worker.
 use super::archive::Metered;
 use super::{exists, Renamed, Res, Stop, Worker};
-use crate::{platform, remote, vfs};
+use crate::{platform, remote, safe, vfs};
 use crate::pool::{cores, Pool};
 use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
@@ -273,6 +273,10 @@ impl Worker {
         let mut all = true;
         for p in paths {
             self.show(p, Path::new(""), 0);
+            if safe::in_use(p) {
+                all = self.refuse(p, super::IN_USE)?;
+                continue;
+            }
             all &= self.retry(p, |_| platform::trash(p))?.is_some();
             self.progress.lock().unwrap().files += 1;
         }

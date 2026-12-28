@@ -27,6 +27,8 @@ below, and nothing in the way. It runs on Windows and macOS, in two forms that s
 - Archives open like directories (zip, 7z, tar, tar.gz; gz to read): copy in and out, view, edit, rename, delete.
   Changes go to a new file that replaces the old one only when it is complete.
 - Alt-F5 compresses on all processor cores, Alt-F6 decompresses. Zip and 7z can have a password (AES-256).
+- [Encrypted containers](#encrypted-containers) open like directories: one file that hides names, sizes, times and even
+  the number of the files in it.
 - SFTP servers in the panels (Ctrl-F9): copy, move, view and edit as in any directory. See [SFTP](#sftp).
 - Ctrl-F8 synchronizes two directories, by time or by content, also with a server. You see every step before it starts.
 - File attributes and time, splitting and joining, checksums (SHA-256, SHA-512, SHA-1, MD5, CRC32, BLAKE3).
@@ -45,6 +47,21 @@ Type `user@host:port/path`, or a name from `~/.ssh/config`. The program uses the
 ssh-agent (on Windows also Pageant), then asks for a password. It shows the fingerprint of an unknown server, keeps
 accepted ones in `~/.ssh/known_hosts`, and refuses a server whose key has changed. Passwords stay in memory only.
 `ProxyJump` and `ProxyCommand` are not supported.
+
+### Encrypted containers
+
+Files, Encrypted container makes a `.hcv` file; Enter on it asks for the password and shows the files in the panel.
+
+- AES-256-GCM for everything, Argon2id (1 GiB) for the password, optionally with a key file, and a recovery key to
+  write down.
+- Others can be let in by their public key. That uses X-Wing (ML-KEM-768 with X25519), so recorded containers stay
+  closed to a future quantum computer, too.
+- Every file has its own key. Deleting destroys it: not even the password brings the file back. Copies of the container
+  made earlier still hold it.
+- Viewing and editing put nothing readable on the disk, though the system may still swap memory out. The container
+  closes when no panel shows it, and after 15 minutes without a key.
+- The format has a version and is [described](docs/vault.md); `scripts/vault-read.py` is a second, independent reader.
+  No outside expert has audited it yet.
 
 ## Install
 
@@ -68,6 +85,7 @@ On Linux the headers of ALSA are needed (`libasound2-dev`).
 | Directory | Content |
 |---|---|
 | `crates/core` | Panels, file operations, archives, viewer, editor, menus. Handles all keys and draws a character screen. |
+| `crates/vault` | The encrypted container, without any user interface. |
 | `crates/tui` | Shows that screen in a terminal (crossterm). |
 | `crates/gui` | Shows it in a window (winit, softbuffer). |
 | `plugins` | Example plugins with their Rust library. `scripts/build-plugins.sh` builds them. |

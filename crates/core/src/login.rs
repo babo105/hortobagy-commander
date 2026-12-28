@@ -2,7 +2,7 @@
 use super::{Ask, Res, Stop, Worker};
 use crate::panel::Entry;
 use crate::platform::TempDir;
-use crate::remote;
+use crate::{remote, safe};
 use crate::secret::{secret, Secret};
 use crate::ssh::{self, Got, Known, Opened, Past, Step, Target, Verdict};
 use crate::vfs;
@@ -26,6 +26,9 @@ impl std::fmt::Debug for Reply {
 }
 
 impl Reply {
+    pub fn take(&self) -> Vec<Secret> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
     pub fn set(&self, v: Vec<String>) {
         *self.0.lock().unwrap() = v.into_iter().map(secret).collect();
     }
@@ -63,13 +66,18 @@ impl Worker {
     fn prompt(&mut self, title: &str, text: String, fields: Vec<(String, bool)>) -> Result<Vec<Secret>, Stop> {
         let reply = Reply::default();
         self.question(Ask::Prompt { title: title.into(), text, fields, reply: reply.clone() })?;
-        let v = std::mem::take(&mut *reply.0.lock().unwrap());
-        Ok(v)
+        Ok(reply.take())
     }
 
-    /// Makes sure that the servers of these paths can be used.
+    /// Makes sure that the servers and containers of these paths can be used.
     pub(super) fn reach(&mut self, paths: &[&Path]) -> Res {
-        for (host, _) in paths.iter().filter_map(|p| remote::split(p)) {
+        for (p, (host, _)) in paths.iter().filter_map(|p| Some((p, remote::split(p)?))) {
+            if safe::is(p) {
+                if safe::get(&host).is_none() {
+                    return self.refuse(p, "This container is closed. Open its file first (Enter)");
+                }
+                continue;
+            }
             if !self.login(&host)? {
                 return Ok(false);
             }
@@ -330,6 +338,7 @@ impl Worker {
 
     /// Copies out of an archive to a server, by way of this computer.
     pub(super) fn unpack_far(&mut self, archive: &Path, keys: Vec<String>, names: &[OsString], to: &Path, slash: bool) -> Res {
+        self.warn_of_disk(to)?;
         let t = match TempDir::new() {
             Ok(t) => t,
             Err(e) => return self.refuse(archive, &e.to_string()),
@@ -340,8 +349,18 @@ impl Worker {
         Ok(self.far(super::Kind::Move, t.path(), &names, to, slash)? && all)
     }
 
+    /// The way between an archive and a container leads through the disk.
+    fn warn_of_disk(&mut self, p: &Path) -> Result<(), Stop> {
+        if safe::is(p) {
+            let text = "Between an archive and a container the files are on the disk for a while, not encrypted. Go on?";
+            self.question(Ask::Confirm { title: "Encrypted container".into(), text: text.into() })?;
+        }
+        Ok(())
+    }
+
     /// Copies from a server into an archive.
     pub(super) fn add_far(&mut self, from: Vec<PathBuf>, to: super::Dest, delete: bool) -> Res {
+        self.warn_of_disk(from.first().map_or(Path::new(""), |p| p))?;
         let t = match TempDir::new() {
             Ok(t) => t,
             Err(e) => return self.refuse(&to.archive, &e.to_string()),

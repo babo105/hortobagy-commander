@@ -25,6 +25,7 @@ Macen a `scripts/build-mac.sh` univerzális (Intel és Apple Silicon) programoka
 | Könyvtár | Feladat |
 |---|---|
 | `crates/core` | Panelek, fájlműveletek, nézőke, szerkesztő, menük. Minden billentyűt kezel, és egy karaktercellás képernyőt rajzol. |
+| `crates/vault` | A titkosított tároló, kezelőfelület nélkül. |
 | `crates/tui` | A képernyő kirajzolása terminálra (crossterm). |
 | `crates/gui` | A képernyő kirajzolása ablakba (winit, softbuffer). |
 | `plugins` | Példa bővítmények és a hozzájuk való Rust könyvtár; a `scripts/build-plugins.sh` fordítja őket. |
@@ -55,6 +56,14 @@ F1 mutatja az összes billentyűt. Amit érdemes tudni:
   Az ismeretlen szerver ujjlenyomatát megmutatja, az elfogadottat a `~/.ssh/known_hosts` fájlba írja; ha egy szerver
   kulcsa megváltozott, nem csatlakozik. A jelszó csak a memóriában marad. `ProxyJump` és `ProxyCommand` nincs.
   A szerveren lévő archívumot előbb át kell másolni.
+- Titkosított tároló (`.hcv`): a Files menü Encrypted container pontja készít egyet, Enter megnyitja, és a panelben
+  könyvtárként működik. Kívülről a nevek, méretek, idők és a fájlok száma sem látszik. AES-256-GCM titkosít, a jelszót
+  Argon2id (1 GiB) védi, kérésre kulcsfájllal együtt; a kiírt helyreállító kulcsot érdemes leírni, mert nélküle és a
+  jelszó nélkül a tartalom elveszett. Más is beengedhető a nyilvános kulcsával (X-Wing: ML-KEM-768 és X25519), így egy
+  későbbi kvantumszámítógép ellen is véd. A törlés a fájl kulcsát semmisíti meg, utána a jelszóval sem hozható vissza;
+  a tároló korábbi másolataiban viszont benne marad. A nézegető és a szerkesztő semmit nem ír belőle a lemezre. A tároló
+  bezárul, ha egyik panel sem mutatja, vagy 15 percig nem nyúltak a programhoz. A formátum verziózott és
+  [le van írva](docs/vault.md) (angolul); független szakértő még nem vizsgálta.
 - Háttérműveletek: a másolás ablakában B a háttérbe teszi a munkát, P szünetelteti; a másolás kérdésénél a Queue gomb a
   sor végére állítja. Ctrl-F10 mutatja a listát, a jobb felső sarok pedig azt, hogy hol tartanak. Ha egy háttérben futó
   munka kérdez, megvárja, amíg a listából Enterrel előveszed.
@@ -92,8 +101,8 @@ A `crates/gui/assets` bitképei a Terminus Font 4.x félkövér változatából 
 
 ## Kiadás
 
-A verziószám két helyen van: a `Cargo.toml` fájlban (1.0.1) és a `crates/core/src/lib.rs` `VERSION` sorában (1.0b).
-Kiadni az Actions oldalon a Release munkafolyamat Run workflow gombjával lehet, vagy a `v1.0b` címke feltöltésével.
+A verziószám két helyen van: a `Cargo.toml` fájlban (1.0.2) és a `crates/core/src/lib.rs` `VERSION` sorában (1.0c).
+Kiadni az Actions oldalon a Release munkafolyamat Run workflow gombjával lehet, vagy a `v1.0c` címke feltöltésével.
 A GitHub ekkor lefordítja a Windows és a Mac változatot, aláírja őket, ha az [aláírás](docs/signing.md) be van állítva,
 és kiadást készít belőlük. Beállított aláírásnál csak a `main` ágon indított gomb működik, a címke nem.
 
