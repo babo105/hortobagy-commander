@@ -1170,3 +1170,202 @@ fn hex_editor_and_comparison() {
     t.k(K::Enter);
     assert!(t.a.modals.is_empty());
 }
+
+/// A new container `name` on the left, with its recovery key.
+fn in_safe(name: &str) -> (T, String) {
+    let mut t = start();
+    t.a.exec(Cmd::Safe);
+    t.k(K::Enter);
+    t.typed(name).k(K::Enter);
+    assert!(t.screen().contains("The same again"), "{}", t.screen());
+    t.typed("titok").k(K::Tab).typed("titkos").k(K::Enter);
+    assert!(t.screen().contains("were not the same"), "{}", t.screen());
+    t.typed("titok").k(K::Tab).typed("titok").k(K::Enter);
+    let s = t.screen();
+    let key = s.lines().find(|l| l.matches('-').count() == 7 || l.matches(' ').count() > 7 && l.contains("-")).unwrap_or(&s).to_string();
+    assert!(s.contains("recovery key opens"), "{s}");
+    t.k(K::Enter);
+    (t, key)
+}
+
+fn bytes_in(p: &Path, what: &[u8]) -> bool {
+    fs::read(p).unwrap().windows(what.len()).any(|w| w == what)
+}
+
+#[test]
+fn works_in_a_container() {
+    let (mut t, _) = in_safe("széf");
+    let names = |t: &T, i: usize| t.a.panels[i].all.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+    let file = t.d.path().join("l/széf.hcv");
+    assert!(t.a.base().to_str().unwrap().starts_with("hcv://"), "{}", t.screen());
+    assert!(t.a.cfg.hosts.iter().all(|h| !h.contains("széf")));
+    assert_eq!(names(&t, 0), [".."]);
+
+    // Moved in: gone from the disk, and neither its name nor its content is readable.
+    fs::create_dir_all(t.d.path().join("r/iratok/mély")).unwrap();
+    fs::write(t.d.path().join("r/iratok/mély/szerződés.txt"), "nagyon titkos szöveg").unwrap();
+    t.k(K::Tab).key(Key::ctrl(K::Char('r'))).goto("iratok").k(K::F(6)).k(K::Enter);
+    assert!(!t.has("r/iratok"), "{}", t.screen());
+    assert_eq!(names(&t, 0), ["..", "iratok"]);
+    assert!(!bytes_in(&file, "titkos".as_bytes()) && !bytes_in(&file, "szerz".as_bytes()));
+
+    // Viewed and edited in place.
+    t.k(K::Tab).goto("iratok").k(K::Enter).goto("mély").k(K::Enter).goto("szerződés.txt").k(K::F(3));
+    assert!(t.screen().contains("nagyon titkos szöveg"), "{}", t.screen());
+    assert!(matches!(t.a.modals.last(), Some(Modal::View(v)) if v.temp.is_none()));
+    t.k(K::Esc).k(K::F(4)).typed("Ez ").k(K::F(2)).k(K::F(10));
+    assert!(t.a.modals.is_empty() && t.a.editing.is_none(), "{}", t.screen());
+    assert_eq!(t.on(), "szerződés.txt");
+    t.a.exec(Cmd::PanelMode(1, Mode::Quick));
+    assert!(t.screen().contains("Ez nagyon titkos"), "{}", t.screen());
+    t.a.exec(Cmd::PanelMode(1, Mode::Quick));
+    // Rename, new directory, new file, attributes of the program stay away from the disk.
+    t.key(Key::shift(K::F(6))).typed("uj.txt").k(K::Enter);
+    assert_eq!(t.on(), "uj.txt", "{}", t.screen());
+    t.k(K::F(7)).typed("mappa").k(K::Enter);
+    assert_eq!(names(&t, 0), ["..", "mappa", "uj.txt"]);
+    // Out again.
+    t.goto("uj.txt").k(K::F(5)).k(K::Enter);
+    assert_eq!(fs::read_to_string(t.d.path().join("r/uj.txt")).unwrap(), "Ez nagyon titkos szöveg", "{}", t.screen());
+    t.k(K::F(8));
+    assert!(t.screen().contains("not even the password"), "{}", t.screen());
+    t.k(K::Enter);
+    assert_eq!(names(&t, 0), ["..", "mappa"]);
+
+    // The open container cannot get into itself or be deleted.
+    t.k(K::Tab);
+    let dir = t.d.path().join("l");
+    t.a.chdir(&dir);
+    t.goto("széf.hcv").k(K::F(5)).k(K::Enter);
+    assert!(t.screen().contains("open in a panel"), "{}", t.screen());
+    t.k(K::Esc).key(Key::shift(K::F(8))).k(K::Enter);
+    assert!(t.screen().contains("open in a panel") && file.exists(), "{}", t.screen());
+    t.k(K::Esc);
+    // Things that would need the disk are refused.
+    t.k(K::Tab);
+    t.a.exec(Cmd::Find);
+    assert!(t.screen().contains("does not work"), "{}", t.screen());
+    t.k(K::Enter);
+
+    // Above the root is the file of the container, and the container closes.
+    t.typed("cd /").k(K::Enter).k(K::Home).k(K::Enter);
+    assert_eq!(t.on(), "széf.hcv", "{}", t.screen());
+    t.a.tick();
+    assert!(t.a.safes.is_empty() && safe::at_file(&file).is_none());
+
+    // Again with the password; first with a wrong one.
+    t.k(K::Enter).typed("rossz").k(K::Enter);
+    assert!(t.screen().contains("does not open it"), "{}", t.screen());
+    t.typed("titok").k(K::Enter);
+    assert_eq!(names(&t, 0), ["..", "iratok"], "{}", t.screen());
+    // Nobody is there for a long time.
+    t.a.last_event = Instant::now() - IDLE - Duration::from_secs(1);
+    t.a.tick();
+    assert!(t.a.safes.is_empty() && !t.a.on_server(), "{}", t.screen());
+    t.k(K::Enter);
+    // Stopping at the password leaves everything as it was.
+    t.k(K::Enter).k(K::Esc);
+    assert!(t.a.modals.is_empty() && !t.a.on_server(), "{}", t.screen());
+}
+
+#[test]
+fn keys_of_a_container() {
+    let (mut t, key) = in_safe("kulcsos");
+    let key: String = key.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    let pick = |t: &mut T, n: usize| {
+        t.a.exec(Cmd::Safe);
+        for _ in 0..n {
+            t.k(K::Down);
+        }
+        t.k(K::Enter);
+    };
+    // Another password, then the first is removed.
+    pick(&mut t, 1);
+    t.typed("másik").k(K::Tab).typed("másik").k(K::Enter);
+    pick(&mut t, 0);
+    assert!(t.screen().contains("Recovery key (recovery key)"), "{}", t.screen());
+    t.k(K::Enter).typed("y");
+    assert!(t.a.modals.is_empty(), "{}", t.screen());
+    // The own key, which then opens the container.
+    let mine = platform::config_dir().join("my.hck");
+    let _ = fs::remove_file(&mine);
+    pick(&mut t, 8);
+    t.typed("enyém").k(K::Tab).typed("enyém").k(K::Enter).typed("Teszt Elek").k(K::Enter);
+    assert!(t.screen().contains("Your public key: Teszt Elek.hcvpub"), "{}", t.screen());
+    t.k(K::Enter);
+    fs::rename(t.d.path().join("l/Teszt Elek.hcvpub"), t.d.path().join("r/te.hcvpub")).unwrap();
+    pick(&mut t, 2);
+    t.typed("te.hcvpub").k(K::Enter);
+    assert!(t.screen().contains("Teszt Elek will be able"), "{}", t.screen());
+    t.typed("y");
+    for (pass, good) in [("titok", false), (&key[..], true), ("másik", true), ("enyém", true)] {
+        t.a.exec(Cmd::Safe);
+        for _ in 0..7 {
+            t.k(K::Down);
+        }
+        t.k(K::Enter);
+        t.a.tick();
+        assert!(t.a.safes.is_empty() && t.on() == "kulcsos.hcv", "{}", t.screen());
+        t.k(K::Enter).typed(pass).k(K::Enter);
+        if !good {
+            assert!(t.screen().contains("does not open it"), "{}", t.screen());
+            t.typed("másik").k(K::Enter);
+        }
+        assert!(t.a.on_server(), "{pass}: {}", t.screen());
+    }
+    let _ = fs::remove_file(&mine);
+    // Space, check, new keys.
+    fs::write(t.d.path().join("r/nagy"), vec![7; 200_000]).unwrap();
+    t.k(K::Tab).key(Key::ctrl(K::Char('r'))).goto("nagy").k(K::F(5)).k(K::Enter).k(K::Tab).goto("nagy");
+    let file = t.d.path().join("l/kulcsos.hcv");
+    t.k(K::F(8)).k(K::Enter);
+    let before = fs::metadata(&file).unwrap().len();
+    pick(&mut t, 4);
+    assert!(fs::metadata(&file).unwrap().len() + 200_000 <= before, "{}", t.screen());
+    pick(&mut t, 5);
+    assert!(t.screen().contains("is whole"), "{}", t.screen());
+    t.k(K::Enter);
+    pick(&mut t, 6);
+    t.typed("y").typed("új").k(K::Tab).typed("új").k(K::Enter);
+    assert!(t.screen().contains("recovery key opens"), "{}", t.screen());
+    t.k(K::Enter).k(K::F(7)).typed("még").k(K::Enter);
+    assert_eq!(t.on(), "még", "{}", t.screen());
+    t.a.quit();
+    assert!(t.a.requests.contains(&Request::Quit) && safe::at_file(&file).is_none());
+}
+
+#[test]
+fn containers_and_the_rest() {
+    let (mut t, _) = in_safe("sok");
+    let r = t.d.path().join("r");
+    // More than what is deleted at once after a move.
+    fs::create_dir_all(r.join("sok/al")).unwrap();
+    for i in 0..600 {
+        fs::write(r.join(format!("sok/al/{i}")), format!("{i}. fájl")).unwrap();
+    }
+    t.k(K::Tab).key(Key::ctrl(K::Char('r'))).goto("sok").k(K::F(6)).k(K::Enter);
+    assert!(!t.has("r/sok") && t.a.modals.is_empty(), "{}", t.screen());
+    let dir = t.a.panels[0].base();
+    let list = vfs::read_dir(&vfs::join(&vfs::join(&dir, "sok"), "al")).unwrap();
+    assert!(list.len() == 600 && list.iter().all(|e| e.1.len > 7), "{}", list.len());
+    // Between an archive and the container only after a question.
+    let mut z = zip::ZipWriter::new(fs::File::create(r.join("z.zip")).unwrap());
+    z.start_file("kép.svg", zip::write::SimpleFileOptions::default()).unwrap();
+    std::io::Write::write_all(&mut z, br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"/>"#).unwrap();
+    z.finish().unwrap();
+    t.key(Key::ctrl(K::Char('r'))).goto("z.zip").k(K::Enter).goto("kép.svg").k(K::F(5)).k(K::Enter);
+    assert!(t.screen().contains("not encrypted"), "{}", t.screen());
+    t.k(K::Enter);
+    assert_eq!(t.a.panels[0].all.len(), 2, "{}", t.screen());
+    t.k(K::F(5)).k(K::Enter).typed("y");
+    assert_eq!(t.a.panels[0].all.len(), 3, "{}", t.screen());
+    // Pictures without a temporary file, and synchronizing out.
+    t.k(K::Tab).goto("kép.svg").k(K::F(3));
+    assert!(matches!(t.a.modals.last(), Some(Modal::Picture(p)) if p.temp.is_none()), "{}", t.screen());
+    t.k(K::Esc);
+    assert_eq!(t.on(), "kép.svg");
+    t.k(K::Tab).key(Key::ctrl(K::PgUp)).k(K::Tab).key(Key::ctrl(K::F(8))).k(K::Enter);
+    assert!(matches!(t.a.modals.last(), Some(Modal::Sync(_))), "{}", t.screen());
+    t.k(K::Enter).k(K::Enter);
+    assert!(t.has("r/sok/al/599") && t.has("r/kép.svg"), "{}", t.screen());
+}

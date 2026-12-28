@@ -4,8 +4,8 @@ Quick view (Ctrl-Q) and the viewer (F3) colour source files. Each language is a 
 in [`crates/core/languages`](../crates/core/languages). To add a language or change one, put a file with the extension
 `.lang` into the `languages` directory next to `hc.ini` and start the program again:
 
-- Windows: `%APPDATA%\HortobagyCommander\languages`
-- macOS: `~/Library/Application Support/HortobagyCommander/languages`
+- Windows: `%APPDATA%\Hortobagy Commander\languages`
+- macOS: `~/Library/Application Support/Hortobagy Commander/languages`
 
 Your files win over the built-in ones for the same file names. A file with a mistake is left out.
 

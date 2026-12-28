@@ -1,6 +1,8 @@
 //! Files on SFTP servers. They have paths like `sftp://user@host/dir/file`, so that most of the
 //! program does not have to know about them; see `vfs`. Everything here blocks.
+//! Open encrypted containers, `hcv://name/dir/file`, take the same way; see `safe`.
 use crate::panel::Entry;
+use crate::safe;
 use crate::ssh::{self, Client, Past};
 use crate::vfs::Meta;
 use russh_sftp::client::error::Error;
@@ -44,20 +46,24 @@ fn os(b: Vec<u8>) -> OsString {
 }
 
 pub fn is(p: &Path) -> bool {
-    bytes(p).starts_with(b"sftp:/")
+    bytes(p).starts_with(b"sftp:/") || safe::is(p)
 }
 
-/// Host (with user and port, as typed) and path. An empty path is the home directory.
+fn scheme(p: &Path) -> &'static str {
+    if safe::is(p) { safe::SCHEME } else { "sftp" }
+}
+
+/// Host (with user and port, as typed) or container, and path. An empty path is the home directory.
 pub fn split(p: &Path) -> Option<(String, Vec<u8>)> {
     let b = bytes(p);
-    let b = b.strip_prefix(b"sftp:/")?;
+    let b = b.strip_prefix(b"sftp:/").or_else(|| b.strip_prefix(b"hcv:/"))?;
     let b = &b[b.iter().take_while(|c| **c == b'/').count()..];
     let n = b.iter().position(|c| *c == b'/').unwrap_or(b.len());
     (n > 0).then(|| (String::from_utf8_lossy(&b[..n]).into_owned(), b[n..].to_vec()))
 }
 
-fn make(host: &str, path: &[u8]) -> PathBuf {
-    os([b"sftp://", host.as_bytes(), path].concat()).into()
+fn make(scheme: &str, host: &str, path: &[u8]) -> PathBuf {
+    os([scheme.as_bytes(), b"://", host.as_bytes(), path].concat()).into()
 }
 
 /// Resolves `.` and `..`.
@@ -74,14 +80,14 @@ fn clean(path: &[u8]) -> Vec<u8> {
 }
 
 pub fn root(p: &Path) -> Option<PathBuf> {
-    split(p).map(|(h, _)| make(&h, b"/"))
+    split(p).map(|(h, _)| make(scheme(p), &h, b"/"))
 }
 
 pub fn parent(p: &Path) -> Option<PathBuf> {
     let (h, path) = split(p)?;
     let path = path.strip_suffix(b"/").unwrap_or(&path);
     let i = path.iter().rposition(|c| *c == b'/')?;
-    Some(make(&h, &path[..i.max(1)]))
+    Some(make(scheme(p), &h, &path[..i.max(1)]))
 }
 
 pub fn join(dir: &Path, name: &std::ffi::OsStr) -> PathBuf {
@@ -90,21 +96,26 @@ pub fn join(dir: &Path, name: &std::ffi::OsStr) -> PathBuf {
         path.push(b'/');
     }
     path.extend(name.as_encoded_bytes());
-    make(&h, &path)
+    make(scheme(dir), &h, &path)
 }
 
 /// The path that the user means by `to` in the directory `dir`, if it is on a server.
 pub fn typed(dir: &Path, to: &str) -> Option<PathBuf> {
-    if to.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("sftp:/")) {
-        let (h, path) = split(Path::new(&format!("sftp:/{}", &to[6..])))?;
-        return Some(if path.is_empty() { make(&h, b"") } else { make(&h, &clean(&path)) });
+    for scheme in ["sftp", safe::SCHEME] {
+        let n = scheme.len() + 2;
+        if to.get(..n).is_some_and(|s| s.eq_ignore_ascii_case(&format!("{scheme}:/"))) {
+            let (h, path) = split(Path::new(&format!("{scheme}:/{}", &to[n..])))?;
+            // A container has no home directory.
+            let home = path.is_empty() && scheme != safe::SCHEME;
+            return Some(if home { make(scheme, &h, b"") } else { make(scheme, &h, &clean(&path)) });
+        }
     }
     let local = to.starts_with(['/', '~']) || (cfg!(windows) && (to.starts_with('\\') || to.get(1..2) == Some(":")));
     if local || !is(dir) {
         return None;
     }
     let (h, path) = split(&join(dir, to.as_ref()))?;
-    Some(make(&h, &clean(&path)))
+    Some(make(scheme(dir), &h, &clean(&path)))
 }
 
 // ---------------------------------------------------------------- connections
@@ -217,16 +228,25 @@ fn attributes(mode: Option<u32>, time: Option<SystemTime>) -> FileAttributes {
 }
 
 pub fn lstat(p: &Path) -> io::Result<Meta> {
+    if safe::is(p) {
+        return safe::lstat(p);
+    }
     let (c, path) = at(p)?;
     wait(c.sftp.symlink_metadata(path)).map(|a| meta(&a)).map_err(fail)
 }
 
 pub fn stat(p: &Path) -> io::Result<Meta> {
+    if safe::is(p) {
+        return safe::stat(p);
+    }
     let (c, path) = at(p)?;
     wait(c.sftp.metadata(path)).map(|a| meta(&a)).map_err(fail)
 }
 
 pub fn read_dir(p: &Path) -> io::Result<Vec<(OsString, Meta)>> {
+    if safe::is(p) {
+        return safe::read_dir(p);
+    }
     let (c, path) = at(p)?;
     let list = wait(c.sftp.read_dir(path)).map_err(fail)?;
     // A name with a separator could lead anywhere.
@@ -236,6 +256,9 @@ pub fn read_dir(p: &Path) -> io::Result<Vec<(OsString, Meta)>> {
 
 /// What a panel shows, with the way up at the beginning.
 pub fn entries(p: &Path) -> io::Result<Vec<Entry>> {
+    if safe::is(p) {
+        return safe::entries(p);
+    }
     let mut list = read_dir(p)?;
     // Where the links lead, many at a time: each question is a journey to the server.
     let links: Vec<usize> = (0..list.len()).filter(|i| list[*i].1.link).collect();
@@ -253,6 +276,11 @@ pub fn entries(p: &Path) -> io::Result<Vec<Entry>> {
             }
         }
     }
+    Ok(to_entries(list))
+}
+
+/// The lines of a panel, with the way up first.
+pub fn to_entries(list: Vec<(OsString, Meta)>) -> Vec<Entry> {
     let entry = |os: OsString, m: Meta| {
         let name = os.to_string_lossy().into_owned();
         Entry {
@@ -269,55 +297,82 @@ pub fn entries(p: &Path) -> io::Result<Vec<Entry>> {
         }
     };
     let up = entry("..".into(), Meta { dir: true, ..Meta::default() });
-    Ok(std::iter::once(up).chain(list.into_iter().map(|(n, m)| entry(n, m))).collect())
+    std::iter::once(up).chain(list.into_iter().map(|(n, m)| entry(n, m))).collect()
 }
 
 /// The path with the links resolved.
 pub fn canonical(p: &Path) -> io::Result<PathBuf> {
+    if safe::is(p) {
+        return safe::canonical(p);
+    }
     let (h, _) = split(p).ok_or_else(|| io::Error::other("This is not a path on a server"))?;
     let (c, path) = at(p)?;
     let path = wait(c.sftp.canonicalize(path)).map_err(fail)?;
-    Ok(make(&h, &clean(path.as_bytes())))
+    Ok(make("sftp", &h, &clean(path.as_bytes())))
 }
 
 pub fn create_dir(p: &Path) -> io::Result<()> {
+    if safe::is(p) {
+        return safe::create_dir(p);
+    }
     let (c, path) = at(p)?;
     wait(c.sftp.create_dir(path)).map_err(fail)
 }
 
 pub fn remove_file(p: &Path) -> io::Result<()> {
+    if safe::is(p) {
+        return safe::remove(p);
+    }
     let (c, path) = at(p)?;
     wait(c.sftp.remove_file(path)).map_err(fail)
 }
 
 pub fn remove_dir(p: &Path) -> io::Result<()> {
+    if safe::is(p) {
+        return safe::remove(p);
+    }
     let (c, path) = at(p)?;
     wait(c.sftp.remove_dir(path)).map_err(fail)
 }
 
 pub fn read_link(p: &Path) -> io::Result<PathBuf> {
+    if safe::is(p) {
+        return safe::read_link(p);
+    }
     let (c, path) = at(p)?;
     wait(c.sftp.read_link(path)).map(|t| os(t.into_bytes()).into()).map_err(fail)
 }
 
 pub fn symlink(target: &Path, link: &Path) -> io::Result<()> {
+    if safe::is(link) {
+        return safe::symlink(target, link);
+    }
     let (c, path) = at(link)?;
     // OpenSSH, and everyone after it, takes the two in the opposite order to the standard.
     wait(c.sftp.symlink(bytes(target), path)).map_err(fail)
 }
 
 pub fn set_mode(p: &Path, mode: u32) -> io::Result<()> {
+    if safe::is(p) {
+        return safe::set_mode(p, mode);
+    }
     let (c, path) = at(p)?;
     wait(c.sftp.set_metadata(path, attributes(Some(mode), None))).map_err(fail)
 }
 
 pub fn set_time(p: &Path, t: SystemTime) -> io::Result<()> {
+    if safe::is(p) {
+        return safe::set_time(p, t);
+    }
     let (c, path) = at(p)?;
     wait(c.sftp.set_metadata(path, attributes(None, Some(t)))).map_err(fail)
 }
 
 /// Renames on one server. `Ok(false)`: the server cannot do it, perhaps because of another volume.
 pub fn rename(src: &Path, dst: &Path, replace: bool) -> io::Result<bool> {
+    if safe::is(src) || safe::is(dst) {
+        return safe::rename(src, dst, replace);
+    }
     let (c, from) = at(src)?;
     let (d, to) = at(dst)?;
     if !Arc::ptr_eq(&c, &d) {
@@ -350,46 +405,76 @@ pub fn rename(src: &Path, dst: &Path, replace: bool) -> io::Result<bool> {
     r
 }
 
-pub struct Reader(File);
-pub struct Writer(File);
+// Only a few of these exist at a time.
+#[allow(clippy::large_enum_variant)]
+pub enum Reader {
+    Far(File),
+    Safe(hc_vault::Reader),
+}
+
+// Only a few of these exist at a time.
+#[allow(clippy::large_enum_variant)]
+pub enum Writer {
+    Far(File),
+    Safe(hc_vault::Writer),
+}
 
 pub fn open(p: &Path) -> io::Result<Reader> {
+    if safe::is(p) {
+        return safe::open(p).map(Reader::Safe);
+    }
     let (c, path) = at(p)?;
-    wait(c.sftp.open(path)).map(Reader).map_err(fail)
+    wait(c.sftp.open(path)).map(Reader::Far).map_err(fail)
 }
 
 pub fn create_new(p: &Path, mode: Option<u32>) -> io::Result<Writer> {
+    if safe::is(p) {
+        return safe::create_new(p).map(Writer::Safe);
+    }
     let (c, path) = at(p)?;
     let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
-    wait(c.sftp.open_with_flags_and_attributes(path, flags, attributes(mode, None))).map(Writer).map_err(fail)
+    wait(c.sftp.open_with_flags_and_attributes(path, flags, attributes(mode, None))).map(Writer::Far).map_err(fail)
 }
 
 impl Read for Reader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        wait(self.0.read(buf))
+        match self {
+            Reader::Far(f) => wait(f.read(buf)),
+            Reader::Safe(f) => f.read(buf),
+        }
     }
 }
 
 impl Write for Writer {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        wait(self.0.write(buf))
+        match self {
+            Writer::Far(f) => wait(f.write(buf)),
+            Writer::Safe(f) => f.write(buf),
+        }
     }
     fn flush(&mut self) -> io::Result<()> {
-        wait(self.0.flush())
+        match self {
+            Writer::Far(f) => wait(f.flush()),
+            Writer::Safe(f) => f.flush(),
+        }
     }
 }
 
 impl Writer {
-    /// Waits until the server has everything.
-    pub fn end(mut self, mode: Option<u32>, time: Option<SystemTime>, sync: bool) -> io::Result<()> {
+    /// Waits until the server has everything. A container is committed later, see `safe::flush`.
+    pub fn end(self, mode: Option<u32>, time: Option<SystemTime>, sync: bool) -> io::Result<()> {
+        let mut f = match self {
+            Writer::Safe(f) => return Ok(f.finish(time, mode, 0)?),
+            Writer::Far(f) => f,
+        };
         wait(async {
-            self.0.flush().await?;
+            f.flush().await?;
             if sync {
-                self.0.sync_all().await.map_err(fail)?;
+                f.sync_all().await.map_err(fail)?;
             }
             // Some servers do not know these. The content is what matters.
-            let _ = self.0.set_metadata(attributes(mode, time)).await;
-            self.0.close().await
+            let _ = f.set_metadata(attributes(mode, time)).await;
+            f.close().await
         })
     }
 }

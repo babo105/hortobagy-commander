@@ -574,6 +574,16 @@ pub fn quote(name: &str) -> String {
     }
 }
 
+/// A canonical path as people write it: Windows puts `\\?\` before those.
+pub fn shown(p: &Path) -> PathBuf {
+    let t = p.to_string_lossy();
+    match (t.strip_prefix(r"\\?\UNC\"), t.strip_prefix(r"\\?\")) {
+        (Some(s), _) => format!(r"\\{s}").into(),
+        (_, Some(s)) if s.get(1..2) == Some(":") => s.into(),
+        _ => p.into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
