@@ -2,6 +2,8 @@
 use crate::cell::*;
 use crate::key::{Key, K};
 use crate::platform::TempDir;
+use crate::vfs;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError, TrySendError};
@@ -158,16 +160,38 @@ fn tags(a: &mut About, r: &MetadataRevision) {
     }
 }
 
+/// For the decoder.
+struct Sound {
+    file: vfs::Source,
+    len: u64,
+}
+
+impl Read for Sound {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        self.file.read(b)
+    }
+}
+impl Seek for Sound {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.file.seek(to)
+    }
+}
+impl symphonia::core::io::MediaSource for Sound {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+    fn byte_len(&self) -> Option<u64> {
+        Some(self.len)
+    }
+}
+
 fn open(p: &Path) -> Result<Song, String> {
     let text = |e: Error| match e {
         Error::Unsupported(_) => "This kind of sound is not known".to_string(),
         e => e.to_string(),
     };
-    let f = std::fs::File::open(p).map_err(|e| e.to_string())?;
-    if !f.metadata().is_ok_and(|m| m.is_file()) {
-        return Err("Not a regular file".into());
-    }
-    let mss = MediaSourceStream::new(Box::new(f), MediaSourceStreamOptions::default());
+    let (file, len) = vfs::source(p).map_err(|e| e.to_string())?;
+    let mss = MediaSourceStream::new(Box::new(Sound { file, len }), MediaSourceStreamOptions::default());
     let mut hint = Hint::new();
     if let Some(e) = p.extension().and_then(|e| e.to_str()) {
         hint.with_extension(&e.to_lowercase());

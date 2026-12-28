@@ -261,9 +261,8 @@ fn icons(data: &[u8]) -> Vec<Frame> {
 
 fn read(p: &Path) -> Result<Image, String> {
     let e = |e: io::Error| e.to_string();
-    let mut f = std::fs::File::open(p).map_err(e)?;
-    let m = f.metadata().map_err(e)?;
-    if !m.is_file() || m.len() > MAX_FILE {
+    let (mut f, len) = crate::vfs::source(p).map_err(e)?;
+    if len > MAX_FILE {
         return Err("The file is not a picture".into());
     }
     let name = p.to_string_lossy().to_lowercase();
@@ -286,7 +285,9 @@ fn read(p: &Path) -> Result<Image, String> {
             _ => return Err("This kind of picture is not known".into()),
         };
         if matches!(kind, "ICO" | "CUR") {
-            let v = icons(&std::fs::read(p).map_err(e)?);
+            let mut b = vec![];
+            crate::vfs::source(p).and_then(|(mut f, _)| f.read_to_end(&mut b)).map_err(e)?;
+            let v = icons(&b);
             if v.is_empty() {
                 return Err("The icon file is damaged".into());
             }

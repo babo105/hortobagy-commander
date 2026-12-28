@@ -3,7 +3,7 @@ use crate::cell::*;
 use crate::key::{Key, K};
 use crate::platform;
 use crate::text::Enc;
-use std::fs::File;
+use crate::vfs::{self, Source};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -13,7 +13,7 @@ const BLOCK: usize = 256 * 1024;
 
 pub struct Viewer {
     pub path: PathBuf,
-    file: File,
+    file: Source,
     len: u64,
     cache: (u64, Vec<u8>),
     top: u64,
@@ -36,15 +36,11 @@ struct Line {
 
 impl Viewer {
     pub fn open(path: &Path) -> io::Result<Viewer> {
-        let m = std::fs::metadata(path)?;
-        if !m.is_file() {
-            return Err(io::Error::other("Not a regular file"));
-        }
-        let file = File::open(path)?;
+        let (file, len) = vfs::source(path)?;
         let mut v = Viewer {
             path: path.into(),
             file,
-            len: m.len(),
+            len,
             cache: (0, vec![]),
             top: 0,
             col: 0,
@@ -71,7 +67,7 @@ impl Viewer {
             let start = off.saturating_sub(BLOCK as u64 / 4);
             let mut buf = Vec::new();
             let want = (BLOCK + n) as u64;
-            let r = self.file.seek(SeekFrom::Start(start)).and_then(|_| (&self.file).take(want).read_to_end(&mut buf));
+            let r = self.file.seek(SeekFrom::Start(start)).and_then(|_| (&mut self.file).take(want).read_to_end(&mut buf));
             if r.is_err() {
                 buf.clear();
             }
