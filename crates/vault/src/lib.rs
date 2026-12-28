@@ -20,9 +20,16 @@ pub use keys::{Identity, PublicKey, Recovery};
 pub use seen::{Mark, Seen, Verdict};
 pub use vault::{Info, Opened, Slot, Vault};
 
-/// Does it look like a container? Reads the first bytes only.
+/// Does it look like a container? Reads the first bytes only. Windows does not let them be read while
+/// the container is open, here or in another program; then the name decides.
 pub fn is_vault(p: &std::path::Path) -> bool {
     let mut b = [0; 8];
     // Opening a pipe would wait for ever.
-    p.is_file() && std::fs::File::open(p).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b)).is_ok() && &b == head::MAGIC
+    if !p.is_file() {
+        return false;
+    }
+    match std::fs::File::open(p).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b)) {
+        Ok(()) => &b == head::MAGIC,
+        Err(e) => error::locked(&e) && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("hcv")),
+    }
 }

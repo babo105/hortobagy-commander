@@ -203,14 +203,17 @@ fn power_cuts() {
     let v = make(&p);
     put(&v, "one", &noise(5000));
     v.commit().unwrap();
-    let old = fs::read(&p).unwrap();
     let was = all(&v).unwrap();
+    // Windows lets nobody read an open container.
+    drop(v);
+    let old = fs::read(&p).unwrap();
+    let v = open(&p).unwrap().0;
     put(&v, "two", &noise(70_000));
     v.remove("one").unwrap();
     v.commit().unwrap();
-    let new = fs::read(&p).unwrap();
     let is = all(&v).unwrap();
     drop(v);
+    let new = fs::read(&p).unwrap();
     let q = d.path().join("cut.hcv");
     let expect = |b: &[u8], state: &[(String, Option<Vec<u8>>)], what: &str| {
         fs::write(&q, b).unwrap();
@@ -289,7 +292,9 @@ fn old_copies() {
     assert_eq!(seen.check(&v.mark()), Verdict::New);
     seen.record(&v.mark()).unwrap();
     v.commit().unwrap();
+    drop(v);
     let old = fs::read(&p).unwrap();
+    let v = open(&p).unwrap().0;
     put(&v, "x", b"1");
     v.commit().unwrap();
     seen.record(&v.mark()).unwrap();

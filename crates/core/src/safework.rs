@@ -262,6 +262,7 @@ impl Worker {
         let Some(path) = self.retry(path, |_| path.canonicalize())? else { return Ok(false) };
         let kinds = match Vault::kinds(&path) {
             Ok(k) => k,
+            Err(Error::Busy) => return self.refuse(&path, "Another program is using this container"),
             e => return self.tried(&shown, e),
         };
         let with_file = kinds.contains(&SlotKind::PasswordAndFile);

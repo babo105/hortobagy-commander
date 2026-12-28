@@ -44,11 +44,17 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// ERROR_LOCK_VIOLATION: the file is locked through another handle.
+pub(crate) fn locked(e: &io::Error) -> bool {
+    cfg!(windows) && e.raw_os_error() == Some(33)
+}
+
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Error {
         // An error of this crate that has been through a `Read` or a `Write`.
         match e.downcast::<Error>() {
             Ok(e) => e,
+            Err(e) if locked(&e) => Error::Busy,
             Err(e) => Error::Io(e),
         }
     }

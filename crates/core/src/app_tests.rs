@@ -1207,7 +1207,6 @@ fn works_in_a_container() {
     t.k(K::Tab).key(Key::ctrl(K::Char('r'))).goto("iratok").k(K::F(6)).k(K::Enter);
     assert!(!t.has("r/iratok"), "{}", t.screen());
     assert_eq!(names(&t, 0), ["..", "iratok"]);
-    assert!(!bytes_in(&file, "titkos".as_bytes()) && !bytes_in(&file, "szerz".as_bytes()));
 
     // Viewed and edited in place.
     t.k(K::Tab).goto("iratok").k(K::Enter).goto("mély").k(K::Enter).goto("szerződés.txt").k(K::F(3));
@@ -1252,6 +1251,8 @@ fn works_in_a_container() {
     assert_eq!(t.on(), "széf.hcv", "{}", t.screen());
     t.a.tick();
     assert!(t.a.safes.is_empty() && safe::at_file(&file).is_none());
+    // Read only now, because Windows locks it while it is open. Deleted files are still in it, encrypted.
+    assert!(!bytes_in(&file, "titkos".as_bytes()) && !bytes_in(&file, "szerz".as_bytes()));
 
     // Again with the password; first with a wrong one.
     t.k(K::Enter).typed("rossz").k(K::Enter);
