@@ -16,6 +16,7 @@ pub mod platform;
 mod pool;
 pub mod dialog;
 pub mod editor;
+mod secret;
 pub mod text;
 pub mod viewer;
 pub mod app;

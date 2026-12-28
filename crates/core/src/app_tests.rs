@@ -499,3 +499,120 @@ fn attributes_split_and_checksums() {
     t.settle();
     assert!(t.screen().contains("files are intact"), "{}", t.screen());
 }
+
+/// Runs the original 7-Zip where it is installed, as a second opinion on the files.
+fn seven_zip(args: &[&str], dir: &Path) -> Option<bool> {
+    let o = std::process::Command::new("7z").args(args).current_dir(dir).stdin(std::process::Stdio::null()).output().ok()?;
+    if !o.status.success() {
+        eprintln!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    }
+    Some(o.status.success())
+}
+
+#[test]
+fn archives_with_a_password() {
+    for name in ["x.zip", "x.7z"] {
+        let mut t = start();
+        let l = t.d.path().join("l");
+        fs::write(l.join("docs/nagy.bin"), "őszibarack ".repeat(400_000)).unwrap();
+        t.k(K::Char('+')).typed("*").k(K::Enter).k(K::Down).k(K::Ins).key(Key::alt(K::F(5)));
+        t.key(Key::ctrl(K::Char('y'))).typed(name).k(K::Tab).typed("titok").k(K::Tab).typed("más");
+        assert!(!t.screen().contains("titok") && t.screen().contains("*****"), "{}", t.screen());
+        t.k(K::Enter);
+        assert!(t.screen().contains("not the same"), "{}", t.screen());
+        t.k(K::Enter);
+        t.key(Key::alt(K::F(5))).key(Key::ctrl(K::Char('y'))).typed(name);
+        t.k(K::Tab).typed("titok").k(K::Tab).typed("titok").k(K::Enter);
+        assert!(t.a.modals.is_empty() && t.has(&format!("l/{name}")), "{}", t.screen());
+        assert!(secret::get(&l.join(name)).is_none());
+        assert!(seven_zip(&["t", "-ptitok", name], &l).unwrap_or(true));
+        assert!(!seven_zip(&["t", "-prossz", name], &l).unwrap_or(false));
+
+        let ask = "Password of the archive";
+        assert!(t.a.panels[0].goto(&name.into()));
+        t.k(K::Enter);
+        if name == "x.7z" {
+            // Even the names need it.
+            assert!(t.screen().contains(ask), "{}", t.screen());
+            t.typed("rossz").k(K::Enter);
+            assert!(t.screen().contains("This password is wrong"), "{}", t.screen());
+            t.typed("titok").k(K::Enter);
+        }
+        assert!(t.a.panels[0].arc.is_some(), "{}", t.screen());
+        t.a.panels[0].goto(&"docs".into());
+        t.k(K::F(5)).k(K::Enter);
+        if name == "x.zip" {
+            assert!(t.screen().contains(ask), "{}", t.screen());
+            t.typed("rossz").k(K::Enter);
+            assert!(t.screen().contains("This password is wrong"), "{}", t.screen());
+            t.typed("titok").k(K::Enter);
+        }
+        assert!(t.a.modals.is_empty(), "{}", t.screen());
+        assert!(fs::read(t.d.path().join("r/docs/nagy.bin")).unwrap() == "őszibarack ".repeat(400_000).as_bytes());
+
+        // What is added gets the same password, and the rest keeps it.
+        fs::write(t.d.path().join("r/uj.txt"), "új szöveg").unwrap();
+        t.k(K::Tab).key(Key::ctrl(K::Char('r')));
+        t.a.panels[1].goto(&"uj.txt".into());
+        t.k(K::F(5)).k(K::Enter);
+        assert!(t.a.panels[0].all.iter().any(|e| e.name == "uj.txt"), "{}", t.screen());
+        t.k(K::Tab);
+        t.a.panels[0].goto(&"alma.txt".into());
+        t.key(Key::shift(K::F(8))).k(K::Enter);
+        assert!(!t.a.panels[0].all.iter().any(|e| e.name == "alma.txt"), "{}", t.screen());
+        assert!(seven_zip(&["t", "-ptitok", name], &l).unwrap_or(true));
+        assert!(!seven_zip(&["t", "-prossz", name, "uj.txt"], &l).unwrap_or(false));
+
+        // Leaving the archive forgets the password.
+        t.k(K::Home).k(K::Enter);
+        t.a.tick();
+        assert!(t.a.panels[0].arc.is_none() && secret::get(&l.join(name)).is_none());
+        // Without the password nothing is unpacked, and there is no other question.
+        fs::remove_dir_all(t.d.path().join("r/docs")).unwrap();
+        t.key(Key::alt(K::F(6))).k(K::Enter);
+        assert!(t.screen().contains(ask), "{}", t.screen());
+        t.k(K::Esc);
+        assert!(t.a.modals.is_empty() && !t.has("r/docs/nagy.bin"), "{}", t.screen());
+    }
+}
+
+/// Archives of the original program, with each kind of encryption.
+#[test]
+fn reads_archives_of_7_zip() {
+    for (name, args) in [
+        ("aes.zip", vec!["-mem=AES256"]),
+        ("old.zip", vec!["-mem=ZipCrypto"]),
+        ("clear.7z", vec![]),
+        ("hidden.7z", vec!["-mhe=on"]),
+    ] {
+        let mut t = start();
+        let l = t.d.path().join("l");
+        let args = [&["a", "-ptitok"], &args[..], &[name, "alma.txt", "beta.rs"]].concat();
+        if seven_zip(&args, &l) != Some(true) {
+            return;
+        }
+        t.key(Key::ctrl(K::Char('r')));
+        t.a.panels[0].goto(&name.into());
+        t.key(Key::alt(K::F(6))).k(K::Enter).typed("titok").k(K::Enter);
+        assert!(t.a.modals.is_empty(), "{name} {}", t.screen());
+        assert_eq!(fs::read_to_string(t.d.path().join("r/alma.txt")).unwrap(), "piros", "{name}");
+        // Adding to it keeps the encryption, too.
+        t.k(K::Enter);
+        if name == "hidden.7z" {
+            t.typed("titok").k(K::Enter);
+        }
+        fs::write(t.d.path().join("r/uj.txt"), "új").unwrap();
+        t.k(K::Tab).key(Key::ctrl(K::Char('r')));
+        t.a.panels[1].goto(&"uj.txt".into());
+        t.k(K::F(5)).k(K::Enter);
+        if name != "hidden.7z" {
+            t.typed("titok").k(K::Enter);
+        }
+        assert!(t.a.modals.is_empty(), "{name} {}", t.screen());
+        assert_eq!(seven_zip(&["t", "-ptitok", name], &l), Some(true), "{name}");
+        assert_eq!(seven_zip(&["t", "-prossz", name, "uj.txt"], &l), Some(false), "{name}");
+        // Names are hidden only if they were.
+        let open = seven_zip(&["l", "-prossz", name], &l);
+        assert_eq!(open, Some(name != "hidden.7z"), "{name}");
+    }
+}

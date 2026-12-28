@@ -1,4 +1,4 @@
-//! Settings, the user menu (nc.mnu) and the extension file (nc.ext).
+//! Settings, the user menu (hc.mnu) and the extension file (hc.ext).
 use crate::panel::{Mode, Sort};
 use crate::platform;
 use std::collections::BTreeMap;
@@ -102,6 +102,14 @@ pub struct UserItem {
     pub commands: Vec<String>,
 }
 
+pub const MENU: [&str; 2] = ["hc.mnu", "nc.mnu"];
+pub const EXT: [&str; 2] = ["hc.ext", "nc.ext"];
+
+/// The text of a menu or extension file. The file of the original is read if there is none of our own.
+pub fn read(dir: &Path, names: [&str; 2]) -> Option<String> {
+    names.iter().find_map(|n| std::fs::read(dir.join(n)).ok()).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
 /// Menu format of the original: `F2: Title` or `X: Title` at the line start, indented commands below.
 pub fn parse_menu(s: &str) -> Vec<UserItem> {
     let mut v: Vec<UserItem> = vec![];
@@ -180,7 +188,7 @@ pub const MENU_TEMPLATE: &str = "\
 '   !.!  file under the cursor      !   its name without extension
 '   !:   drive      !\\  directory   !@  file with the list of selected files
 '   !!   an exclamation mark
-' A file named nc.mnu in the current directory is used instead of this one.
+' A file named hc.mnu in the current directory is used instead of this one.
 
 ";
 #[cfg(windows)]
@@ -216,6 +224,16 @@ pub const EXT_TEMPLATE: &str = "\
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_menu_files_still_work() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(read(d.path(), MENU), None);
+        std::fs::write(d.path().join("nc.mnu"), "old").unwrap();
+        assert_eq!(read(d.path(), MENU).unwrap(), "old");
+        std::fs::write(d.path().join("hc.mnu"), "new").unwrap();
+        assert_eq!(read(d.path(), MENU).unwrap(), "new");
+    }
 
     #[test]
     fn config_round_trip() {

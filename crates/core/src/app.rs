@@ -7,9 +7,10 @@ use crate::edit::LineEdit;
 use crate::editor::{EdOut, Editor};
 use crate::find::Find;
 use crate::key::*;
-use crate::ops::{self, Answer, Ask, Change, Dest, Job, Kind, Listing};
+use crate::ops::{self, Answer, Ask, Change, Dest, Fail, Job, Kind, Listing};
 use crate::panel::{self, *};
 use crate::platform::{self, TempDir};
+use crate::secret;
 use crate::tree::Tree;
 use crate::viewer::Viewer;
 use crate::{NAME, VERSION};
@@ -112,6 +113,10 @@ enum Act {
     EditOverwrite,
     /// Answers in the order of the buttons.
     Job(&'static [Answer]),
+    /// A job needs the password of an archive.
+    Password(PathBuf),
+    /// A panel needs it to show the archive, perhaps again.
+    Unlock(usize, PathBuf, bool),
     Drive(usize, Vec<PathBuf>),
 }
 
@@ -143,7 +148,7 @@ struct Reading {
     path: PathBuf,
     stamp: Option<Stamp>,
     cancel: Arc<AtomicBool>,
-    result: Receiver<Result<Listing, String>>,
+    result: Receiver<Result<Listing, Fail>>,
     since: Instant,
     /// The archive is open already and has changed.
     again: bool,
@@ -212,6 +217,8 @@ pub struct App {
     last_click: Option<(Instant, i32, i32)>,
     drag_select: Option<usize>,
     clip: String,
+    /// Archives with a password in memory.
+    unlocked: Vec<PathBuf>,
     last_minute: String,
 }
 
@@ -261,6 +268,7 @@ impl App {
             last_click: None,
             drag_select: None,
             clip: String::new(),
+            unlocked: vec![],
             last_minute: String::new(),
         };
         if !a.panels[a.active].is_list() {
@@ -705,7 +713,7 @@ impl App {
             return self.open_packed(false);
         }
         let path = self.cwd().join(&e.os);
-        let ext = std::fs::read_to_string(platform::config_dir().join("nc.ext")).unwrap_or_default();
+        let ext = config::read(&platform::config_dir(), config::EXT).unwrap_or_default();
         if let Some(c) = config::parse_ext(&ext, &e.name) {
             return self.run_macros(&[c]);
         }
@@ -740,10 +748,11 @@ impl App {
         }
     }
 
-    fn show_archive(&mut self, r: Reading, list: Result<Listing, String>) {
+    fn show_archive(&mut self, r: Reading, list: Result<Listing, Fail>) {
         let look = self.look();
         let list = match list {
             Ok(l) => l,
+            Err(Fail::Password { wrong }) => return self.ask_password(&r.path, wrong, Act::Unlock(r.panel, r.path.clone(), r.again)),
             // It is not the archive that was opened: the panel goes back to the directory.
             Err(_) if r.again => return self.panels[r.panel].reload(look),
             Err(e) => return self.error(format!("{}: {e}", r.path.display())),
@@ -768,6 +777,16 @@ impl App {
         if !notes.is_empty() {
             self.error(notes.join(" "));
         }
+    }
+
+    fn ask_password(&mut self, path: &Path, wrong: bool, act: Act) {
+        let items = vec![
+            Item::Text(if wrong { "This password is wrong. Password of the archive:" } else { "Password of the archive:" }.into()),
+            Item::Text(cut_left(&path.to_string_lossy(), 60)),
+            Item::Secret(LineEdit::default()),
+        ];
+        let buttons: &[&str] = if let Act::Password(_) = act { &["Ok", "Skip", "Cancel"] } else { &["Ok", "Cancel"] };
+        self.ask("Password", items, buttons, act);
     }
 
     /// Unpacks the file under the cursor to a temporary directory to view or edit it.
@@ -920,7 +939,7 @@ impl App {
                 Modal::Reading(r) if read.is_none() => match r.result.try_recv() {
                     Ok(l) => read = Some((i, l)),
                     Err(TryRecvError::Empty) => {}
-                    Err(TryRecvError::Disconnected) => read = Some((i, Err("The archive cannot be read".into()))),
+                    Err(TryRecvError::Disconnected) => read = Some((i, Err(Fail::from("The archive cannot be read")))),
                 },
                 Modal::Job(j, _) => {
                     if let Ok(q) = j.asks.try_recv() {
@@ -954,11 +973,11 @@ impl App {
         if let Some(q) = question {
             self.job_question(q);
         } else if let Some(v) = self.viewing.take_if(|_| reload) {
-            self.modals.retain(|m| !matches!(m, Modal::Job(..) | Modal::Dialog(_, Act::Job(_))));
+            self.modals.retain(|m| !matches!(m, Modal::Job(..) | Modal::Dialog(_, Act::Job(_) | Act::Password(_))));
             self.view_ready(v, false);
         } else if reload {
             // A question of the job may still be on top when it was stopped.
-            self.modals.retain(|m| !matches!(m, Modal::Job(..) | Modal::Dialog(_, Act::Job(_))));
+            self.modals.retain(|m| !matches!(m, Modal::Job(..) | Modal::Dialog(_, Act::Job(_) | Act::Password(_))));
             for p in &mut self.panels {
                 p.all.iter_mut().for_each(|e| e.sel = false);
             }
@@ -971,6 +990,10 @@ impl App {
         }
         if !report.is_empty() {
             self.show_report(report);
+        }
+        if self.modals.is_empty() && !self.unlocked.is_empty() {
+            let open: Vec<&Path> = self.panels.iter().filter_map(|p| p.arc.as_ref()).map(|a| a.path.as_path()).collect();
+            secret::keep(&mut self.unlocked, &open);
         }
         let now = chrono::Local::now().format("%H:%M").to_string();
         if now != self.last_minute {
@@ -991,6 +1014,9 @@ impl App {
     }
 
     fn job_question(&mut self, q: Ask) {
+        if let Ask::Password { path, wrong } = &q {
+            return self.ask_password(path, *wrong, Act::Password(path.clone()));
+        }
         let name = |p: &Path| Item::Text(cut_left(&p.to_string_lossy(), 60));
         let info = |size: u64, time: Option<std::time::SystemTime>| {
             let t = time.map(|t| {
@@ -1037,6 +1063,7 @@ impl App {
                 v.extend(wrap(what, 60).into_iter().map(Item::Text));
                 ("Error", v, &["Retry", "Skip", "No to all", "Cancel"], &[Yes, Skip, SkipAll, Cancel])
             }
+            Ask::Password { .. } => return,
             Ask::Broken { path, what } => {
                 let mut v = vec![name(path)];
                 v.extend(wrap(what, 60).into_iter().map(Item::Text));
@@ -1187,6 +1214,11 @@ impl App {
             Item::Input(LineEdit::new(&to.to_string_lossy())),
             Item::Text(String::new()),
             Item::Text("The name sets the type: .zip  .7z  .tar.gz  .tar".into()),
+            Item::Text(String::new()),
+            Item::Text("Password (AES-256; in a zip the names stay readable)".into()),
+            Item::Secret(LineEdit::default()),
+            Item::Text("The password again".into()),
+            Item::Secret(LineEdit::default()),
         ];
         self.ask("Compress", items, &["Compress", "Cancel"], Act::Pack(dir, names));
     }
@@ -1402,8 +1434,8 @@ impl App {
                 self.ask(title, items, &["Ok", "Cancel"], Act::Select(on));
             }
             Cmd::Invert => self.cur().invert(),
-            Cmd::MenuEdit => self.edit_config("nc.mnu", &format!("{}{}", config::MENU_TEMPLATE, config::MENU_EXAMPLE)),
-            Cmd::ExtEdit => self.edit_config("nc.ext", config::EXT_TEMPLATE),
+            Cmd::MenuEdit => self.edit_config(config::MENU, &format!("{}{}", config::MENU_TEMPLATE, config::MENU_EXAMPLE)),
+            Cmd::ExtEdit => self.edit_config(config::EXT, config::EXT_TEMPLATE),
             Cmd::Hidden => {
                 self.cfg.hidden = !self.cfg.hidden;
                 self.reload_all();
@@ -1506,10 +1538,13 @@ impl App {
         }
     }
 
-    fn edit_config(&mut self, name: &str, template: &str) {
+    fn edit_config(&mut self, names: [&str; 2], template: &str) {
         let d = platform::config_dir();
-        let p = d.join(name);
+        let p = d.join(names[0]);
         if !p.exists() {
+            // The file of the original goes on under the new name.
+            let old = config::read(&d, names);
+            let template = old.as_deref().unwrap_or(template);
             if let Err(e) = std::fs::create_dir_all(&d).and_then(|()| std::fs::write(&p, template)) {
                 return self.error(e);
             }
@@ -1518,9 +1553,9 @@ impl App {
     }
 
     fn user_menu(&mut self) {
-        let text = std::fs::read_to_string(self.cwd().join("nc.mnu"))
-            .or_else(|_| std::fs::read_to_string(platform::config_dir().join("nc.mnu")))
-            .unwrap_or_else(|_| config::MENU_EXAMPLE.into());
+        let text = config::read(&self.cwd(), config::MENU)
+            .or_else(|| config::read(&platform::config_dir(), config::MENU))
+            .unwrap_or_else(|| config::MENU_EXAMPLE.into());
         let v = config::parse_menu(&text);
         if v.is_empty() {
             return self.message("User Menu", "The menu file has no items.");
@@ -1926,11 +1961,33 @@ impl App {
             }
             return;
         }
+        if let Act::Password(path) = act {
+            if pick == Some(0) {
+                secret::set(&path, secret::secret(d.input(0)));
+                self.unlocked.push(path);
+            }
+            if let Some(Modal::Job(j, _)) = self.modals.last() {
+                match pick {
+                    None => j.stop(),
+                    Some(i) => drop(j.answers.send(if i == 0 { Answer::Yes } else { Answer::Skip })),
+                }
+            }
+            return;
+        }
+        if let (Act::Unlock(panel, _, true), None) = (&act, pick) {
+            let look = self.look();
+            return self.panels[*panel].reload(look);
+        }
         let Some(pick) = pick else { return };
         let text = d.input(0);
         let look = self.look();
         match act {
-            Act::None | Act::Job(_) => {}
+            Act::None | Act::Job(_) | Act::Password(_) => {}
+            Act::Unlock(panel, path, again) => {
+                secret::set(&path, secret::secret(text));
+                self.unlocked.push(path.clone());
+                self.read_archive(panel, path, again);
+            }
             Act::Quit => self.quit(),
             Act::Transfer(kind, source) => self.start_transfer(kind, source, &text, d.check(0)),
             Act::Remove(archive, keys) => self.start_change(Change::Remove(archive, keys), false),
@@ -1981,8 +2038,15 @@ impl App {
                     }
                     dst.set_file_name(format!("{name}.zip"));
                 }
-                let items = names.iter().map(|n| (dir.join(n), dst.clone())).collect();
-                self.modals.push(Modal::Job(Job::start(Kind::Pack, items, false), Instant::now()));
+                let key = d.input(1);
+                if key != d.input(2) {
+                    return self.error("The two passwords are not the same");
+                }
+                let key = (!key.is_empty()).then(|| secret::secret(key));
+                if key.is_some() && !matches!(ops::Format::of_name(&dst.to_string_lossy()), Some(ops::Format::Zip | ops::Format::SevenZ)) {
+                    return self.error("Only zip and 7z archives can have a password");
+                }
+                self.push_job(Job::pack(names.iter().map(|n| dir.join(n)).collect(), dst, key));
             }
             Act::Unpack(dir, names) => {
                 if text.trim().is_empty() {

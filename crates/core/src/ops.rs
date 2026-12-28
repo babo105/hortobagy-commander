@@ -1,5 +1,6 @@
 //! Copy, move and delete on a worker thread. The worker asks through a channel when it has to.
 use crate::platform;
+use crate::secret::Secret;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +17,7 @@ mod modify;
 #[path = "extra.rs"]
 mod extra;
 pub use extra::{joined_name, parse_size, Attrs, Hash};
-pub use archive::{base_name, list, Format, Inside, Listing};
+pub use archive::{base_name, list, Fail, Format, Inside, Listing};
 pub use modify::{archive_target, Change, Dest};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -60,6 +61,8 @@ pub enum Ask {
     DelDir(PathBuf),
     ReadOnly(PathBuf),
     Error { path: PathBuf, what: String },
+    /// The answer `Yes` means that `secret` now has a password for it.
+    Password { path: PathBuf, wrong: bool },
     /// An error that trying again cannot help.
     Broken { path: PathBuf, what: String },
 }
@@ -136,6 +139,14 @@ impl Job {
         Job::spawn(Kind::Verify, false, move |w| w.verify(&list))
     }
 
+    /// Packs files into a new archive, encrypted if there is a password.
+    pub fn pack(sources: Vec<PathBuf>, dst: PathBuf, key: Option<Secret>) -> Job {
+        Job::spawn(Kind::Pack, false, move |w| {
+            w.key = key.map(pack::Key::new);
+            w.pack(&sources, &dst)
+        })
+    }
+
     fn spawn(kind: Kind, newer_only: bool, work: impl FnOnce(&mut Worker) -> Res + Send + 'static) -> Job {
         let progress = Arc::new(Mutex::new(Progress::default()));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -146,6 +157,7 @@ impl Job {
             kind,
             report: report.clone(),
             newer_only,
+            key: None,
             progress: progress.clone(),
             cancel: cancel.clone(),
             ask: ask_tx,
@@ -186,6 +198,8 @@ struct Worker {
     kind: Kind,
     report: Arc<Mutex<Vec<String>>>,
     newer_only: bool,
+    /// Files added to an archive are encrypted with it.
+    key: Option<pack::Key>,
     progress: Arc<Mutex<Progress>>,
     cancel: Arc<AtomicBool>,
     ask: Sender<Ask>,
