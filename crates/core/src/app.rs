@@ -1514,7 +1514,11 @@ impl App {
         if self.panels[self.active].arc.is_some() {
             use Cmd::*;
             match c {
-                View | ViewIn => return self.open_packed(false),
+                View | ViewIn => {
+                    self.raw = matches!(c, ViewIn);
+                    self.open_packed(false);
+                    return self.raw = false;
+                }
                 Edit | EditIn => return self.open_packed(true),
                 Unpack => return self.transfer(Kind::Copy, false),
                 // These would reach files of the real directory that happen to have the same name.
@@ -1525,7 +1529,11 @@ impl App {
         if self.on_server() {
             use Cmd::*;
             match c {
-                View | ViewIn => return self.open_packed(false),
+                View | ViewIn => {
+                    self.raw = matches!(c, ViewIn);
+                    self.open_packed(false);
+                    return self.raw = false;
+                }
                 Edit | EditIn => return self.open_packed(true),
                 Pack | Unpack | UserMenu | Find | Split | Join | Sums | Verify => return self.message("Server", NOT_THERE),
                 _ => {}
@@ -1539,7 +1547,6 @@ impl App {
             }
             Cmd::UserMenu => self.user_menu(),
             Cmd::View => {
-                self.raw = false;
                 if let Some(p) = self.file_under_cursor() {
                     self.view(&p);
                 }
@@ -1550,12 +1557,9 @@ impl App {
                 }
             }
             Cmd::ViewIn => {
-                self.raw = true;
                 if let Some(p) = self.file_under_cursor() {
                     self.view_inside(&p);
                 }
-                // An archive or a server has taken it over by now.
-                self.raw = false;
             }
             Cmd::EditIn => {
                 if let Some(p) = self.file_under_cursor() {

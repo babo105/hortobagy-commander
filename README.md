@@ -11,22 +11,38 @@ below, and nothing in the way. It runs on Windows and macOS, in two forms that s
 ## What it does
 
 - Copy, move, rename, delete, select, compare, find; quick view, tree and info panels.
+- F8 deletes to the Recycle Bin or Trash, Shift-F8 for good; the Options menu turns the two around.
 - Viewer (F3) and editor (F4) for UTF-8, Windows-1250, DOS 852 and 437 and UTF-16 text; hex view.
 - Commands run in a pseudo terminal; their output stays behind the panels (Ctrl-O).
 - Archives open like directories (zip, 7z, tar, tar.gz; gz to read): copy in and out, view, edit, rename, delete.
   Changes go to a new file that replaces the old one only when it is complete.
-- Alt-F5 compresses on all processor cores, Alt-F6 decompresses.
-- User menu (`nc.mnu`) and commands by file extension (`nc.ext`).
+- Alt-F5 compresses on all processor cores, Alt-F6 decompresses. Zip and 7z can have a password (AES-256).
+- SFTP servers in the panels (Ctrl-F9): copy, move, view and edit as in any directory. See [SFTP](#sftp).
+- Ctrl-F8 synchronizes two directories, by time or by content, also with a server. You see every step before it starts.
+- File attributes and time, splitting and joining, checksums (SHA-256, SHA-512, SHA-1, MD5, CRC32, BLAKE3).
+- [Plugins](docs/plugins.md) in WebAssembly open more archives and show more files. They run in a sandbox: they see the
+  bytes of one file, and nothing else.
+- User menu (`hc.mnu`) and commands by file extension (`hc.ext`). The old names `nc.mnu` and `nc.ext` work, too.
 
 F1 lists every key. Hold down Alt, Ctrl or Shift to see what F1-F10 do with it.
 Without function keys: `Esc 1` ... `Esc 0` stand for F1 ... F10 and `Esc x` for Alt-x.
 
-Deleting is final; nothing goes to the recycle bin. Archives with passwords and rar files are not supported.
+Not supported: rar files, archives inside archives, and archives on a server (copy them here first).
+
+### SFTP
+
+Type `user@host:port/path`, or a name from `~/.ssh/config`. The program uses the keys and the user name given there,
+ssh-agent (on Windows also Pageant), then asks for a password. It shows the fingerprint of an unknown server, keeps
+accepted ones in `~/.ssh/known_hosts`, and refuses a server whose key has changed. Passwords stay in memory only.
+`ProxyJump` and `ProxyCommand` are not supported.
 
 ## Install
 
 Take the archive for your system from the Releases page. If Windows SmartScreen asks, choose
 More info, Run anyway; if a Mac refuses to start the program, allow it under System Settings, Privacy & Security.
+
+The `plugins` directory holds two examples: Doom WAD archives and dBASE tables. To use them, copy the `.wasm` files to
+the directory that Commands, Plugins shows.
 
 Settings are in `%APPDATA%\Hortobagy Commander`, on a Mac in `~/Library/Application Support/Hortobagy Commander`.
 
@@ -42,9 +58,10 @@ Settings are in `%APPDATA%\Hortobagy Commander`, on a Mac in `~/Library/Applicat
 | `crates/core` | Panels, file operations, archives, viewer, editor, menus. Handles all keys and draws a character screen. |
 | `crates/tui` | Shows that screen in a terminal (crossterm). |
 | `crates/gui` | Shows it in a window (winit, softbuffer). |
+| `plugins` | Example plugins with their Rust library. `scripts/build-plugins.sh` builds them. |
 
-To release: set the version in `Cargo.toml` (1.0.0) and `VERSION` in `crates/core/src/lib.rs` (1.0a), then start
-the Release workflow on the Actions page (Run workflow) or push the tag `v1.0a`. It builds the Windows and Mac programs,
+To release: set the version in `Cargo.toml` (1.0.1) and `VERSION` in `crates/core/src/lib.rs` (1.0b), then start
+the Release workflow on the Actions page (Run workflow) or push the tag `v1.0b`. It builds the Windows and Mac programs,
 signs them if [signing](docs/signing.md) is set up, and publishes them. With signing set up, only the button on `main`
 works.
 

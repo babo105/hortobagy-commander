@@ -31,7 +31,10 @@ FILES
   F7   make directory            F8   delete
   Alt-F5  compress: zip, 7z, tar.gz, tar
   Alt-F6  decompress             Alt-F7   find file
-  Alt-F10 directory tree         Alt-F3   built-in viewer
+  Alt-F10 directory tree         Alt-F3   built-in viewer, no plugin
+  Shift-F8 the other way of deleting: final or to the trash
+  Files menu: attributes and time. Commands menu: split and join files,
+  make and verify checksums, compare directories.
   In the target name * and ? work as in DOS: *.txt to *.bak
 
 ARCHIVES (zip, 7z, tar, tar.gz, gz)
@@ -40,6 +43,27 @@ ARCHIVES (zip, 7z, tar, tar.gz, gz)
   except in a single gz file. Leave with .. or Ctrl-PgUp.
   The old archive stays until the new one is complete.
   Commands typed inside an archive run in the directory that holds it.
+
+  Zip and 7z archives can have a password (AES-256). It is asked when needed
+  and forgotten when no panel shows the archive.
+
+SYNCHRONIZING (Ctrl-F8)
+  Makes the directories of the two panels the same; one can be on a server.
+  Right Left  direction of the file: »  «   A side without the file
+              pointing to the other means deleting: ×
+  Space       leave the file alone          F2   show the equal files, too
+  Enter       start                         Esc  leave
+
+SERVERS (SFTP)
+  Ctrl-F9          connect the panel: user@host:port/path, or a name from
+                   ~/.ssh/config. Also in the drive menu (Alt-F1, Alt-F2).
+  Keys, ssh-agent and passwords work. Passwords are never saved.
+  Copy, move, rename, delete, view, edit, attributes work as at home.
+  Choose a drive to leave.
+
+PLUGINS
+  They open more archives and show more files. Commands menu, Plugins: the
+  list, and the directory where the .wasm files belong.
 
 SORTING
   Ctrl-F3 name   Ctrl-F4 extension   Ctrl-F5 time

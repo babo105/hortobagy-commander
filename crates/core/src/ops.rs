@@ -193,7 +193,7 @@ impl Job {
     }
 
     pub fn trash(paths: Vec<PathBuf>) -> Job {
-        Job::spawn(Kind::Trash, false, move |w| w.to_trash(&paths))
+        Job::spawn(Kind::Trash, false, move |w| w.throw_away(&paths))
     }
 
     pub fn attrs(paths: Vec<PathBuf>, a: Attrs) -> Job {
@@ -660,7 +660,7 @@ impl Worker {
         for (n, m) in list {
             let to = if remote::is(src) && !remote::is(dst) { local_name(&n) } else { n.clone() };
             // Each question to a server takes time, so what is known is not asked again.
-            all &= self.transfer(&vfs::join(src, &n), &vfs::join(dst, to), Some(m).filter(|_| far), far && created)?;
+            all &= self.transfer(&vfs::join(src, &n), &vfs::join(dst, to), far.then_some(m), far && created)?;
         }
         if created {
             // Set last: a read-only directory could not have been filled. Not worth an error.

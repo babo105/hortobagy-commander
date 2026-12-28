@@ -153,7 +153,7 @@ pub fn parse_size(s: &str) -> Option<u64> {
     }
     let n: f64 = n.parse().ok()?;
     let n = n * (1u64 << shift) as f64;
-    (n >= 1.0 && n < 1e18).then_some(n as u64)
+    (1.0..1e18).contains(&n).then_some(n as u64)
 }
 
 /// `film.avi.001`: the name without the number. Only the first part starts a join.
@@ -193,7 +193,7 @@ impl Worker {
         (g.file_done, g.file_total) = (0, size);
     }
 
-    pub(super) fn to_trash(&mut self, paths: &[PathBuf]) -> Res {
+    pub(super) fn throw_away(&mut self, paths: &[PathBuf]) -> Res {
         self.progress.lock().unwrap().files_total = paths.len() as u64;
         let mut all = true;
         for p in paths {

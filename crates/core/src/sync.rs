@@ -213,7 +213,7 @@ impl Worker {
                 all &= if changed {
                     self.refuse(dst, "The file has changed since the comparison")?
                 } else if trash && !remote::is(dst) {
-                    self.to_trash(std::slice::from_ref(dst))?
+                    self.throw_away(std::slice::from_ref(dst))?
                 } else {
                     self.delete(dst, true)?
                 };

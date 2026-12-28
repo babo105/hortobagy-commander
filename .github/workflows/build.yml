@@ -86,6 +86,8 @@ jobs:
           mkdir out
           mv dist/mac "out/$name"
           cp LICENSE README.md README.hu.md "out/$name"
+          mkdir "out/$name/plugins"
+          cp plugins/*.wasm docs/plugins.md "out/$name/plugins"
           python3 scripts/third-party.py aarch64-apple-darwin > "out/$name/THIRD-PARTY.txt"
           cd out
           "$name/hc" --version

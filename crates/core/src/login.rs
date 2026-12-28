@@ -137,6 +137,7 @@ impl Worker {
             Err(e) => return Ok(Err(e.to_string())),
         };
         let mut steps = vec![];
+        #[allow(clippy::type_complexity)]
         let stages: [fn(&mut Worker, &mut _, &Target, &str, &mut Vec<Step>, &MethodSet) -> _; 3] =
             [Worker::by_key, Worker::by_questions, Worker::by_password];
         for s in stages {
