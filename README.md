@@ -25,8 +25,8 @@ Deleting is final; nothing goes to the recycle bin. Archives with passwords and 
 
 ## Install
 
-Take the archive for your system from the Releases page. The programs are not signed: Windows SmartScreen asks once
-(More info, Run anyway); on a Mac, allow the program under System Settings, Privacy & Security after the first try.
+Take the archive for your system from the Releases page. If Windows SmartScreen asks, choose
+More info, Run anyway; if a Mac refuses to start the program, allow it under System Settings, Privacy & Security.
 
 Settings are in `%APPDATA%\Hortobagy Commander`, on a Mac in `~/Library/Application Support/Hortobagy Commander`.
 
@@ -44,8 +44,8 @@ Settings are in `%APPDATA%\Hortobagy Commander`, on a Mac in `~/Library/Applicat
 | `crates/gui` | Shows it in a window (winit, softbuffer). |
 
 To release: set the version in `Cargo.toml` (1.0.0) and `VERSION` in `crates/core/src/lib.rs` (1.0a), then start
-the Release workflow on the Actions page (Run workflow) or push the tag `v1.0a`. It builds the Windows and Mac programs
-and publishes them.
+the Release workflow on the Actions page (Run workflow) or push the tag `v1.0a`. It builds the Windows and Mac programs,
+signs them if [signing](docs/signing.md) is set up, and publishes them.
 
 ## Licence
 

@@ -2,6 +2,16 @@
 name: Build
 on:
   workflow_call:
+    # Only a release passes these; without them the programs stay unsigned.
+    secrets:
+      AZURE_SIGNING_CLIENT_SECRET:
+        required: false
+      APPLE_CERTIFICATE:
+        required: false
+      APPLE_CERTIFICATE_PASSWORD:
+        required: false
+      APPLE_API_KEY:
+        required: false
   pull_request:
     paths: [".github/workflows/**", "scripts/**"]
 
@@ -22,6 +32,18 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo test --locked --release
       - run: cargo build --locked --release
+      # Set up in docs/signing.md.
+      - name: Sign
+        if: github.event_name != 'pull_request' && vars.ARTIFACT_SIGNING_ACCOUNT != ''
+        shell: pwsh
+        env:
+          SIGNING_ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          SIGNING_ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+          SIGNING_PROFILE: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_SIGNING_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ vars.AZURE_SIGNING_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_SIGNING_CLIENT_SECRET }}
+        run: ./scripts/sign-windows.ps1 -Path target/release/hc.exe, target/release/hc-gui.exe
       - name: Pack
         run: |
           version=$(sed -n 's/.*VERSION: &str = "\(.*\)";/\1/p' crates/core/src/lib.rs)
@@ -44,6 +66,16 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo test --locked --release
       - run: sh scripts/build-mac.sh
+      # Set up in docs/signing.md.
+      - name: Sign and notarize
+        if: github.event_name != 'pull_request' && vars.APPLE_API_KEY_ID != ''
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ vars.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ vars.APPLE_API_ISSUER_ID }}
+        run: sh scripts/sign-mac.sh
       - name: Pack
         run: |
           version=$(sed -n 's/.*VERSION: &str = "\(.*\)";/\1/p' crates/core/src/lib.rs)
