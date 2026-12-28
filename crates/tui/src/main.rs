@@ -8,10 +8,13 @@ use crossterm::terminal::{self, BeginSynchronizedUpdate, EndSynchronizedUpdate, 
 use crossterm::{cursor, execute, queue, style};
 use hc_core::app::{App, Request};
 use hc_core::{NAME, VERSION};
-use hc_core::cell::{Buf, Cell, Color, Palette};
+use hc_core::cell::{Buf, Color, Palette, PICTURE};
 use hc_core::key::{Event, Key, Mouse, K};
 use std::io::{self, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+mod graphics;
+use graphics::{Graphics, Way};
 
 fn key(k: event::KeyEvent) -> Option<Key> {
     let (c, a, s) = (
@@ -99,6 +102,9 @@ struct Screen {
     old: Option<Buf>,
     truecolor: bool,
     enhanced: bool,
+    graphics: Graphics,
+    /// When the screen was written last.
+    written: Instant,
 }
 
 /// Nearest colour of the 6x6x6 cube or the grey ramp, for terminals without 24 bit colour.
@@ -116,8 +122,11 @@ impl Screen {
         let truecolor = cfg!(windows)
             || std::env::var("COLORTERM").is_ok_and(|v| v == "truecolor" || v == "24bit");
         terminal::enable_raw_mode()?;
-        let mut s = Screen { out: io::BufWriter::with_capacity(1 << 16, io::stdout()), old: None, truecolor, enhanced: false };
-        execute!(s.out, EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste, EnableFocusChange)?;
+        let mut out = io::BufWriter::with_capacity(1 << 16, io::stdout());
+        execute!(out, EnterAlternateScreen)?;
+        let graphics = Graphics::new(&mut out);
+        let mut s = Screen { out, old: None, truecolor, enhanced: false, graphics, written: Instant::now() };
+        execute!(s.out, EnableMouseCapture, EnableBracketedPaste, EnableFocusChange)?;
         // Lets Ctrl-Enter and similar keys through where the terminal can do it.
         if !cfg!(windows) && terminal::supports_keyboard_enhancement().unwrap_or(false) {
             execute!(s.out, PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES))?;
@@ -131,33 +140,58 @@ impl Screen {
         if self.truecolor { style::Color::Rgb { r, g, b } } else { style::Color::AnsiValue(ansi256((r, g, b))) }
     }
 
-    /// Writes only the cells that changed.
     fn show(&mut self, mut b: Buf) -> io::Result<()> {
-        b.half_blocks();
-        if self.old.as_ref() == Some(&b) {
+        if self.old.is_none() {
+            self.graphics.forget();
+        }
+        let pictures = self.graphics.prepare(&mut b);
+        if !pictures && self.old.as_ref() == Some(&b) {
             return Ok(());
         }
         let old = self.old.take().filter(|o| (o.w, o.h, o.colors) == (b.w, b.h, b.colors));
         queue!(self.out, BeginSynchronizedUpdate, cursor::Hide)?;
+        self.write(&b, old.as_ref(), |_, _| false)?;
+        if pictures {
+            self.graphics.send(&mut self.out, &b)?;
+            // What lies above a picture.
+            let cells = (0..b.w * b.h).map(|i| (i % b.w, i / b.w));
+            let above: Vec<bool> = cells.map(|(x, y)| b.get(x, y).ch != PICTURE && self.graphics.covers(x, y)).collect();
+            self.write(&b, Some(&b), |x, y| above[(y * b.w + x) as usize])?;
+        }
+        if let Some((x, y)) = b.cursor.filter(|(x, y)| *x >= 0 && *y >= 0 && *x < b.w && *y < b.h) {
+            queue!(self.out, cursor::MoveTo(x as u16, y as u16), cursor::Show)?;
+        }
+        queue!(self.out, EndSynchronizedUpdate)?;
+        self.out.flush()?;
+        self.old = Some(b);
+        self.written = Instant::now();
+        Ok(())
+    }
+
+    /// Writes the cells that differ from `old`, and those that `again` tells.
+    fn write(&mut self, b: &Buf, old: Option<&Buf>, again: impl Fn(i32, i32) -> bool) -> io::Result<()> {
         let mut at = None;
         let mut colors = None;
         for y in 0..b.h {
             for x in 0..b.w {
                 let c = b.get(x, y);
                 // Half of a wide character changes together with the other half.
-                let same = |x: i32| old.as_ref().is_some_and(|o| x >= b.w || o.get(x, y) == b.get(x, y));
+                let same = |x: i32| x >= b.w || (old.is_some_and(|o| o.get(x, y) == b.get(x, y)) && !again(x, y));
                 if c.ch == '\0' || (same(x) && same(x + 1)) {
                     continue;
                 }
                 if at != Some((x, y)) {
                     queue!(self.out, cursor::MoveTo(x as u16, y as u16))?;
                 }
-                if colors != Some((c.fg, c.bg)) {
-                    let (fg, bg) = (self.color(c.fg, &b.colors), self.color(c.bg, &b.colors));
+                // A Kitty picture is only seen below the default background.
+                let clear = c.ch == PICTURE && self.graphics.way == Way::Kitty;
+                if colors != Some((c.fg, c.bg, clear)) {
+                    let fg = self.color(c.fg, &b.colors);
+                    let bg = if clear { style::Color::Reset } else { self.color(c.bg, &b.colors) };
                     queue!(self.out, style::SetColors(style::Colors::new(fg, bg)))?;
-                    colors = Some((c.fg, c.bg));
+                    colors = Some((c.fg, c.bg, clear));
                 }
-                let Cell { ch, .. } = c;
+                let ch = if c.ch == PICTURE { ' ' } else { c.ch };
                 write!(self.out, "{ch}")?;
                 let w = if x + 1 < b.w && b.get(x + 1, y).ch == '\0' { 2 } else { 1 };
                 // Not every terminal agrees on the width of unusual characters: position again after them.
@@ -166,12 +200,6 @@ impl Screen {
                     .filter(|p| p.0 < b.w);
             }
         }
-        if let Some((x, y)) = b.cursor.filter(|(x, y)| *x >= 0 && *y >= 0 && *x < b.w && *y < b.h) {
-            queue!(self.out, cursor::MoveTo(x as u16, y as u16), cursor::Show)?;
-        }
-        queue!(self.out, EndSynchronizedUpdate)?;
-        self.out.flush()?;
-        self.old = Some(b);
         Ok(())
     }
 }
@@ -202,15 +230,24 @@ impl Drop for Screen {
 fn run(app: &mut App) -> io::Result<()> {
     let mut screen = Screen::new()?;
     let mut size = terminal::size()?;
+    app.cell = screen.graphics.cell;
     let mut dirty = true;
     let mut mods = (false, false, false);
     let asks = cfg!(any(windows, target_os = "macos"));
     loop {
-        if dirty {
+        if std::mem::take(&mut dirty) {
             screen.show(app.draw(size.0 as i32, size.1 as i32))?;
         }
-        let wait = if app.busy() { 15 } else if asks { 60 } else { 500 };
-        dirty = false;
+        // The classic console paints its text a moment later, over the pictures.
+        if screen.graphics.paints() {
+            screen.graphics.paint();
+            // Its font can change without any message.
+            screen.graphics.measure();
+            dirty = app.cell != screen.graphics.cell;
+            app.cell = screen.graphics.cell;
+        }
+        let fresh = screen.graphics.paints() && screen.written.elapsed() < Duration::from_millis(200);
+        let wait = if app.busy() || fresh { 15 } else if asks { 60 } else { 500 };
         if event::poll(Duration::from_millis(wait))? {
             // Take everything that is waiting, so that a held key never lags behind the drawing.
             loop {
@@ -218,6 +255,8 @@ fn run(app: &mut App) -> io::Result<()> {
                 if let event::Event::Resize(w, h) = e {
                     size = (w, h);
                     screen.old = None;
+                    screen.graphics.measure();
+                    app.cell = screen.graphics.cell;
                     execute!(screen.out, terminal::Clear(terminal::ClearType::All))?;
                 }
                 if let Some(e) = convert(e) {

@@ -54,6 +54,7 @@ jobs:
     uses: ./.github/workflows/build.yml
     with:
       test: ${{ needs.check.outputs.tested != 'true' }}
+      sign: true
     permissions:
       contents: read
       id-token: write

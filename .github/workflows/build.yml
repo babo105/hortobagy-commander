@@ -1,10 +1,15 @@
-# Builds the packages for Windows and Mac. Part of a release, and a check of changes to the packaging itself.
+# Builds the packages for Windows and Mac, as a part of a release. After changes to the packaging itself, "Run workflow"
+# on the branch tries it without publishing anything.
 name: Build
 on:
   workflow_call:
     inputs:
       test:
         description: Run the tests before building
+        type: boolean
+        default: false
+      sign:
+        description: Sign the programs, if it is set up
         type: boolean
         default: false
     # Only a release passes these; without them the programs stay unsigned.
@@ -15,8 +20,7 @@ on:
         required: false
       APPLE_API_KEY:
         required: false
-  pull_request:
-    paths: [".github/workflows/build.yml", "scripts/build-mac.sh", "scripts/sign-*", "scripts/third-party.py"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -43,7 +47,7 @@ jobs:
       - run: cargo build --locked --release
       # Set up in docs/signing.md.
       - name: Sign
-        if: github.event_name != 'pull_request' && vars.ARTIFACT_SIGNING_ACCOUNT != ''
+        if: inputs.sign && vars.ARTIFACT_SIGNING_ACCOUNT != ''
         shell: pwsh
         env:
           SIGNING_ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
@@ -80,7 +84,7 @@ jobs:
       - run: sh scripts/build-mac.sh
       # Set up in docs/signing.md.
       - name: Sign and notarize
-        if: github.event_name != 'pull_request' && vars.APPLE_API_KEY_ID != ''
+        if: inputs.sign && vars.APPLE_API_KEY_ID != ''
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}

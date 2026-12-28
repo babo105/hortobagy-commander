@@ -39,8 +39,21 @@ enum State {
     Note(String),
 }
 
+/// A sound file that can be played from here.
+#[derive(Clone)]
+pub struct Song {
+    pub file: PathBuf,
+    /// Where the file is, if it was taken out of an archive or came from a server.
+    pub temp: Option<Arc<TempDir>>,
+}
+
 pub struct Peek {
     pub path: Option<PathBuf>,
+    pub song: Option<Song>,
+    /// The time of the music, while this song is playing.
+    pub playing: Option<String>,
+    /// The place of the button that starts and stops the song.
+    button: Rect,
     state: State,
     cancel: Arc<Brake>,
 }
@@ -103,6 +116,33 @@ fn about_dir(p: &Path, stop: &Brake) -> Result<String, String> {
     Ok(s)
 }
 
+/// What a container tells without a key. Its bytes are of no use to anybody.
+fn about_container(p: &Path) -> String {
+    let mut s = String::from("Encrypted container\nof Hortobágy Commander\n\n");
+    let mut line = |name: &str, v: String| s += &format!("{name:<12}{v}\n");
+    if let Ok(m) = p.metadata() {
+        line("Size", format!("{} bytes", commas(m.len())));
+        if let Ok(t) = m.modified() {
+            line("Changed", chrono::DateTime::<chrono::Local>::from(t).format("%Y-%m-%d %H:%M").to_string());
+        }
+    }
+    let how = if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("hcv")) { "Enter" } else { "Ctrl-PgDn" };
+    let end = match hc_vault::Vault::kinds(p) {
+        Ok(kinds) => {
+            line("Format", format!("HCVAULT, version {}", hc_vault::VERSION));
+            line("Cipher", "AES-256-GCM".into());
+            for (i, k) in kinds.iter().enumerate() {
+                line(if i == 0 { "Opens with" } else { "" }, k.to_string());
+            }
+            format!("{how} opens it. The names, sizes and\nnumber of its files are not visible\nfrom outside.")
+        }
+        Err(hc_vault::Error::Busy) => "It is open now, here or in another program.".into(),
+        Err(e @ hc_vault::Error::Newer(..)) => format!("{e}"),
+        Err(e) => format!("It cannot be opened: {e}"),
+    };
+    s + "\n" + &end + "\n"
+}
+
 fn about_archive(p: &Path, stop: &Arc<Brake>) -> Result<String, String> {
     let l = ops::list(p, stop).map_err(|e| e.to_string())?;
     let files = l.items.iter().filter(|i| !i.dir);
@@ -120,17 +160,29 @@ fn about_archive(p: &Path, stop: &Arc<Brake>) -> Result<String, String> {
 
 impl Peek {
     pub fn new(path: Option<PathBuf>, source: Source) -> Peek {
-        let mut p = Peek { path, state: State::Rest(Instant::now(), source), cancel: Arc::default() };
+        let song = match &source {
+            Source::Here(f) | Source::Safe(f) if music::plays(&name_of(f)) && plugin::viewer(&name_of(f)).is_none() => {
+                Some(Song { file: f.clone(), temp: None })
+            }
+            _ => None,
+        };
+        let state = State::Rest(Instant::now(), source);
+        let mut p = Peek { path, song, playing: None, button: Rect::default(), state, cancel: Arc::default() };
         // Plain files open at once, so that they appear without a flicker.
         if let State::Rest(_, Source::Here(f)) = &p.state {
             let n = name_of(f);
             if f.is_file() && plugin::viewer(&n).is_none() && !picture::shows(&n) && !music::plays(&n) && !ops::Format::opens(&n) {
-                p.state = view(f, None);
+                p.state = if hc_vault::is_vault(f) {
+                    let f = f.clone();
+                    p.text(move |_| Ok(about_container(&f)))
+                } else {
+                    view(f, None)
+                };
             }
         } else if let State::Rest(_, Source::Safe(f)) = &p.state {
             let n = name_of(f);
             if music::plays(&n) {
-                p.state = State::Note("Press F3 to listen".into());
+                p.state = State::Note("Sound".into());
             } else if !picture::shows(&n) {
                 p.state = view(f, None);
             }
@@ -224,6 +276,14 @@ impl Peek {
                     let mut p = Picture::open(&f, Duration::ZERO);
                     p.temp = Some(d);
                     State::Picture(Box::new(p))
+                } else if music::plays(&name) {
+                    self.song = Some(Song { file: f.clone(), temp: Some(Arc::new(d)) });
+                    self.text(move |_| music::describe(&f))
+                } else if hc_vault::is_vault(&f) {
+                    self.text(move |_| {
+                        let _keep = d;
+                        Ok(about_container(&f))
+                    })
                 } else {
                     view(&f, Some(d))
                 }
@@ -242,7 +302,20 @@ impl Peek {
         if let State::View(v) = &mut self.state { Some(v) } else { None }
     }
 
-    pub fn draw(&mut self, b: &mut Buf, r: Rect, cell: (i32, i32)) {
+    /// Is this place on the button of the music?
+    pub fn hit(&self, x: i32, y: i32) -> bool {
+        self.song.is_some() && self.button.has(x, y)
+    }
+
+    pub fn draw(&mut self, b: &mut Buf, mut r: Rect, cell: (i32, i32)) {
+        if self.song.is_some() && r.h > 3 {
+            r.h -= 2;
+            let label = if self.playing.is_some() { " ■ Stop " } else { " ► Play " };
+            self.button = Rect::new(r.x + 1, r.y + r.h, width(label).min(r.w - 1), 1);
+            b.text(self.button.x, self.button.y, self.button.w, label, 0x30);
+            let about = format!("Space  {}", self.playing.as_deref().unwrap_or_default());
+            b.text(self.button.x + self.button.w + 2, self.button.y, r.w - self.button.w - 4, &about, 0x1E);
+        }
         match &mut self.state {
             State::Rest(t, _) if t.elapsed() < Duration::from_millis(300) => {}
             State::Rest(..) | State::Text(_) | State::Fetch(..) => drop(b.text(r.x + 1, r.y + 1, r.w - 2, "Reading...", 0x1B)),

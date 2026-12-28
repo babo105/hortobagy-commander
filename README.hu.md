@@ -56,7 +56,7 @@ F1 mutatja az összes billentyűt. Amit érdemes tudni:
   Az ismeretlen szerver ujjlenyomatát megmutatja, az elfogadottat a `~/.ssh/known_hosts` fájlba írja; ha egy szerver
   kulcsa megváltozott, nem csatlakozik. A jelszó csak a memóriában marad. `ProxyJump` és `ProxyCommand` nincs.
   A szerveren lévő archívumot előbb át kell másolni.
-- Titkosított tároló (`.hcv`): a Files menü Encrypted container pontja készít egyet, Enter megnyitja, és a panelben
+- Titkosított tároló (`.hcv`): Ctrl-T (Files menü, Encrypted container) készít vagy nyit egyet, Enter is megnyitja, és a panelben
   könyvtárként működik. Kívülről a nevek, méretek, idők és a fájlok száma sem látszik. AES-256-GCM titkosít, a jelszót
   Argon2id (1 GiB) védi, kérésre kulcsfájllal együtt; a kiírt helyreállító kulcsot érdemes leírni, mert nélküle és a
   jelszó nélkül a tartalom elveszett. Más is beengedhető a nyilvános kulcsával (X-Wing: ML-KEM-768 és X25519), így egy
@@ -78,8 +78,12 @@ F1 mutatja az összes billentyűt. Amit érdemes tudni:
   a Turbo C-től a COBOL-on, PL/I-on, JCL-en, RPG-n és TAL-on át a Rustig, a Reactig és a Dartig. F5 kapcsolja ki és be.
   [Új nyelvet](docs/languages.md) egy kis szövegfájl ad hozzá.
 - Képek (svg, ico, png, jpg, gif, bmp, webp): F3. PgDn és PgUp lapoz, + és - nagyít, F2 valódi méret, F5 forgat, F6 az
-  ikon másik mérete. Az ablakos változat képpontra pontosan rajzol, a terminálos fél karakterekkel.
-- Zene (mp3, flac, ogg, wav, m4a, aac, aiff): F3. Szóköz szünet, F6 becsukja az ablakot, és a zene tovább szól.
+  ikon másik mérete. A terminálos változat is
+  éles képet ad, ha a terminál ismeri a Sixelt (Windows Terminal 1.22, iTerm2, WezTerm, foot, xterm) vagy a Kitty
+  protokollt, és a régi Windows-konzolablakban is; máshol karakterekből rakja ki. Ha egy terminál rosszul mutatja, a
+  `HC_PICTURES` környezeti változó `blocks`, `sixel` vagy `kitty` értéke dönt.
+- Zene (mp3, flac, ogg, wav, m4a, aac, aiff): F3. Szóköz szünet, F6 becsukja az ablakot, és a zene tovább szól. A gyorsnézetben
+  szóköz indítja és állítja le.
 - Hexa szerkesztő: Shift-F3, bármekkora fájlhoz; a fájl hossza nem változik. Fájlok összehasonlítása soronként vagy
   bájtonként: Shift-F7, két kijelölt fájlra vagy a két panel azonos nevű fájljaira.
 - Színek: Options menü, Colors. 11 kész téma és 16 saját szín.
@@ -105,8 +109,8 @@ A `crates/gui/assets` bitképei a Terminus Font 4.x félkövér változatából 
 
 ## Kiadás
 
-A verziószám két helyen van: a `Cargo.toml` fájlban (1.0.2) és a `crates/core/src/lib.rs` `VERSION` sorában (1.0c).
-Kiadni az Actions oldalon a Release munkafolyamat Run workflow gombjával lehet, vagy a `v1.0c` címke feltöltésével.
+A verziószám két helyen van: a `Cargo.toml` fájlban (1.0.3) és a `crates/core/src/lib.rs` `VERSION` sorában (1.0d).
+Kiadni az Actions oldalon a Release munkafolyamat Run workflow gombjával lehet, vagy a `v1.0d` címke feltöltésével.
 A GitHub ekkor lefordítja a Windows és a Mac változatot, aláírja őket, ha az [aláírás](docs/signing.md) be van állítva,
 és kiadást készít belőlük. Beállított aláírásnál csak a `main` ágon indított gomb működik, a címke nem.
 A tesztek a pull requestben futnak; a kiadás csak akkor ismétli meg őket, ha pontosan ezt a kódot ott még nem tesztelték.

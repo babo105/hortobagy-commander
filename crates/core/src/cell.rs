@@ -102,20 +102,66 @@ impl Buf {
             self.cells[(y * self.w + x) as usize] = c;
         }
     }
-    /// Draws the pictures with characters, for terminals: each cell holds two pixels, one above the other.
-    pub fn half_blocks(&mut self) {
+    /// Draws the pictures with characters, for terminals that know nothing better: a character cell
+    /// shows two colours, divided in the way that is nearest to the picture. `cell`: its size in
+    /// pixels, as in `App::cell`. `quarters`: the font has the characters for quarters, too.
+    pub fn blocks(&mut self, cell: (i32, i32), quarters: bool) {
+        const GLYPHS: [(usize, char); 7] =
+            [(0b0011, '▀'), (0b0101, '▌'), (0b0001, '▘'), (0b1001, '▚'), (0b0111, '▛'), (0b1011, '▜'), (0b1101, '▙')];
+        let glyphs = if quarters { &GLYPHS[..] } else { &GLYPHS[..2] };
+        let (cw, ch) = (cell.0.max(2) as usize, cell.1.max(2) as usize);
         for p in std::mem::take(&mut self.pics) {
-            let (w, h) = (p.area.w as usize, p.area.h as usize);
-            // A cell counts as 8 x 16 pixels (`App::cell`).
-            let px = p.render(w, 2 * h, 0.125);
-            for y in 0..h {
-                for x in 0..w {
-                    let (cx, cy) = (p.area.x + x as i32, p.area.y + y as i32);
-                    if cx < self.w && cy < self.h && self.get(cx, cy).ch == PICTURE {
-                        let back = self.get(cx, cy).bg;
-                        let c = |v: u32| if v == OUTSIDE { back } else { Color::Rgb((v >> 16) as u8, (v >> 8) as u8, v as u8) };
-                        self.set(cx, cy, Cell { ch: '▀', fg: c(px[2 * y * w + x]), bg: c(px[(2 * y + 1) * w + x]) });
+            let (w, h) = (p.area.w as usize * cw, p.area.h as usize * ch);
+            let px = p.render(w, h);
+            for cy in 0..p.area.h {
+                for cx in 0..p.area.w {
+                    let (x, y) = (p.area.x + cx, p.area.y + cy);
+                    if x >= self.w || y >= self.h || self.get(x, y).ch != PICTURE {
+                        continue;
                     }
+                    let back = self.get(x, y).bg;
+                    let back_rgb = back.rgb(&self.colors);
+                    // The mean colours of the four quarters.
+                    let mut q = [[0f32; 3]; 4];
+                    let mut outside = 0;
+                    for (i, q) in q.iter_mut().enumerate() {
+                        let (x0, x1) = if i % 2 == 0 { (0, cw / 2) } else { (cw / 2, cw) };
+                        let (y0, y1) = if i < 2 { (0, ch / 2) } else { (ch / 2, ch) };
+                        for y in y0..y1 {
+                            let line = &px[(cy as usize * ch + y) * w + cx as usize * cw..];
+                            for v in &line[x0..x1] {
+                                let c = if *v == OUTSIDE {
+                                    outside += 1;
+                                    [back_rgb.0, back_rgb.1, back_rgb.2]
+                                } else {
+                                    [(v >> 16) as u8, (v >> 8) as u8, *v as u8]
+                                };
+                                (0..3).for_each(|k| q[k] += c[k] as f32);
+                            }
+                        }
+                        q.iter_mut().for_each(|c| *c /= ((x1 - x0) * (y1 - y0)) as f32);
+                    }
+                    if outside == cw * ch {
+                        self.set(x, y, Cell { ch: ' ', fg: back, bg: back });
+                        continue;
+                    }
+                    let mean = |mask: usize| {
+                        let of = || q.iter().enumerate().filter(|(i, _)| mask >> i & 1 == 1).map(|(_, c)| c);
+                        let n = of().count() as f32;
+                        let m: [f32; 3] = std::array::from_fn(|k| of().map(|c| c[k]).sum::<f32>() / n);
+                        let far: f32 = of().map(|c| (0..3).map(|k| (c[k] - m[k]).powi(2)).sum::<f32>()).sum();
+                        (m, far)
+                    };
+                    let (_, glyph, fg, bg) = glyphs
+                        .iter()
+                        .map(|(mask, glyph)| {
+                            let (a, b) = (mean(*mask), mean(!mask & 15));
+                            (a.1 + b.1, *glyph, a.0, b.0)
+                        })
+                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                        .unwrap();
+                    let c = |m: [f32; 3]| Color::Rgb(m[0].round() as u8, m[1].round() as u8, m[2].round() as u8);
+                    self.set(x, y, Cell { ch: glyph, fg: c(fg), bg: c(bg) });
                 }
             }
         }

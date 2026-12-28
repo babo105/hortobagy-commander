@@ -1,0 +1,33 @@
+name: Rust
+description: Installs the compiler and brings back the compiled libraries of the last push to the same pull request
+inputs:
+  cache:
+    description: Name of the cache
+    required: true
+outputs:
+  key:
+    description: The key to save the cache under
+    value: ${{ steps.cache.outputs.cache-primary-key }}
+  hit:
+    description: Whether it was there, so that it need not be saved
+    value: ${{ steps.cache.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+    # Headers of the sound library.
+    - if: runner.os == 'Linux'
+      shell: bash
+      run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+    - id: rust
+      shell: bash
+      run: echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+    - id: cache
+      uses: actions/cache/restore@v5
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          target
+        key: ${{ inputs.cache }}-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}

@@ -944,7 +944,7 @@ fn pictures_and_music() {
     assert!(b.row(0).contains("PNG  1 x 1  100%"), "{}", b.row(0));
     assert_eq!(b.get(40, 12).ch, PICTURE);
     for (w, h) in [(30, 9), (7, 3), (1, 1)] {
-        t.a.draw(w, h).half_blocks();
+        t.a.draw(w, h).blocks((8, 16), true);
     }
     // Help lies above the picture.
     t.k(K::F(1));
@@ -968,6 +968,24 @@ fn pictures_and_music() {
     }
     t.k(K::Esc);
     assert!(t.a.music.is_none() && t.a.modals.is_empty());
+    // In the quick view: a key or a click starts and stops, without the window.
+    assert!(t.screen().contains("► Play"));
+    t.k(K::Char(' '));
+    assert!(t.a.music.is_some() && t.a.modals.is_empty() && t.a.line.is_empty());
+    assert!(t.screen().contains("■ Stop"));
+    t.k(K::Char(' '));
+    assert!(t.a.music.is_none());
+    let s = t.screen();
+    let y = s.lines().position(|l| l.contains("► Play")).unwrap() as i32;
+    t.a.event(Event::Mouse(Mouse::Left, 44, y));
+    assert!(t.a.music.take().is_some());
+    // Elsewhere, and in a command, it is a space.
+    t.typed("dir").k(K::Char(' '));
+    assert!(t.a.music.is_none() && !t.a.line.is_empty());
+    t.k(K::Esc).goto("a.png");
+    t.a.draw(80, 25);
+    t.k(K::Char(' '));
+    assert!(t.a.music.is_none());
 }
 
 #[test]
@@ -1174,8 +1192,7 @@ fn hex_editor_and_comparison() {
 /// A new container `name` on the left, with its recovery key.
 fn in_safe(name: &str) -> (T, String) {
     let mut t = start();
-    t.a.exec(Cmd::Safe);
-    t.k(K::Enter);
+    t.key(Key::ctrl(K::Char('t'))).k(K::Down).k(K::Enter);
     t.typed(name).k(K::Enter);
     assert!(t.screen().contains("The same again"), "{}", t.screen());
     t.typed("titok").k(K::Tab).typed("titkos").k(K::Enter);
@@ -1369,6 +1386,31 @@ fn containers_and_the_rest() {
     assert!(matches!(t.a.modals.last(), Some(Modal::Sync(_))), "{}", t.screen());
     t.k(K::Enter).k(K::Enter);
     assert!(t.has("r/sok/al/599") && t.has("r/kép.svg"), "{}", t.screen());
+}
+
+/// From outside: what it is, and how to open it.
+#[test]
+fn quick_view_of_a_container() {
+    let (mut t, _) = in_safe("menu");
+    let dir = t.d.path().join("l");
+    t.a.chdir(&dir);
+    t.a.tick();
+    assert!(t.a.safes.is_empty());
+    t.goto("menu.hcv").key(Key::ctrl(K::Char('q')));
+    let look = |t: &mut T| {
+        t.screen();
+        t.settle();
+        t.screen()
+    };
+    let s = look(&mut t);
+    assert!(s.contains("Encrypted container") && s.contains("version 1") && s.contains("recovery key") && s.contains("Enter opens it"), "{s}");
+    fs::write(dir.join("rossz.hcv"), b"HCVAULT1").unwrap();
+    t.a.reload_all();
+    let s = look(t.goto("rossz.hcv"));
+    assert!(s.contains("cannot be opened"), "{s}");
+    // In a command the key deletes a word.
+    t.typed("dir").k(K::Home).key(Key::ctrl(K::Char('t')));
+    assert!(t.a.modals.is_empty());
 }
 
 /// A container is chosen like a drive, for either panel.

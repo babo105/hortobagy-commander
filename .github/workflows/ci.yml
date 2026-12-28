@@ -1,5 +1,7 @@
 # Tests every pull request. There is no second run on main: a release checks that its code was tested here,
 # and runs the tests itself if it was not (release.yml).
+#
+# Linux goes first. Windows and Mac cost more, so they start only when the tests pass there.
 name: CI
 on:
   pull_request:
@@ -12,45 +14,63 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # Smaller and faster to build; nobody debugs these programs.
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+
 jobs:
-  test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    env:
-      # Smaller and faster to build; nobody debugs these programs.
-      CARGO_INCREMENTAL: 0
-      CARGO_PROFILE_DEV_DEBUG: 0
+  # Clippy cannot use anything that the tests compile, so it has a job of its own. It checks the code for all
+  # three systems here, once, instead of on each of them.
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
-      - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
-      # Headers of the sound library.
-      - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
-      # The compiled libraries, for the next push to the same pull request. Releases never use them: what is
-      # signed is compiled from the sources.
       - id: rust
-        shell: bash
-        run: echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
-      - id: cache
-        uses: actions/cache/restore@v5
+        uses: ./.github/actions/rust
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            target
-          key: ci-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
-      - run: cargo test --locked --no-fail-fast
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      # After failed tests, too: that is when the next push comes.
-      - if: ${{ !cancelled() && steps.cache.outputs.cache-hit != 'true' }}
+          cache: lint
+      - run: sh scripts/lint.sh
+      - if: ${{ !cancelled() && steps.rust.outputs.hit != 'true' }}
         uses: actions/cache/save@v5
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             target
-          key: ${{ steps.cache.outputs.cache-primary-key }}
+          key: ${{ steps.rust.outputs.key }}
+
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps: &test
+      - uses: actions/checkout@v5
+      # Compiled libraries are only for the next push to the same pull request. Releases never use them: what
+      # is signed is compiled from the sources.
+      - id: rust
+        uses: ./.github/actions/rust
+        with:
+          cache: test
+      - run: cargo test --locked --no-fail-fast
+      # After failed tests, too: that is when the next push comes.
+      - if: ${{ !cancelled() && steps.rust.outputs.hit != 'true' }}
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: ${{ steps.rust.outputs.key }}
+
+  windows:
+    needs: linux
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps: *test
+
+  mac:
+    needs: linux
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps: *test

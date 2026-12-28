@@ -49,7 +49,7 @@ fn paint(b: &Buf, f: &Font, px: &mut [u32], w: usize, h: usize, cursor: bool) {
     let pics: Vec<_> = b
         .pics
         .iter()
-        .map(|p| (p.area, p.render(p.area.w as usize * f.w, p.area.h as usize * f.h, 1.0)))
+        .map(|p| (p.area, p.render(p.area.w as usize * f.w, p.area.h as usize * f.h)))
         .collect();
     for cy in 0..b.h as usize {
         for cx in 0..b.w as usize {
