@@ -15,8 +15,8 @@ A két program ugyanazt a képernyőt mutatja és ugyanúgy viselkedik, mert min
 ## Telepítés
 
 A rendszeredhez való csomag a [kiadások](https://github.com/babo105/hortobagy-commander/releases) között van. A Windowsos
-programokat az iLocking Kft. írja alá. A `plugins` könyvtár maradjon a programok mellett. A Linuxos csomag az 1.0e utáni
-kiadásoktól létezik, 64 bites Intel és AMD gépre való, glibc 2.35 vagy újabb kell hozzá (Ubuntu 22.04, Debian 12), és az
+programokat az iLocking Kft. írja alá. A `plugins` könyvtár maradjon a programok mellett. A Linuxos csomag az 1.0f
+kiadástól létezik, 64 bites Intel és AMD gépre való, glibc 2.35 vagy újabb kell hozzá (Ubuntu 22.04, Debian 12), és az
 ALSA könyvtára (`libasound2`), az `hc-gui` programnak X11 alatt a `libxkbcommon-x11-0` is.
 
 ## Fordítás
@@ -124,8 +124,8 @@ A `crates/gui/assets` bitképei a Terminus Font 4.x félkövér változatából 
 
 ## Kiadás
 
-A verziószám két helyen van: a `Cargo.toml` fájlban (1.0.4) és a `crates/core/src/lib.rs` `VERSION` sorában (1.0e).
-Kiadni az Actions oldalon a Release munkafolyamat Run workflow gombjával lehet, vagy a `v1.0e` címke feltöltésével.
+A verziószám két helyen van: a `Cargo.toml` fájlban (1.0.5) és a `crates/core/src/lib.rs` `VERSION` sorában (1.0f).
+Kiadni az Actions oldalon a Release munkafolyamat Run workflow gombjával lehet, vagy a `v1.0f` címke feltöltésével.
 A GitHub ekkor lefordítja a Windows, a Mac és a Linux változatot, az első kettőt aláírja, ha az
 [aláírás](docs/signing.md) be van állítva,
 és kiadást készít belőlük. Beállított aláírásnál csak a `main` ágon indított gomb működik, a címke nem.

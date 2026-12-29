@@ -84,7 +84,7 @@ Take the archive for your system from the [Releases page](https://github.com/bab
 The Windows programs are signed by iLocking Kft. If Windows SmartScreen still asks, choose More info, Run anyway. If a
 Mac refuses to start the program, allow it under System Settings, Privacy & Security.
 
-The Linux package, new after 1.0e, is for 64-bit Intel and AMD computers with glibc 2.35 or newer (Ubuntu 22.04, Debian 12)
+The Linux package, available since 1.0f, is for 64-bit Intel and AMD computers with glibc 2.35 or newer (Ubuntu 22.04, Debian 12)
 and needs the ALSA library (`libasound2`), and `hc-gui` on X11 also `libxkbcommon-x11-0`.
 
 Keep the `plugins` directory beside the programs: the document viewers are in it. It also has two small examples, for Doom
@@ -112,8 +112,8 @@ On Linux the headers of ALSA are needed (`libasound2-dev`).
 | `crates/gui` | Shows it in a window (winit, softbuffer). |
 | `plugins` | The plugins and their Rust library. `scripts/build-plugins.sh` builds them. |
 
-To release: set the version in `Cargo.toml` (1.0.4) and `VERSION` in `crates/core/src/lib.rs` (1.0e), then start
-the Release workflow on the Actions page (Run workflow) or push the tag `v1.0e`. It builds the programs for Windows, Mac and
+To release: set the version in `Cargo.toml` (1.0.5) and `VERSION` in `crates/core/src/lib.rs` (1.0f), then start
+the Release workflow on the Actions page (Run workflow) or push the tag `v1.0f`. It builds the programs for Windows, Mac and
 Linux, signs those for Windows and Mac if [signing](docs/signing.md) is set up, and publishes them. With signing set
 up, only the button on `main` works. The tests run in the pull request; the release repeats them only if exactly this
 code was not tested there.
