@@ -3,12 +3,21 @@
 [English](README.md)
 
 Kétpaneles fájlkezelő Rustban, amely a Norton Commander kinézetét és billentyűit követi.
-Windowsra és macOS-re készül, két változatban:
+Windowsra, macOS-re és Linuxra készül, két változatban:
 
 - `hc`: terminálban fut, teljes képernyős karakteres felülettel;
 - `hc-gui`: saját ablakban fut, bitképes betűkkel és a VGA színeivel.
 
+![Két panel, a jobb oldali egy COBOL forrást mutat színezve](docs/images/source.png)
+
 A két program ugyanazt a képernyőt mutatja és ugyanúgy viselkedik, mert minden a közös magban van.
+
+## Telepítés
+
+A rendszeredhez való csomag a [kiadások](https://github.com/babo105/hortobagy-commander/releases) között van. A Windowsos
+programokat az iLocking Kft. írja alá. A `plugins` könyvtár maradjon a programok mellett. A Linuxos csomag az 1.0e utáni
+kiadásoktól létezik, 64 bites Intel és AMD gépre való, glibc 2.35 vagy újabb kell hozzá (Ubuntu 22.04, Debian 12), és az
+ALSA könyvtára (`libasound2`), az `hc-gui` programnak X11 alatt a `libxkbcommon-x11-0` is.
 
 ## Fordítás
 
@@ -39,7 +48,8 @@ F1 mutatja az összes billentyűt. Amit érdemes tudni:
 - Ahol nincsenek funkcióbillentyűk: `Esc 1` ... `Esc 0` = F1 ... F10, `Esc betű` = Alt-betű.
 - Macen az ablakos változatban a bal Option az Alt; a jobb Option a kiosztás karaktereit írja.
 - Beállítások, felhasználói menü (`hc.mnu`) és kiterjesztések (`hc.ext`): Windowson `%APPDATA%\Hortobagy Commander`,
-  Macen `~/Library/Application Support/Hortobagy Commander`. Az `hc.mnu` és az `hc.ext` az F9 Commands menüből szerkeszthető.
+  Macen `~/Library/Application Support/Hortobagy Commander`, Linuxon `~/.config/hortobagy-commander`.
+  Az `hc.mnu` és az `hc.ext` az F9 Commands menüből szerkeszthető.
   A régi `nc.mnu` és `nc.ext` nevű fájlt is elolvassa.
 - Az `hc.ini` `editor=` és `viewer=` sorában külső program adható meg, például `editor=code`.
 - Archívumok: Enterre a panel az archívum belsejét mutatja (zip, 7z, tar, tar.gz, gz), F5 kimásol belőle, F3 megnéz.
@@ -116,9 +126,15 @@ A `crates/gui/assets` bitképei a Terminus Font 4.x félkövér változatából 
 
 A verziószám két helyen van: a `Cargo.toml` fájlban (1.0.4) és a `crates/core/src/lib.rs` `VERSION` sorában (1.0e).
 Kiadni az Actions oldalon a Release munkafolyamat Run workflow gombjával lehet, vagy a `v1.0e` címke feltöltésével.
-A GitHub ekkor lefordítja a Windows és a Mac változatot, aláírja őket, ha az [aláírás](docs/signing.md) be van állítva,
+A GitHub ekkor lefordítja a Windows, a Mac és a Linux változatot, az első kettőt aláírja, ha az
+[aláírás](docs/signing.md) be van állítva,
 és kiadást készít belőlük. Beállított aláírásnál csak a `main` ágon indított gomb működik, a címke nem.
 A tesztek a pull requestben futnak; a kiadás csak akkor ismétli meg őket, ha pontosan ezt a kódot ott még nem tesztelték.
+
+## Közreműködés
+
+Hibát és ötletet [itt](https://github.com/babo105/hortobagy-commander/issues) lehet beküldeni, magyarul is. A módosításokról
+a [CONTRIBUTING.md](CONTRIBUTING.md) szól. Biztonsági hibát [nem nyilvánosan](SECURITY.md) érdemes jelezni.
 
 ## Licenc
 

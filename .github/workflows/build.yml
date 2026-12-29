@@ -1,5 +1,5 @@
-# Builds the packages for Windows and Mac, as a part of a release. After changes to the packaging itself, "Run workflow"
-# on the branch tries it without publishing anything.
+# Builds the packages for Windows, Mac and Linux, as a part of a release. After changes to the packaging itself,
+# "Run workflow" on the branch tries it without publishing anything.
 name: Build
 on:
   workflow_call:
@@ -29,10 +29,6 @@ jobs:
   windows:
     runs-on: windows-latest
     timeout-minutes: 45
-    permissions:
-      contents: read
-      # Signing signs in to Azure with a token from GitHub.
-      id-token: write
     defaults:
       run:
         shell: bash
@@ -40,22 +36,11 @@ jobs:
       # The programs run without the Visual C++ runtime installed.
       RUSTFLAGS: -C target-feature=+crt-static
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - if: inputs.test
         run: cargo test --locked --release
       - run: cargo build --locked --release
-      # Set up in docs/signing.md.
-      - name: Sign
-        if: inputs.sign && vars.ARTIFACT_SIGNING_ACCOUNT != ''
-        shell: pwsh
-        env:
-          SIGNING_ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
-          SIGNING_ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
-          SIGNING_PROFILE: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
-          AZURE_TENANT_ID: ${{ vars.AZURE_SIGNING_TENANT_ID }}
-          AZURE_CLIENT_ID: ${{ vars.AZURE_SIGNING_CLIENT_ID }}
-        run: ./scripts/sign-windows.ps1 -Path target/release/hc.exe, target/release/hc-gui.exe
       - name: Pack
         run: |
           version=$(sed -n 's/.*VERSION: &str = "\(.*\)";/\1/p' crates/core/src/lib.rs)
@@ -65,11 +50,66 @@ jobs:
           cp plugins/*.wasm docs/plugins.md "out/$name/plugins"
           cp target/release/hc.exe target/release/hc-gui.exe LICENSE README.md README.hu.md "out/$name"
           python scripts/third-party.py x86_64-pc-windows-msvc > "out/$name/THIRD-PARTY.txt"
-          cd out
-          7z a "$name.zip" "$name"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: windows
+          name: unsigned-windows
+          path: out
+          if-no-files-found: error
+
+  # Nothing is compiled here: build scripts of the libraries must not get near the token that signs. The environment
+  # lets only main in, and only after an approval (docs/signing.md).
+  windows-sign:
+    needs: windows
+    if: inputs.sign && vars.ARTIFACT_SIGNING_ACCOUNT != ''
+    runs-on: windows-latest
+    timeout-minutes: 15
+    environment: signing
+    permissions:
+      contents: read
+      # Signing signs in to Azure with a token from GitHub.
+      id-token: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          sparse-checkout: scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-windows
+          path: out
+      - name: Sign
+        shell: pwsh
+        env:
+          SIGNING_ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          SIGNING_ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+          SIGNING_PROFILE: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_SIGNING_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ vars.AZURE_SIGNING_CLIENT_ID }}
+        run: |
+          $programs = (Get-ChildItem out -Recurse -Filter *.exe).FullName
+          if ($programs.Count -ne 2) { throw "Expected two programs, found: $programs" }
+          ./scripts/sign-windows.ps1 -Path $programs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-windows
+          path: out
+          if-no-files-found: error
+
+  windows-pack:
+    needs: [windows, windows-sign]
+    # Without signing, that job is skipped, and this one packs the programs as they are. If signing fails, nothing is
+    # packed.
+    if: ${{ !cancelled() && needs.windows.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.windows-sign.result) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.windows-sign.result == 'success' && 'signed-windows' || 'unsigned-windows' }}
+          path: out
+      - run: cd out && for d in *; do zip -r "$d.zip" "$d"; done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-windows
           path: out/*.zip
           if-no-files-found: error
 
@@ -77,7 +117,7 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - if: inputs.test
         run: cargo test --locked --release
@@ -107,8 +147,39 @@ jobs:
           lipo -info "$name/hc" "$name/Hortobagy Commander.app/Contents/MacOS/hc-gui"
           codesign --verify --deep "$name/Hortobagy Commander.app"
           ditto -c -k --keepParent "$name" "$name.zip"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: mac
+          name: package-mac
           path: out/*.zip
+          if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-latest
+    # An old system on purpose: the programs run on this version of glibc (2.35) and all later ones.
+    container: ubuntu:22.04
+    timeout-minutes: 45
+    steps:
+      - run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates curl git libasound2-dev pkg-config python3
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - if: inputs.test
+        run: cargo test --locked --release
+      - run: cargo build --locked --release
+      - name: Pack
+        run: |
+          version=$(sed -n 's/.*VERSION: &str = "\(.*\)";/\1/p' crates/core/src/lib.rs)
+          name="hortobagy-commander-$version-linux-x64"
+          mkdir -p "out/$name/plugins"
+          cp plugins/*.wasm docs/plugins.md "out/$name/plugins"
+          cp target/release/hc target/release/hc-gui LICENSE README.md README.hu.md "out/$name"
+          python3 scripts/third-party.py x86_64-unknown-linux-gnu > "out/$name/THIRD-PARTY.txt"
+          "out/$name/hc" --version
+          tar -C out -czf "out/$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-linux
+          path: out/*.tar.gz
           if-no-files-found: error

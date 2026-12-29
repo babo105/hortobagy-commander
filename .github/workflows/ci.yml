@@ -26,14 +26,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - id: rust
         uses: ./.github/actions/rust
         with:
           cache: lint
       - run: sh scripts/lint.sh
       - if: ${{ !cancelled() && steps.rust.outputs.hit != 'true' }}
-        uses: actions/cache/save@v5
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: |
             ~/.cargo/registry/index
@@ -45,7 +45,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps: &test
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       # Compiled libraries are only for the next push to the same pull request. Releases never use them: what
       # is signed is compiled from the sources.
       - id: rust
@@ -55,7 +55,7 @@ jobs:
       - run: cargo test --locked --no-fail-fast
       # After failed tests, too: that is when the next push comes.
       - if: ${{ !cancelled() && steps.rust.outputs.hit != 'true' }}
-        uses: actions/cache/save@v5
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: |
             ~/.cargo/registry/index

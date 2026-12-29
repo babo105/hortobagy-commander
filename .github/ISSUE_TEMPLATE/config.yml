@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security problem
+    url: https://github.com/babo105/hortobagy-commander/security/advisories/new
+    about: Please report it privately, not as an issue.
+  - name: How to use the program
+    url: https://github.com/babo105/hortobagy-commander/wiki
+    about: The wiki explains the panels, archives, containers, servers and plugins.

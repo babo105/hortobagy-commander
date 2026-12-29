@@ -3,10 +3,15 @@
 [Magyarul](README.hu.md)
 
 A two panel file manager in Rust that looks and works like the DOS classic: blue panels, F-keys, a command line
-below, and nothing in the way. It runs on Windows and macOS, in two forms that show the same screen:
+below, and nothing in the way. It runs on Windows, macOS and Linux, in two forms that show the same screen:
 
 - `hc` runs in a terminal;
 - `hc-gui` runs in its own window, with bitmap fonts and the VGA colours.
+
+| | |
+|---|---|
+| ![Two panels; the right one shows a COBOL source in colours](docs/images/source.png) | ![A photo in the quick view](docs/images/picture.png) |
+| ![Two versions of a file side by side](docs/images/compare.png) | ![Choosing the amber monitor theme](docs/images/colors.png) |
 
 ## What it does
 
@@ -75,13 +80,20 @@ The drive menu (Alt-F1, Alt-F2) opens containers in either panel, like a drive.
 
 ## Install
 
-Take the archive for your system from the Releases page. If Windows SmartScreen asks, choose
-More info, Run anyway; if a Mac refuses to start the program, allow it under System Settings, Privacy & Security.
+Take the archive for your system from the [Releases page](https://github.com/babo105/hortobagy-commander/releases).
+The Windows programs are signed by iLocking Kft. If Windows SmartScreen still asks, choose More info, Run anyway. If a
+Mac refuses to start the program, allow it under System Settings, Privacy & Security.
+
+The Linux package, new after 1.0e, is for 64-bit Intel and AMD computers with glibc 2.35 or newer (Ubuntu 22.04, Debian 12)
+and needs the ALSA library (`libasound2`), and `hc-gui` on X11 also `libxkbcommon-x11-0`.
 
 Keep the `plugins` directory beside the programs: the document viewers are in it. It also has two small examples, for Doom
 WAD archives and dBASE tables.
 
-Settings are in `%APPDATA%\Hortobagy Commander`, on a Mac in `~/Library/Application Support/Hortobagy Commander`.
+Settings are in `%APPDATA%\Hortobagy Commander`, on a Mac in `~/Library/Application Support/Hortobagy Commander`,
+on Linux in `~/.config/hortobagy-commander`.
+
+The [wiki](https://github.com/babo105/hortobagy-commander/wiki) explains how to use it.
 
 ## Build
 
@@ -101,9 +113,15 @@ On Linux the headers of ALSA are needed (`libasound2-dev`).
 | `plugins` | The plugins and their Rust library. `scripts/build-plugins.sh` builds them. |
 
 To release: set the version in `Cargo.toml` (1.0.4) and `VERSION` in `crates/core/src/lib.rs` (1.0e), then start
-the Release workflow on the Actions page (Run workflow) or push the tag `v1.0e`. It builds the Windows and Mac programs,
-signs them if [signing](docs/signing.md) is set up, and publishes them. With signing set up, only the button on `main`
-works. The tests run in the pull request; the release repeats them only if exactly this code was not tested there.
+the Release workflow on the Actions page (Run workflow) or push the tag `v1.0e`. It builds the programs for Windows, Mac and
+Linux, signs those for Windows and Mac if [signing](docs/signing.md) is set up, and publishes them. With signing set
+up, only the button on `main` works. The tests run in the pull request; the release repeats them only if exactly this
+code was not tested there.
+
+## Taking part
+
+Bugs and ideas are welcome as [issues](https://github.com/babo105/hortobagy-commander/issues), changes as pull requests:
+see [CONTRIBUTING.md](CONTRIBUTING.md). Please report security problems [privately](SECURITY.md).
 
 ## Licence
 

@@ -3,7 +3,8 @@
 The Release workflow signs the programs when the repository's settings below exist. Without them it publishes unsigned
 programs; if they exist but signing fails, the release stops. Pull requests are never signed.
 
-Set them under Settings, Secrets and variables, Actions. Anyone who can change workflows on a branch can use the secrets.
+Set them under Settings, Secrets and variables, Actions. The variables are only names and IDs: knowing them does not let
+anyone sign. Anyone who can change workflows on a branch can use the secrets.
 
 ## Windows: Azure Artifact Signing
 
@@ -20,17 +21,32 @@ iLocking Kft. signs `hc.exe` and `hc-gui.exe`, so Windows shows it as the publis
 The application needs the role Artifact Signing Certificate Profile Signer on the signing account or the profile, and
 nothing else. Give this project an application of its own, so that its access can be withdrawn separately.
 
-There is no password: the application trusts the release runs on `main`. Add this under Certificates & secrets,
-Federated credentials, with the scenario Other issuer:
+There is no password: the application trusts the jobs of this repository that run in the GitHub environment `signing`. A
+fork is another repository, so its token has another subject and Azure refuses it. Add this under Certificates &
+secrets, Federated credentials, with the scenario Other issuer:
 
 | Field | Value |
 |---|---|
 | Issuer | `https://token.actions.githubusercontent.com` |
-| Subject | `repo:babo105@22003328/hortobagy-commander@1514858818:ref:refs/heads/main` |
+| Subject | `repo:babo105@22003328/hortobagy-commander@1514858818:environment:signing` |
 | Audience | `api://AzureADTokenExchange` |
 
 The numbers are the IDs of the owner and the repository. The subject must match exactly; the signing step prints the one
-it uses. A run for a tag has another subject, so signed releases start with Run workflow on `main`.
+it uses. No other credential should remain there.
+
+**The environment is what keeps others out.** Its subject does not name the branch, so set this under Settings,
+Environments, `signing`:
+
+- Deployment branches and tags: Selected branches and tags, with `main` as the only one. Therefore signed releases start
+  with Run workflow on `main`, not with a tag.
+- Required reviewers: the maintainer. Every release then waits for an approval before it signs. Leave Prevent self-review
+  off if the same person starts releases.
+- Allow administrators to bypass configured protection rules: off.
+
+On GitHub's free plan these rules exist for public repositories only.
+
+The programs are signed in a job that compiles nothing (`windows-sign` in `build.yml`), so code that runs during
+compilation, such as the build script of a library, never sees a token.
 
 `scripts/sign-windows.ps1` signs, adds a timestamp and checks the result. To check a downloaded program:
 
@@ -41,6 +57,9 @@ SmartScreen can still warn about a new file until it has been downloaded often e
 ## Mac: Developer ID and notarization
 
 This needs a membership in the Apple Developer Program (99 USD a year). The programs carry the member's name.
+
+The Mac programs are still signed in the job that compiles them. Before the settings below are made, move signing to a job
+of its own in the environment `signing`, like that of Windows, and keep the secrets in that environment.
 
 | Name | Kind | Value |
 |---|---|---|

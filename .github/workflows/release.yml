@@ -1,4 +1,4 @@
-# Publishes the version in crates/core/src/lib.rs with the Windows and Mac programs.
+# Publishes the version in crates/core/src/lib.rs with the Windows, Mac and Linux programs.
 # Start it with "Run workflow" on the Actions page, or push a tag such as v1.0a.
 name: Release
 on:
@@ -20,8 +20,8 @@ jobs:
       actions: read
       pull-requests: read
     steps:
-      - uses: actions/checkout@v5
-      # Azure accepts the sign-in from main only (docs/signing.md): stop before the builds, not after them.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      # The environment that signs lets only main in (docs/signing.md): stop before the builds, not after them.
       - name: Signed releases start from main
         if: vars.ARTIFACT_SIGNING_ACCOUNT != '' && github.ref != 'refs/heads/main'
         run: |
@@ -69,14 +69,15 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: package-*
           merge-multiple: true
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.check.outputs.version }}
         run: |
-          sha256sum *.zip | tee SHA256SUMS.txt
-          gh release create "v$VERSION" *.zip SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+          sha256sum *.zip *.tar.gz | tee SHA256SUMS.txt
+          gh release create "v$VERSION" *.zip *.tar.gz SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "Hortobágy Commander $VERSION" --generate-notes
