@@ -1,0 +1,16 @@
+name: Idea
+description: Something the program should be able to do
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What would you like to do?
+      description: Magyarul is írhatsz. The task matters more than the solution. If the DOS original did it, say how.
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: How would it work?
+      description: Keys, menus, what the screen shows. Leave it empty if you have no plan.

@@ -1,0 +1,30 @@
+# New versions of the libraries, once a month. Security updates do not wait for this: they come at once, for the
+# plugins, too, if they are turned on in the settings of the repository.
+#
+# The plugins are not listed, because their .wasm files are in the repository: a new library does nothing until
+# scripts/build-plugins.sh has run (CONTRIBUTING.md).
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      # One pull request for all small updates; a new major version gets its own.
+      libraries:
+        update-types: [minor, patch]
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: github-actions
+    directories:
+      - /
+      - /.github/actions/rust
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+    cooldown:
+      default-days: 7

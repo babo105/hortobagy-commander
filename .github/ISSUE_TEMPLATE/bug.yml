@@ -1,0 +1,52 @@
+name: Something does not work
+description: A wrong result, a crash, a broken picture or an odd key
+title: ""
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Magyarul is írhatsz. You can write in English or Hungarian.
+        Could somebody misuse the mistake to read or damage another person's files? Then please [report it privately](https://github.com/babo105/hortobagy-commander/security/advisories/new).
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: A screenshot helps a lot. Check that it shows nothing private.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we see it, too?
+      placeholder: |
+        1. Alt-F7, search for ...
+        2. F5 on the result
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: "`hc --version`, or the name of the archive you downloaded"
+      placeholder: 1.0e
+    validations:
+      required: true
+  - type: dropdown
+    id: program
+    attributes:
+      label: Which program?
+      options:
+        - hc (in a terminal)
+        - hc-gui (in its own window)
+        - Both
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System, and the terminal if you use hc
+      placeholder: Windows 11, Windows Terminal 1.22
+    validations:
+      required: true
