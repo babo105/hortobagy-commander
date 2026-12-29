@@ -10,7 +10,8 @@ below, and nothing in the way. It runs on Windows and macOS, in two forms that s
 
 ## What it does
 
-- Copy, move, rename, delete, select, compare; tree and info panels.
+- Copy, move, rename, delete, select, compare; tree and info panels. The info panel shows and edits a note about the
+  directory, the `dirinfo` file.
 - Copying goes on in the background while you work: a queue, pause and go on (Ctrl-F10).
 - Quick view (Ctrl-Q) of texts, pictures, sounds, archives and directories, also inside archives and on servers.
 - Source files in the colours of the old Borland editors, in quick view and in the viewer: 40 languages from Turbo Pascal
@@ -28,6 +29,8 @@ below, and nothing in the way. It runs on Windows and macOS, in two forms that s
 - Pictures are sharp in the terminal as well: with Sixel (Windows Terminal 1.22, iTerm2, WezTerm, foot, xterm) or the
   Kitty protocol, and in the classic Windows console window. Elsewhere they are made of characters. If a terminal gets
   it wrong, set `HC_PICTURES` to `blocks`, `sixel` or `kitty`.
+- F3 and the quick view show documents page by page: PDF, Excel (xlsx, xls) and Word (docx). F4 shows their text, also
+  that of old Word files (doc, rtf). This is a viewer: charts are missing, and Word pages have a simple layout.
 - Color themes, from the classic blue to an amber monitor, and your own 16 colors.
 - Commands run in a pseudo terminal; their output stays behind the panels (Ctrl-O).
 - Archives open like directories (zip, 7z, tar, tar.gz; gz to read): copy in and out, view, edit, rename, delete.
@@ -75,8 +78,8 @@ The drive menu (Alt-F1, Alt-F2) opens containers in either panel, like a drive.
 Take the archive for your system from the Releases page. If Windows SmartScreen asks, choose
 More info, Run anyway; if a Mac refuses to start the program, allow it under System Settings, Privacy & Security.
 
-The `plugins` directory holds two examples: Doom WAD archives and dBASE tables. To use them, copy the `.wasm` files to
-the directory that Commands, Plugins shows.
+Keep the `plugins` directory beside the programs: the document viewers are in it. It also has two small examples, for Doom
+WAD archives and dBASE tables.
 
 Settings are in `%APPDATA%\Hortobagy Commander`, on a Mac in `~/Library/Application Support/Hortobagy Commander`.
 
@@ -95,10 +98,10 @@ On Linux the headers of ALSA are needed (`libasound2-dev`).
 | `crates/vault` | The encrypted container, without any user interface. |
 | `crates/tui` | Shows that screen in a terminal (crossterm). |
 | `crates/gui` | Shows it in a window (winit, softbuffer). |
-| `plugins` | Example plugins with their Rust library. `scripts/build-plugins.sh` builds them. |
+| `plugins` | The plugins and their Rust library. `scripts/build-plugins.sh` builds them. |
 
-To release: set the version in `Cargo.toml` (1.0.3) and `VERSION` in `crates/core/src/lib.rs` (1.0d), then start
-the Release workflow on the Actions page (Run workflow) or push the tag `v1.0d`. It builds the Windows and Mac programs,
+To release: set the version in `Cargo.toml` (1.0.4) and `VERSION` in `crates/core/src/lib.rs` (1.0e), then start
+the Release workflow on the Actions page (Run workflow) or push the tag `v1.0e`. It builds the Windows and Mac programs,
 signs them if [signing](docs/signing.md) is set up, and publishes them. With signing set up, only the button on `main`
 works. The tests run in the pull request; the release repeats them only if exactly this code was not tested there.
 

@@ -29,6 +29,9 @@ fn open() -> &'static Open {
     static OPEN: Once = Once(OnceCell::new());
     OPEN.0.get_or_init(|| {
         let b = kit::whole();
+        if b.starts_with(cfb::MAGIC) && Cfb::new(b.clone()).is_some_and(|c| c.get("EncryptedPackage").is_some()) {
+            fail("The document is protected with a password");
+        }
         if !b.starts_with(b"PK") {
             fail("This is an old document under a new name. F4 shows its text");
         }

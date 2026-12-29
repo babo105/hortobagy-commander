@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the example plugins. The results are kept in the repository: plugins/*.wasm.
+# Builds the plugins. The results are kept in the repository: plugins/*.wasm.
 # Needs: rustup target add wasm32-unknown-unknown
 set -e
 cd "$(dirname "$0")/../plugins"
@@ -8,4 +8,5 @@ RUSTFLAGS="--remap-path-prefix=$PWD=. --remap-path-prefix=${CARGO_HOME:-$HOME/.c
   cargo build --release --locked --target wasm32-unknown-unknown
 for p in wad dbf word excel pdf; do
   cp "target/wasm32-unknown-unknown/release/$p.wasm" .
+  chmod 644 "$p.wasm"
 done

@@ -2,12 +2,12 @@
 
 Quick view (Ctrl-Q) and the viewer (F3) colour source files. Each language is a small text file. The built-in ones are
 in [`crates/core/languages`](../crates/core/languages). To add a language or change one, put a file with the extension
-`.lang` into the `languages` directory next to `hc.ini` and start the program again:
+`.lang` into a `languages` directory beside the program, or next to `hc.ini`, and start the program again. The latter is:
 
 - Windows: `%APPDATA%\Hortobagy Commander\languages`
 - macOS: `~/Library/Application Support/Hortobagy Commander/languages`
 
-Your files win over the built-in ones for the same file names. A file with a mistake is left out.
+Your files win over the built-in ones for the same file names, and those beside the program win over all. A file with a mistake is left out.
 
 ```
 # My Pascal knows two more words.

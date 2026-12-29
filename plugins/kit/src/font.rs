@@ -34,9 +34,9 @@ impl Family {
 
     pub fn css(self) -> &'static str {
         match self {
-            Family::Sans => "Arial, Liberation Sans, Arimo, Helvetica, DejaVu Sans, sans-serif",
-            Family::Serif => "Times New Roman, Liberation Serif, Tinos, Times, DejaVu Serif, serif",
-            Family::Mono => "Courier New, Liberation Mono, Cousine, Courier, DejaVu Sans Mono, monospace",
+            Family::Sans => "Arial, Liberation Sans, Arimo, Helvetica, DejaVu Sans, Noto Sans, Tahoma, sans-serif",
+            Family::Serif => "Times New Roman, Liberation Serif, Tinos, Times, DejaVu Serif, Noto Serif, Tahoma, serif",
+            Family::Mono => "Courier New, Liberation Mono, Cousine, Courier, DejaVu Sans Mono, Noto Sans Mono, Tahoma, monospace",
         }
     }
 }

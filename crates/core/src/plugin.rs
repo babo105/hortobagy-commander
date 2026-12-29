@@ -480,4 +480,35 @@ pub mod tests {
         std::fs::write(&f, &wad[..40]).unwrap();
         assert!(p.list(&mut p.open(&f, Arc::default()).unwrap()).err().unwrap().to_string().contains("damaged"));
     }
+
+    #[test]
+    fn documents() {
+        let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/samples");
+        let run = |kind: &str, call: &str, index: Option<u32>| {
+            let name = format!("a.{kind}");
+            let p = if call == "hc_view" { viewer(&name) } else { pager(&name) }.unwrap();
+            let mut s = p.open(&samples.join(&name), Arc::default()).unwrap();
+            let mut t = String::new();
+            s.call(call, index).unwrap().read_to_string(&mut t).unwrap();
+            t
+        };
+        for kind in ["pdf", "docx", "doc", "rtf"] {
+            let t = run(kind, "hc_view", None);
+            for w in ["Árvíztűrő tükörfúrógép", "félkövér", "őű ŐŰ", "alma", "Kovács Őrs", "12 345,67", "Vége."] {
+                assert!(t.contains(w), "{w} in {kind}: {t}");
+            }
+        }
+        for kind in ["xls", "xlsx"] {
+            let t = run(kind, "hc_view", None);
+            for w in ["── Másik lap ──", "2026.10.28", "78,249,156.73", "11.8%"] {
+                assert!(t.contains(w), "{w} in {kind}: {t}");
+            }
+            assert!(run(kind, "hc_pages", None).starts_with("Számlák\nMásik lap  A1:B2\n"));
+        }
+        for kind in ["pdf", "docx", "xls", "xlsx"] {
+            crate::picture::page(run(kind, "hc_page", Some(0)).as_bytes()).unwrap();
+        }
+        // A plugin without pages of old documents.
+        assert!(pager("a.doc").is_none());
+    }
 }

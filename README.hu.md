@@ -28,7 +28,7 @@ Macen a `scripts/build-mac.sh` univerzális (Intel és Apple Silicon) programoka
 | `crates/vault` | A titkosított tároló, kezelőfelület nélkül. |
 | `crates/tui` | A képernyő kirajzolása terminálra (crossterm). |
 | `crates/gui` | A képernyő kirajzolása ablakba (winit, softbuffer). |
-| `plugins` | Példa bővítmények és a hozzájuk való Rust könyvtár; a `scripts/build-plugins.sh` fordítja őket. |
+| `plugins` | A bővítmények és a hozzájuk való Rust könyvtár; a `scripts/build-plugins.sh` fordítja őket. |
 
 A parancsok pszeudoterminálban futnak (Windowson ConPTY), a kimenetük a panelek mögötti képernyőn marad: Ctrl-O.
 
@@ -92,8 +92,13 @@ F1 mutatja az összes billentyűt. Amit érdemes tudni:
 - Files menü: attribútumok és idő. Commands menü: darabolás, egyesítés, ellenőrzőösszegek készítése és ellenőrzése
   (SHA-256, SHA-512, SHA-1, MD5, CRC32, BLAKE3).
 - [Bővítmények](docs/plugins.md) (WebAssembly): újabb archívumokat nyitnak meg és újabb fájlokat mutatnak. Elzárva futnak,
-  csak annak az egy fájlnak a bájtjait látják, amelyikre meghívták őket. A letölthető csomag `plugins` könyvtárában két példa van
-  (Doom WAD, dBASE); a `.wasm` fájlokat abba a könyvtárba kell másolni, amelyet a Commands, Plugins mutat.
+  csak annak az egy fájlnak a bájtjait látják, amelyikre meghívták őket. A program melletti `plugins` könyvtárból töltődnek
+  be, utána a felhasználói beállítások melletti `plugins` könyvtárból; a Commands, Plugins mindkettőt mutatja.
+- Dokumentumok: F3 és a gyorsnézet oldalanként mutatja a PDF, xlsx, xls és docx fájlokat. PgDn/PgUp lapoz, F7 és F8 az előző
+  és a következő oldal vagy munkalap, F6 adott oldalra ugrik, F2 egész oldal vagy teljes szélesség. F4 csak a szöveget mutatja,
+  abban F7 keres. A régi doc és az rtf szövegként látszik. A docx tördelése egyszerűsített, a diagramok hiányoznak.
+- Az infó panel (Ctrl-L) alsó fele a könyvtár `dirinfo` fájlját mutatja. Tab, majd F4, vagy kattintás a gombra: megírja vagy
+  módosítja.
 - Az Alt, a Ctrl és a Shift nyomva tartására az alsó sor az F1-F10 akkori jelentését mutatja
   (Linuxon csak az ablakos változatban).
 - F8 a Lomtárba töröl, Shift-F8 véglegesen. Az Options menüben felcserélhető.
@@ -109,8 +114,8 @@ A `crates/gui/assets` bitképei a Terminus Font 4.x félkövér változatából 
 
 ## Kiadás
 
-A verziószám két helyen van: a `Cargo.toml` fájlban (1.0.3) és a `crates/core/src/lib.rs` `VERSION` sorában (1.0d).
-Kiadni az Actions oldalon a Release munkafolyamat Run workflow gombjával lehet, vagy a `v1.0d` címke feltöltésével.
+A verziószám két helyen van: a `Cargo.toml` fájlban (1.0.4) és a `crates/core/src/lib.rs` `VERSION` sorában (1.0e).
+Kiadni az Actions oldalon a Release munkafolyamat Run workflow gombjával lehet, vagy a `v1.0e` címke feltöltésével.
 A GitHub ekkor lefordítja a Windows és a Mac változatot, aláírja őket, ha az [aláírás](docs/signing.md) be van állítva,
 és kiadást készít belőlük. Beállított aláírásnál csak a `main` ágon indított gomb működik, a címke nem.
 A tesztek a pull requestben futnak; a kiadás csak akkor ismétli meg őket, ha pontosan ezt a kódot ott még nem tesztelték.

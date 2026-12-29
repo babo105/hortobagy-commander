@@ -10,7 +10,8 @@ done
 bundle="dist/mac/Hortobagy Commander.app"
 app="$bundle/Contents"
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
-mkdir -p "$app/MacOS"
+mkdir -p "$app/MacOS" "$app/Resources/plugins"
+cp plugins/*.wasm "$app/Resources/plugins"
 for b in hc hc-gui; do
     lipo -create -output "dist/mac/$b" "target/aarch64-apple-darwin/release/$b" "target/x86_64-apple-darwin/release/$b"
 done

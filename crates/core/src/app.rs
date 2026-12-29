@@ -114,6 +114,9 @@ pub enum Cmd {
     Colors,
 }
 
+/// The file with a text about its directory, as in the original.
+const DIRINFO: &str = "dirinfo";
+
 /// What an open dialog was asking about.
 enum Act {
     None,
@@ -307,6 +310,8 @@ pub struct App {
     quick: Option<String>,
     trees: [Option<Tree>; 2],
     peek: Option<Peek>,
+    /// The place of the button in the info panel.
+    info_button: Rect,
     music: Option<Music>,
     jobs: Jobs,
     /// Results of background jobs, shown when no window is open.
@@ -382,6 +387,7 @@ impl App {
             quick: None,
             trees: [None, None],
             peek: None,
+            info_button: Rect::default(),
             music: None,
             jobs: Jobs::default(),
             reports: vec![],
@@ -1003,7 +1009,7 @@ impl App {
             }
             (false, K::Tab) => {
                 let o = 1 - self.active;
-                if !self.hidden_both && self.panels[o].visible && self.panels[o].mode != Mode::Info {
+                if !self.hidden_both && self.panels[o].visible {
                     self.active = o;
                 }
             }
@@ -2050,6 +2056,7 @@ impl App {
                     self.view(&p);
                 }
             }
+            Cmd::Edit | Cmd::EditNew if self.panels[self.active].mode == Mode::Info => self.edit_dirinfo(1 - self.active),
             Cmd::Edit => {
                 if let Some(p) = self.file_under_cursor() {
                     self.edit(&p);
@@ -2422,6 +2429,18 @@ impl App {
         }
     }
 
+    /// Opens the text that the info panel shows of the directory in the panel `i`, and creates it if there is none.
+    fn edit_dirinfo(&mut self, i: usize) {
+        let old = std::mem::replace(&mut self.active, i);
+        if self.cur().arc.is_some() || self.on_server() {
+            self.open_inside(DIRINFO, true);
+        } else {
+            let p = self.cwd().join(DIRINFO);
+            self.edit(&p);
+        }
+        self.active = old;
+    }
+
     fn edit_config(&mut self, names: [&str; 2], template: &str) {
         let d = platform::config_dir();
         let p = d.join(names[0]);
@@ -2537,7 +2556,13 @@ impl App {
             match p {
                 Ok(p) => {
                     lines.push(format!("{} ({file})", p.name));
-                    for (what, masks) in [("opens", &p.archives), ("shows the text of", &p.views), ("shows the pages of", &p.pages)] {
+                    let none = String::new();
+                    let what = if p.pages == p.views {
+                        [("opens", &p.archives), ("shows", &p.views), ("", &none)]
+                    } else {
+                        [("opens", &p.archives), ("shows the pages of", &p.pages), ("shows the text of", &p.views)]
+                    };
+                    for (what, masks) in what {
                         if !masks.is_empty() {
                             lines.push(format!("    {what} {masks}"));
                         }
@@ -3434,6 +3459,12 @@ impl App {
             return;
         }
         if self.panels[i].mode == Mode::Info {
+            if m == Mouse::Left {
+                self.active = i;
+                if self.info_button.has(x, y) {
+                    self.edit_dirinfo(1 - i);
+                }
+            }
             return;
         }
         match m {
@@ -3659,7 +3690,7 @@ impl App {
     }
 
     fn draw_info(&mut self, b: &mut Buf, a: Rect, src: usize) {
-        panel_box(b, a, "Info", false);
+        panel_box(b, a, "Info", self.active != src);
         let p = &self.panels[src];
         let inner = a.w - 2;
         let mut y = a.y + 1;
@@ -3699,20 +3730,31 @@ impl App {
             put(b, &[("Volume label: ", 0x1B), (&l, 0x1E)]);
         }
         // The text of the "dirinfo" file belongs to the directory, as in the original.
-        let info = std::fs::read(p.location().join("dirinfo")).ok().filter(|d| d.len() < 65536);
+        let there = p.all.iter().any(|e| !e.dir && e.name.eq_ignore_ascii_case(DIRINFO));
+        let mut info = None;
+        if p.arc.is_none() && !(far.is_some() && self.safe_of(src).is_none()) {
+            let mut d = vec![];
+            let r = vfs::source(&p.location().join(DIRINFO)).and_then(|(f, _)| std::io::Read::read_to_end(&mut std::io::Read::take(f, 65536), &mut d));
+            info = r.ok().map(|_| crate::text::text(&d));
+        }
         for x in a.x + 1..a.x + a.w - 1 {
             b.put(x, y, '─', 0x1B);
         }
         y += 1;
-        match info {
-            Some(d) => {
-                for l in String::from_utf8_lossy(&d).lines().take((bottom - y).max(0) as usize) {
-                    b.text(a.x + 2, y, inner - 2, l, 0x1B);
-                    y += 1;
-                }
-            }
-            None => drop(b.text(a.x + 2, y, inner - 2, "No 'dirinfo' file in this directory", 0x1B)),
+        let label = if there || info.is_some() { " Edit dirinfo " } else { " Create dirinfo " };
+        let text = match info {
+            Some(d) => d,
+            None if there => "There is a 'dirinfo' file in this directory".into(),
+            None => "No 'dirinfo' file in this directory".into(),
+        };
+        for l in text.lines().take((bottom - 1 - y).max(0) as usize) {
+            b.text(a.x + 2, y, inner - 2, l, 0x1B);
+            y += 1;
         }
+        self.info_button = Rect::new(a.x + 2, bottom - 1, width(label).min(inner - 2), 1);
+        b.text(a.x + 2, bottom - 1, inner - 2, label, 0x30);
+        let key = if self.active == src { "Tab, F4" } else { "F4" };
+        b.text(a.x + 4 + width(label), bottom - 1, inner - 4 - width(label), key, 0x1B);
     }
 
     fn draw_peek(&mut self, b: &mut Buf, a: Rect, i: usize) {
