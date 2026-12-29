@@ -30,7 +30,7 @@ body:
     attributes:
       label: Version
       description: "`hc --version`, or the name of the archive you downloaded"
-      placeholder: 1.0e
+      placeholder: 1.0f
     validations:
       required: true
   - type: dropdown
