@@ -920,7 +920,8 @@ fn plugins_open_and_show() {
         t.k(K::Esc);
     }
     t.a.exec(Cmd::Plugins);
-    assert!(t.screen().contains("Toy (toy.wasm)") && t.screen().contains("does not answer"), "{}", t.screen());
+    assert!(t.screen().contains("does not answer"), "{}", t.screen());
+    assert!(t.k(K::End).screen().contains("Toy (toy.wasm)"), "{}", t.screen());
 }
 
 /// A PNG of one red pixel.
@@ -1465,4 +1466,87 @@ fn containers_among_the_drives() {
     t.k(K::End).k(K::Up).k(K::Enter).typed("nothing").k(K::Enter);
     // The message is broken where the path ends, so only its title is sure.
     assert!(t.screen().contains(" Error ") && !t.a.on_server(), "{}", t.screen());
+}
+
+fn sample(kind: &str) -> Vec<u8> {
+    fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/samples/a").with_extension(kind)).unwrap()
+}
+
+#[test]
+fn documents_as_pages() {
+    let mut t = start();
+    for k in ["pdf", "docx", "xls"] {
+        fs::write(t.d.path().join("l/level").with_extension(k), sample(k)).unwrap();
+    }
+    t.a.reload_all();
+    t.goto("level.xls").k(K::F(3));
+    let s = t.screen();
+    assert!(s.contains("Számlák  Page 1/3") && s.contains("7Prev   8Next"), "{s}");
+    assert_eq!(t.a.draw(80, 25).pics.len(), 1);
+    assert!(t.k(K::F(8)).screen().contains("Page 2/3"));
+    assert!(t.k(K::End).screen().contains("Page 3/3"));
+    // Going down past the end of a page turns it.
+    t.k(K::Home).screen();
+    for _ in 0..9 {
+        t.k(K::PgDn).screen();
+    }
+    assert!(t.screen().contains("Page 3/3"));
+    t.k(K::F(6)).typed("2").k(K::Enter);
+    assert!(t.screen().contains("Page 2/3"));
+    // The text, and back.
+    let s = t.k(K::F(4)).screen();
+    assert!(s.contains("Főkönyvi kivonat"), "{s}");
+    let s = t.k(K::Esc).screen();
+    assert!(s.contains("Page 2/3"), "{s}");
+    t.k(K::Esc);
+    for n in ["level.pdf", "level.docx"] {
+        assert!(t.goto(n).k(K::F(3)).screen().contains("Page 1/1"));
+        t.k(K::Esc);
+    }
+    // The quick view shows the page; a damaged file only gives a message.
+    fs::write(t.d.path().join("l/rossz.pdf"), "abc").unwrap();
+    t.a.reload_all();
+    t.goto("level.pdf").key(Key::ctrl(K::Char('q')));
+    let look = |t: &mut T| {
+        t.screen();
+        t.settle();
+        t.a.draw(80, 25)
+    };
+    assert_eq!(look(&mut t).pics.len(), 1);
+    t.goto("rossz.pdf");
+    assert!(look(&mut t).dump().contains("This is not a PDF"));
+}
+
+/// Nothing of a document in a container gets on the disk.
+#[test]
+fn documents_in_a_container() {
+    let (mut t, _) = in_safe("iratok");
+    fs::write(t.d.path().join("r/a.docx"), sample("docx")).unwrap();
+    t.k(K::Tab).key(Key::ctrl(K::Char('r'))).goto("a.docx").k(K::F(5)).k(K::Enter).k(K::Tab);
+    let s = t.goto("a.docx").k(K::F(3)).screen();
+    assert!(s.contains("Page 1/1"), "{s}");
+    let s = t.k(K::F(4)).screen();
+    assert!(s.contains("Árvíztűrő tükörfúrógép"), "{s}");
+    assert!(t.a.modals.iter().all(|m| !matches!(m, Modal::View(v) if v.temp.is_some())));
+}
+
+#[test]
+fn dirinfo_from_the_info_panel() {
+    let mut t = start();
+    t.key(Key::ctrl(K::Char('l')));
+    let s = t.screen();
+    assert!(s.contains("No 'dirinfo' file") && s.contains("Create dirinfo") && s.contains("Tab, F4"), "{s}");
+    t.k(K::Tab).k(K::F(4)).typed("Ez a munka").k(K::F(2)).k(K::Esc);
+    assert!(t.a.modals.is_empty());
+    assert_eq!(fs::read_to_string(t.d.path().join("l/dirinfo")).unwrap().trim(), "Ez a munka");
+    let s = t.screen();
+    assert!(s.contains("Ez a munka") && s.contains("Edit dirinfo"), "{s}");
+    // With the mouse, too, and an old file in the letters of Windows.
+    fs::write(t.d.path().join("l/dirinfo"), b"\xE1rv\xEDz").unwrap();
+    assert!(t.screen().contains("árvíz"));
+    let r = t.a.info_button;
+    t.a.event(Event::Mouse(Mouse::Left, r.x, r.y));
+    assert!(matches!(t.a.modals.last(), Some(Modal::Edit(_))));
+    t.k(K::Esc).k(K::Tab);
+    assert_eq!(t.a.active, 0);
 }

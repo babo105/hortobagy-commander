@@ -1,0 +1,13 @@
+[package]
+name = "excel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hc-plugin = { path = "../sdk" }
+kit = { path = "../kit" }

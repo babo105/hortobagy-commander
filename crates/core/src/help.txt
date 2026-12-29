@@ -13,8 +13,10 @@ PANELS
   Ctrl-O           both panels on and off: shows the output
   Ctrl-P           other panel on and off
   Ctrl-U           swap panels
-  Ctrl-L           info panel
-  Ctrl-Q           quick view panel, also for pictures and archives
+  Ctrl-L           info panel. Its lower half shows the text of the file
+                   dirinfo of the directory. Tab, F4 or a click on the
+                   button writes or changes it.
+  Ctrl-Q           quick view panel, also for pictures, documents
   Ctrl-R           read the directory again
   Ctrl-B           key bar on and off
   Ctrl-T           encrypted containers
@@ -100,15 +102,16 @@ ENCRYPTED CONTAINERS (hcv)
   down. From outside not even the number of the files can be seen.
   Write down the recovery key: without it and the password the files are
   lost. A deleted file cannot be brought back, not even with the password.
-  Viewing and editing put nothing on the disk, so plugins and programs of
-  your own do not get these files. Moving a file in cannot wipe its old
+  Viewing and editing put nothing on the disk, so programs of your own
+  do not get these files. Moving a file in cannot wipe its old
   place on the disk. The container closes when no panel shows it, and
   after 15 minutes without a key.
   Others can be let in with their public key (My own public key).
 
 PLUGINS
-  They open more archives and show more files. Commands menu, Plugins:
-  the list, and the directory where the .wasm files belong.
+  They open more archives and show more files, like the documents above.
+  Commands menu, Plugins: the list, and the directories where the .wasm
+  files belong: beside the program, and among your settings.
 
 SORTING
   Ctrl-F3 name   Ctrl-F4 extension   Ctrl-F5 time
@@ -136,6 +139,14 @@ PICTURES (F3: svg, ico, png, jpg, gif, bmp, webp)
   F2 real size    F4 as text    F5 turn    F6 other size of an icon
   F9 background   Enter hides the lines
   In a terminal HC_PICTURES=blocks, sixel or kitty overrides the choice.
+
+DOCUMENTS (F3: pdf, xlsx, xls, docx; doc and rtf as text)
+  PgDn PgUp Space  on in the page, then the next / previous page
+  F7 F8 previous / next page or sheet    F6 go to a page    Home End
+  F2 whole page or whole width   + - zoom   * fit   arrows   F5 turn
+  F4 the text alone, where F7 searches; Esc goes back to the pages
+  A terminal without real pixels shows the text. Ctrl-PgDn enters docx
+  and xlsx as archives.
 
 MUSIC (F3: mp3, flac, ogg, wav, m4a, aac, aiff)
   Space pause    Left Right 5 seconds    PgDn PgUp next / previous

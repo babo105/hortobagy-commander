@@ -34,6 +34,18 @@ fn table(e: Enc) -> &'static [char; 128] {
     }
 }
 
+/// A whole small file as text.
+pub fn text(b: &[u8]) -> String {
+    let enc = Enc::detect(b, true);
+    let (mut at, mut out) = (0, String::new());
+    while at < b.len() {
+        let (c, n) = enc.decode(&b[at..]);
+        out.push(c);
+        at += n;
+    }
+    out.trim_start_matches('\u{feff}').into()
+}
+
 impl Enc {
     pub const ALL: [Enc; 6] = [Enc::Utf8, Enc::Cp1250, Enc::Cp852, Enc::Cp437, Enc::Utf16Le, Enc::Utf16Be];
 

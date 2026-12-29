@@ -45,6 +45,47 @@ pub fn config_dir() -> PathBuf {
     }
 }
 
+/// Where files that extend the program are looked for, the most important place first: beside the program, and
+/// among the settings of the user.
+pub fn data_dirs(name: &str) -> Vec<PathBuf> {
+    let mut all = vec![];
+    if let Ok(exe) = std::env::current_exe() {
+        // The program may have been started through a link.
+        let exe = exe.canonicalize().unwrap_or(exe);
+        let beside = exe.parent().unwrap_or(Path::new("")).to_path_buf();
+        if cfg!(target_os = "macos") && beside.ends_with("Contents/MacOS") {
+            // Beside the application, and in it: the system may start it from another place than where it seems to be.
+            all.extend(beside.ancestors().nth(3).map(|d| d.join(name)));
+            all.push(beside.with_file_name("Resources").join(name));
+        } else {
+            all.push(plain(beside).join(name));
+        }
+    }
+    all.push(config_dir().join(name));
+    all
+}
+
+/// Windows gives real paths as `\\?\C:\...`, which nobody wants to read.
+fn plain(p: PathBuf) -> PathBuf {
+    match p.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(s) if cfg!(windows) && s.as_bytes().get(1) == Some(&b':') => s.into(),
+        _ => p,
+    }
+}
+
+/// The files with this extension, by directory and name. A name that was already in an earlier directory is left out.
+pub fn files_in(dirs: &[PathBuf], ext: &str) -> Vec<PathBuf> {
+    let mut all: Vec<PathBuf> = vec![];
+    for d in dirs {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).collect();
+        files.retain(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) && p.is_file());
+        files.sort();
+        files.retain(|p| !all.iter().any(|q| q.file_name() == p.file_name()));
+        all.extend(files);
+    }
+    all
+}
+
 /// Root of the drive that holds `p`.
 pub fn root(p: &Path) -> PathBuf {
     p.ancestors().last().filter(|r| !r.as_os_str().is_empty()).map(PathBuf::from).unwrap_or_else(|| "/".into())

@@ -1,0 +1,18 @@
+[package]
+name = "hayro-svg"
+version = "0.10.0"
+authors = ["Laurenz Stampfl <laurenz.stampfl@gmail.com>"]
+description = "Converting PDF pages into SVG files; see CHANGES.md for what is different here"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/LaurenzV/hayro"
+edition = "2024"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+hayro-interpret = "0.10"
+image = { version = "0.25", default-features = false, features = ["png"] }
+kurbo = "0.13"
+rustc-hash = "2"
+siphasher = "1"
+xmlwriter = "0.1"

@@ -1,0 +1,10 @@
+[package]
+name = "kit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+hc-plugin = { path = "../sdk" }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }

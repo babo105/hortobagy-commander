@@ -1,12 +1,24 @@
 # Plugins
 
-A plugin is one WebAssembly file. It can do two things:
+A plugin is one WebAssembly file. It can do three things:
 
 - open files as **archives**: Enter shows their contents in the panel, and F3 and F5 take files out (read only);
-- **show** files: F3 displays the text that the plugin makes of them. Alt-F3 shows the file as it is.
+- **show** files: F3 displays the text that the plugin makes of them. Alt-F3 shows the file as it is;
+- show the **pages** of documents: F3 and the quick view display the drawings that the plugin makes of them.
 
-To install one, copy its `.wasm` file to the `plugins` directory next to `hc.ini`; there is no need to restart. The menu
-item Commands, Plugins shows this directory, the plugins in it, and what is wrong with those that cannot be used.
+The plugins that come with the program are in the `plugins` directory beside it and work at once. To add one, copy its
+`.wasm` file there, or to the `plugins` directory next to `hc.ini`; there is no need to restart. If both have a file of the
+same name, the one beside the program counts. On a Mac the plugins are inside the application, too. The menu item Commands,
+Plugins shows these directories, the plugins, and what is wrong with those that cannot be used.
+
+| Plugin | |
+|---|---|
+| `pdf.wasm` | PDF: the pages as they are, and their text. The work is done by [hayro](https://github.com/LaurenzV/hayro). A document with a password is not opened. |
+| `excel.wasm` | xlsx, xls: the sheets as tables, with number formats, colours and merged cells, and as text. No charts and pictures. Large sheets are cut into pages of 200 rows. |
+| `word.wasm` | docx: pages with styles, lists, tables and pictures, in a simple layout, so pages do not end where they do in Word. docx, doc (since Word 6) and rtf as text. |
+| `wad.wasm` | Opens the WAD files of Doom as archives. |
+| `dbf.wasm` | Shows dBASE tables. |
+
 Zip, 7z, tar and gz files always stay with the program. `hc.ext` rules come before archive plugins.
 
 ## What a plugin can reach
@@ -33,10 +45,12 @@ that the plugin exports.
 |---|---|
 | `memory` | |
 | `hc_abi() -> i32` | Gives 1. |
-| `hc_info()` | Writes lines of `key=value`: `name`, and masks separated by `;` in `archives`, `views` or both. There is no file yet: its size is 0. |
+| `hc_info()` | Writes lines of `key=value`: `name`, and masks separated by `;` in one or more of `archives`, `views` and `pages`. There is no file yet: its size is 0. |
 | `hc_list()` | For `archives`. Writes a line for every file: `size time kind name`. |
 | `hc_extract(index: i32)` | For `archives`. Writes the contents of the file in line `index` of the list, counted from 0. |
 | `hc_view()` | For `views`. Writes the text to show, in UTF-8. |
+| `hc_pages()` | For `pages`. Writes a line for every page: its title, or nothing. |
+| `hc_page(index: i32)` | For `pages`. Writes one page, counted from 0: an SVG drawing, or a PNG, JPEG, GIF, BMP or WebP picture. |
 
 In the list, the time is in seconds since 1970, or 0 if it is not known; the kind is `-` for a file and `d` for a
 directory; the name may contain spaces, and `/` between directories. Directories need no line of their own unless they
@@ -47,7 +61,12 @@ are empty.
     0 0 d empty
 
 The program keeps the memory of a plugin while it works on one file, so `hc_extract` may use what `hc_list` has found.
-`hc_extract` can be called many times, for any index.
+`hc_extract` and `hc_page` can be called many times, for any index.
+
+In drawings, a unit should be a point (1/72 inch) with letters of about 11 units: the program chooses the first size by
+that. Text can use the fonts of the computer; a drawing cannot reach files or addresses, so pictures have to be in it as
+`data:` addresses. What stays transparent is white. Terminals without real pixels show the text of `hc_view` instead, so a
+plugin with `pages` should have `views`, too.
 
 ## An example in Rust
 
@@ -64,6 +83,6 @@ extern "C" fn hc_view() {
 }
 ```
 
-[plugins/wad](../plugins/wad/src/lib.rs) opens the WAD files of Doom, [plugins/dbf](../plugins/dbf/src/lib.rs) shows
-dBASE tables. `scripts/build-plugins.sh` builds both; it needs `rustup target add wasm32-unknown-unknown`. Any language that
+[plugins/wad](../plugins/wad/src/lib.rs) is a small example for archives, [plugins/dbf](../plugins/dbf/src/lib.rs) for text,
+and [plugins/excel](../plugins/excel/src/lib.rs) for pages. `scripts/build-plugins.sh` builds them all; it needs `rustup target add wasm32-unknown-unknown`. Any language that
 makes WebAssembly without WASI will do.

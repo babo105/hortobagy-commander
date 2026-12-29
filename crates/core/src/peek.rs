@@ -1,12 +1,12 @@
 //! The quick view panel: shows the file under the cursor of the other panel without any key.
 use crate::brake::Brake;
 use crate::cell::*;
-use crate::key::Key;
+use crate::key::{Key, K};
 use crate::ops::{self, Job};
 use crate::picture::{self, Picture};
 use crate::platform::TempDir;
 use crate::viewer::Viewer;
-use crate::{music, plugin};
+use crate::{document, music, plugin};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
@@ -54,6 +54,9 @@ pub struct Peek {
     pub playing: Option<String>,
     /// The place of the button that starts and stops the song.
     button: Rect,
+    /// The size of the panel as if it were a screen with the lines of the viewer, and of a character.
+    size: (i32, i32),
+    cell: (i32, i32),
     state: State,
     cancel: Arc<Brake>,
 }
@@ -167,11 +170,11 @@ impl Peek {
             _ => None,
         };
         let state = State::Rest(Instant::now(), source);
-        let mut p = Peek { path, song, playing: None, button: Rect::default(), state, cancel: Arc::default() };
+        let mut p = Peek { path, song, playing: None, button: Rect::default(), size: (1, 3), cell: (8, 16), state, cancel: Arc::default() };
         // Plain files open at once, so that they appear without a flicker.
         if let State::Rest(_, Source::Here(f)) = &p.state {
             let n = name_of(f);
-            if f.is_file() && plugin::viewer(&n).is_none() && !picture::shows(&n) && !music::plays(&n) && !ops::Format::opens(&n) {
+            if f.is_file() && !by_plugin(&n) && !picture::shows(&n) && !music::plays(&n) && !ops::Format::opens(&n) {
                 p.state = if hc_vault::is_vault(f) {
                     let f = f.clone();
                     p.text(move |_| Ok(about_container(&f)))
@@ -183,7 +186,7 @@ impl Peek {
             let n = name_of(f);
             if music::plays(&n) {
                 p.state = State::Note("Sound".into());
-            } else if !picture::shows(&n) {
+            } else if !picture::shows(&n) && document::plugin(&n).is_none() {
                 p.state = view(f, None);
             }
         } else if let State::Rest(_, Source::Note(n)) = &p.state {
@@ -223,14 +226,17 @@ impl Peek {
                 let (a, k) = (a.clone(), key.clone());
                 self.fetch(key.rsplit('/').next().unwrap_or(key), |to| Job::extract(a, vec![(k, to)], false, false))
             }
+            Source::Safe(p) if document::plugin(&name_of(p)).is_some() => pages(p, None).unwrap_or(State::Note(String::new())),
             Source::Safe(p) => State::Picture(Box::new(Picture::open(p, Duration::ZERO))),
             Source::Far(p, _) => self.fetch(&name_of(p), |to| Job::fetch(p.clone(), to)),
             Source::Here(p) => {
                 let (n, f) = (name_of(p), p.clone());
                 if p.is_dir() {
                     self.text(move |c| about_dir(&f, c))
+                } else if let Some(s) = pages(p, None) {
+                    s
                 } else if plugin::viewer(&n).is_some() {
-                    self.fetch("text", |to| Job::render(f, to))
+                    self.fetch(RENDERED, |to| Job::render(f, to))
                 } else if music::plays(&n) {
                     self.text(move |_| music::describe(&f))
                 } else if picture::shows(&n) {
@@ -272,6 +278,10 @@ impl Peek {
                 let f = d.path().join(&name);
                 if !good || !f.is_file() {
                     State::Note("Press F3 to view".into())
+                } else if document::plugin(&name).is_some() {
+                    pages(&f, Some(d)).unwrap_or(State::Note(String::new()))
+                } else if name != RENDERED && plugin::viewer(&name).is_some() {
+                    State::Fetch(Job::render(f, d.path().join(RENDERED)), d, RENDERED.into())
                 } else if picture::shows(&name) {
                     let mut p = Picture::open(&f, Duration::ZERO);
                     p.temp = Some(d);
@@ -295,11 +305,21 @@ impl Peek {
     }
 
     pub fn key(&mut self, k: Key) -> bool {
-        self.wheel().is_some_and(|v| v.key(k))
+        match &mut self.state {
+            State::View(v) => v.key(k),
+            State::Picture(p) if p.doc().is_some() => p.key(k, self.size, self.cell),
+            _ => false,
+        }
     }
 
-    pub fn wheel(&mut self) -> Option<&mut Viewer> {
-        if let State::View(v) = &mut self.state { Some(v) } else { None }
+    pub fn wheel(&mut self, up: bool) {
+        match &mut self.state {
+            State::View(v) => (0..3).for_each(|_| {
+                v.key(Key::plain(if up { K::Up } else { K::Down }));
+            }),
+            State::Picture(p) if p.doc().is_some() => p.wheel(up, self.size, self.cell),
+            _ => {}
+        }
     }
 
     /// Is this place on the button of the music?
@@ -316,6 +336,7 @@ impl Peek {
             let about = format!("Space  {}", self.playing.as_deref().unwrap_or_default());
             b.text(self.button.x + self.button.w + 2, self.button.y, r.w - self.button.w - 4, &about, 0x1E);
         }
+        (self.size, self.cell) = ((r.w, r.h + 2), cell);
         match &mut self.state {
             State::Rest(t, _) if t.elapsed() < Duration::from_millis(300) => {}
             State::Rest(..) | State::Text(_) | State::Fetch(..) => drop(b.text(r.x + 1, r.y + 1, r.w - 2, "Reading...", 0x1B)),
@@ -328,6 +349,21 @@ impl Peek {
             }
         }
     }
+}
+
+/// The name of the text that a plugin has made.
+const RENDERED: &str = ".text";
+
+fn by_plugin(name: &str) -> bool {
+    document::plugin(name).is_some() || plugin::viewer(name).is_some()
+}
+
+/// `None`: no plugin draws this file.
+fn pages(p: &Path, temp: Option<TempDir>) -> Option<State> {
+    let d = document::Document::open(document::plugin(&name_of(p))?, p, Duration::ZERO);
+    let mut p = Picture::document(p, d);
+    p.temp = temp;
+    Some(State::Picture(Box::new(p)))
 }
 
 fn view(p: &Path, temp: Option<TempDir>) -> State {

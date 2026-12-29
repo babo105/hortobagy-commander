@@ -1,6 +1,7 @@
 //! Pictures: reading them in the background, and drawing the visible part in any size.
 //! The window version and some terminals show real pixels, other terminals up to four in each character cell.
 use crate::cell::*;
+use crate::document::{Document, Drawn};
 use crate::key::{Key, K};
 use crate::platform::TempDir;
 use resvg::{tiny_skia, usvg};
@@ -302,8 +303,23 @@ fn read(p: &Path) -> Result<Image, String> {
     Ok(Image { kind, frames, last: Mutex::new(None) })
 }
 
+/// A page of a document: a drawing or any kind of picture. What is transparent becomes paper.
+pub fn page(data: &[u8]) -> Result<Image, String> {
+    let start = data.trim_ascii_start();
+    let frame = if start.starts_with(b"<") {
+        svg(data)?
+    } else {
+        let r = image::ImageReader::new(Cursor::new(data)).with_guessed_format().map_err(|e| e.to_string())?;
+        Frame::pixels(decode(r).map_err(|e| e.to_string())?)
+    };
+    if frame.size().0 < 1e-3 || frame.size().1 < 1e-3 {
+        return Err("The page is empty".into());
+    }
+    Ok(Image { kind: "Page", frames: vec![frame], last: Mutex::new(None) })
+}
+
 enum State {
-    Reading(Receiver<Result<Image, String>>),
+    Reading,
     Ready(Arc<Image>),
     Failed(String),
 }
@@ -311,6 +327,13 @@ enum State {
 pub struct Picture {
     pub path: PathBuf,
     state: State,
+    /// What is being read. A document shows the old page until the new one is there.
+    coming: Option<Receiver<Drawn>>,
+    doc: Option<Document>,
+    /// The end of the page that is coming that is to be shown first, from 0 to 1.
+    enter: f64,
+    /// A document: the whole page instead of its whole width.
+    whole: bool,
     /// Nobody waits for the picture any more.
     gone: Arc<AtomicBool>,
     /// `None`: as large as fits, but not enlarged.
@@ -339,19 +362,54 @@ impl Picture {
             std::thread::sleep(rest);
             if !g.load(Ordering::Relaxed) {
                 // A damaged file must not take the program with it.
-                let r = std::panic::catch_unwind(|| read(&p)).unwrap_or_else(|_| Err("The picture is damaged".into()));
+                let r = std::panic::catch_unwind(|| read(&p).map(Arc::new)).unwrap_or_else(|_| Err("The picture is damaged".into()));
                 let _ = tx.send(r);
             }
         });
+        Picture::new(path, rx, gone, None)
+    }
+
+    fn new(path: &Path, rx: Receiver<Drawn>, gone: Arc<AtomicBool>, doc: Option<Document>) -> Picture {
+        let view = View { frame: 0, scale: 1.0, at: (0.5, 0.5), turn: 0, back: if doc.is_some() { 2 } else { 0 } };
         Picture {
             path: path.into(),
-            state: State::Reading(rx),
+            state: State::Reading,
+            coming: Some(rx),
+            doc,
+            enter: 0.0,
+            whole: false,
             gone,
             scale: None,
-            view: View { frame: 0, scale: 1.0, at: (0.5, 0.5), turn: 0, back: 0 },
+            view,
             clean: false,
             files: vec![],
             temp: None,
+        }
+    }
+
+    /// The pages of a document.
+    pub fn document(path: &Path, d: Document) -> Picture {
+        Picture::new(path, d.get(), Arc::default(), Some(d))
+    }
+
+    pub fn doc(&self) -> Option<&Document> {
+        self.doc.as_ref()
+    }
+
+    /// Goes to a page of the document, counted from 0. `enter`: 1 shows its lower end first.
+    pub fn turn_to(&mut self, page: usize, enter: f64) {
+        let Some(d) = &mut self.doc else { return };
+        let page = page.min(d.pages().saturating_sub(1));
+        if page != d.page {
+            d.page = page;
+            self.enter = enter;
+            self.coming = Some(d.get());
+        }
+    }
+
+    fn turn_by(&mut self, d: isize, enter: f64) {
+        if let Some(p) = self.doc.as_ref().and_then(|p| p.page.checked_add_signed(d)) {
+            self.turn_to(p, enter);
         }
     }
 
@@ -361,17 +419,21 @@ impl Picture {
     }
 
     pub fn reading(&self) -> bool {
-        matches!(self.state, State::Reading(_))
+        self.coming.is_some()
     }
 
     pub fn poll(&mut self) {
-        if let State::Reading(r) = &self.state {
+        if let Some(r) = &self.coming {
             self.state = match r.try_recv() {
-                Ok(Ok(i)) => State::Ready(Arc::new(i)),
+                Ok(Ok(i)) => State::Ready(i),
                 Ok(Err(e)) => State::Failed(e),
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => State::Failed("The picture cannot be read".into()),
             };
+            self.coming = None;
+            if self.doc.is_some() {
+                self.view.at = (0.0, self.enter);
+            }
         }
     }
 
@@ -388,16 +450,28 @@ impl Picture {
             return;
         }
         match &self.state {
-            State::Reading(_) => drop(b.text(r.x + 1, r.y + 1, r.w - 2, "Reading the picture...", attr)),
+            State::Reading => {
+                let what = if self.doc.is_some() { "Reading the document..." } else { "Reading the picture..." };
+                b.text(r.x + 1, r.y + 1, r.w - 2, what, attr);
+            }
             State::Failed(e) => {
-                b.text(r.x + 1, r.y + 1, r.w - 2, e, attr);
+                for (i, l) in crate::app::wrap(e, (r.w - 2).max(1)).iter().take(r.h as usize - 1).enumerate() {
+                    b.text(r.x + 1, r.y + 1 + i as i32, r.w - 2, l, attr);
+                }
             }
             State::Ready(i) => {
                 let (w, h) = self.size().unwrap_or((1.0, 1.0));
                 let (ww, wh) = ((r.w * cell.0) as f64, (r.h * cell.1) as f64);
                 let fit = (ww / w).min(wh / h);
                 let drawing = matches!(i.frames[self.view.frame], Frame::Drawing(_));
-                self.view.scale = self.scale.unwrap_or(if drawing { fit } else { fit.min(1.0) });
+                self.view.scale = self.scale.unwrap_or(match &self.doc {
+                    Some(_) if self.whole => fit,
+                    // The letters of a page are about 11 units high. A page that is much wider than the window, like
+                    // a large table, begins at its upper left corner instead of becoming too small to read.
+                    Some(_) => (ww / w).clamp(cell.1 as f64 / 34.0, cell.1 as f64 / 6.0),
+                    None if drawing => fit,
+                    None => fit.min(1.0),
+                });
                 // The picture does not leave the window, and stands in the middle if it is smaller.
                 let keep = |at: f64, win: f64, size: f64| {
                     let half = win / 2.0 / (size * self.view.scale);
@@ -421,6 +495,11 @@ impl Picture {
         self.draw_in(b, Rect::new(0, 1, w, h - 2), cell, 7);
         b.fill(Rect::new(0, 0, w, 1), ' ', 0x30);
         let about = match (&self.state, self.size()) {
+            (State::Ready(_), Some(_)) if let Some(d) = &self.doc => {
+                let title = d.titles.get().and_then(|t| t.get(d.page)).map_or("", |t| t);
+                let gap = if title.is_empty() { "" } else { "  " };
+                format!("{title}{gap}Page {}/{}  {:.0}%", d.page + 1, d.pages(), self.view.scale * 100.0)
+            }
             (State::Ready(i), Some((pw, ph))) => {
                 let part = if i.frames.len() > 1 { format!("{}/{}  ", self.view.frame + 1, i.frames.len()) } else { String::new() };
                 format!("{}  {part}{} x {}  {:.0}%", i.kind, pw.round(), ph.round(), self.view.scale * 100.0)
@@ -431,6 +510,10 @@ impl Picture {
         b.text(w - 1 - aw, 0, aw, &about, 0x30);
         b.text(1, 0, w - aw - 4, &cut_left(&self.path.to_string_lossy(), w - aw - 4), 0x30);
         let zoom = if self.scale == Some(1.0) { "Fit" } else { "1:1" };
+        if self.doc.is_some() {
+            let size = if self.whole { "Width" } else { "Whole" };
+            return crate::app::key_bar(b, &["Help", size, "Quit", "Text", "Turn", "Page", "Prev", "Next", "", "Quit"]);
+        }
         let many = matches!(&self.state, State::Ready(i) if i.frames.len() > 1);
         crate::app::key_bar(b, &["Help", zoom, "Quit", "Text", "Turn", if many { "Size" } else { "" }, "Prev", "Next", "Back", "Quit"]);
     }
@@ -470,6 +553,51 @@ impl Picture {
     /// `false`: the key means nothing here.
     pub fn key(&mut self, k: Key, screen: (i32, i32), cell: (i32, i32)) -> bool {
         let larger = self.larger(screen, cell);
+        if self.doc.is_some() {
+            match k.k {
+                K::Up => self.scroll(-0.125, screen, cell),
+                K::Down => self.scroll(0.125, screen, cell),
+                K::PgUp | K::Backspace => self.scroll(-0.9, screen, cell),
+                K::PgDn | K::Char(' ') => self.scroll(0.9, screen, cell),
+                K::F(7) => self.turn_by(-1, 0.0),
+                K::F(8) => self.turn_by(1, 0.0),
+                K::Left if !larger => self.turn_by(-1, 0.0),
+                K::Right if !larger => self.turn_by(1, 0.0),
+                K::Home => {
+                    self.view.at.1 = 0.0;
+                    self.turn_to(0, 0.0);
+                }
+                K::End => {
+                    self.view.at.1 = 1.0;
+                    self.turn_to(usize::MAX, 1.0);
+                }
+                K::F(2) => (self.whole, self.scale) = (!self.whole, None),
+                K::F(6) | K::F(9) => return false,
+                _ => return self.common_key(k, larger, screen, cell),
+            }
+            return true;
+        }
+        self.common_key(k, larger, screen, cell)
+    }
+
+    /// Moves up or down by a part of the window, and on to the next page at the end of this one.
+    fn scroll(&mut self, by: f64, screen: (i32, i32), cell: (i32, i32)) {
+        let Some((_, h)) = self.size() else { return };
+        let lines = if self.clean { 0 } else { 2 };
+        // Half of what can be seen of the page.
+        let half = ((screen.1 - lines) * cell.1) as f64 / (h * self.view.scale) / 2.0;
+        let (first, last) = if half >= 0.5 { (0.5, 0.5) } else { (half, 1.0 - half) };
+        let at = self.view.at.1.clamp(first, last);
+        if by > 0.0 && at > last - 1e-3 {
+            self.turn_by(1, 0.0);
+        } else if by < 0.0 && at < first + 1e-3 {
+            self.turn_by(-1, 1.0);
+        } else {
+            self.view.at.1 = at + by * half * 2.0;
+        }
+    }
+
+    fn common_key(&mut self, k: Key, larger: bool, screen: (i32, i32), cell: (i32, i32)) -> bool {
         match k.k {
             K::Char('+' | '=') | K::GreyPlus => self.zoom(1.25),
             K::Char('-') | K::GreyMinus => self.zoom(0.8),
@@ -504,7 +632,10 @@ impl Picture {
         }
     }
 
-    pub fn wheel(&mut self, up: bool) {
+    pub fn wheel(&mut self, up: bool, screen: (i32, i32), cell: (i32, i32)) {
+        if self.doc.is_some() {
+            return self.scroll(if up { -0.2 } else { 0.2 }, screen, cell);
+        }
         self.zoom(if up { 1.25 } else { 0.8 });
     }
 }

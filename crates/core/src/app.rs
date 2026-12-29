@@ -15,6 +15,7 @@ use crate::ops::{self, Answer, Ask, Change, Dest, Fail, Job, Kind, Listing, Safe
 use crate::panel::{self, *};
 use crate::music::{self, Music, MusicOut};
 use crate::peek::{self, Peek};
+use crate::document::{self, Document};
 use crate::picture::{self, Picture};
 use crate::platform::{self, TempDir};
 use crate::rename::Rename;
@@ -113,6 +114,9 @@ pub enum Cmd {
     Colors,
 }
 
+/// The file with a text about its directory, as in the original.
+const DIRINFO: &str = "dirinfo";
+
 /// What an open dialog was asking about.
 enum Act {
     None,
@@ -135,6 +139,7 @@ enum Act {
     Select(bool),
     Filter(usize),
     Find,
+    Page,
     ViewSearch,
     EditSearch,
     EditLeave,
@@ -305,6 +310,8 @@ pub struct App {
     quick: Option<String>,
     trees: [Option<Tree>; 2],
     peek: Option<Peek>,
+    /// The place of the button in the info panel.
+    info_button: Rect,
     music: Option<Music>,
     jobs: Jobs,
     /// Results of background jobs, shown when no window is open.
@@ -380,6 +387,7 @@ impl App {
             quick: None,
             trees: [None, None],
             peek: None,
+            info_button: Rect::default(),
             music: None,
             jobs: Jobs::default(),
             reports: vec![],
@@ -1001,7 +1009,7 @@ impl App {
             }
             (false, K::Tab) => {
                 let o = 1 - self.active;
-                if !self.hidden_both && self.panels[o].visible && self.panels[o].mode != Mode::Info {
+                if !self.hidden_both && self.panels[o].visible {
                     self.active = o;
                 }
             }
@@ -1330,18 +1338,41 @@ impl App {
         self.push_job(Job::fetch(path, file));
     }
 
-    /// Shows a file of a container. Nothing of it gets on the disk, so plugins and other programs do
-    /// not get it.
+    /// Shows a file of a container. Nothing of it gets on the disk, so other programs do not get it.
     fn view_safe(&mut self, p: &Path) {
         let name = p.file_name().unwrap_or_default().to_string_lossy();
         if !self.raw && music::plays(&name) {
             return self.play(p, self.like(p, music::plays));
+        }
+        if !self.raw && self.view_pages(p, p, None).is_ok() {
+            return;
+        }
+        if !self.raw && plugin::viewer(&name).is_some() {
+            return self.view_text(p);
         }
         if !self.raw && picture::shows(&name) {
             let files = self.like(p, picture::shows);
             return self.modals.push(Modal::Picture(Box::new(Picture::open(p, Duration::ZERO).among(files))));
         }
         self.view_inside(p);
+    }
+
+    /// Shows the pages of a document. It keeps `temp`, or gives it back if no plugin draws this kind of file.
+    fn view_pages(&mut self, file: &Path, shown: &Path, temp: Option<TempDir>) -> Result<(), Option<TempDir>> {
+        let Some(p) = document::plugin(&file.file_name().unwrap_or_default().to_string_lossy()) else { return Err(temp) };
+        let mut p = Picture::document(shown, Document::open(p, file, Duration::ZERO));
+        p.temp = temp;
+        self.modals.push(Modal::Picture(Box::new(p)));
+        Ok(())
+    }
+
+    /// The text that a plugin finds in a file of a container.
+    fn view_text(&mut self, p: &Path) {
+        let Some(plugin) = plugin::viewer(&p.file_name().unwrap_or_default().to_string_lossy()) else { return };
+        match document::text(&plugin, p) {
+            Ok(t) => self.modals.push(Modal::View(Box::new(Viewer::text(p, t)))),
+            Err(e) => self.error(format!("{}: {e}", p.display())),
+        }
     }
 
     /// A plugin turns `file` into something that the viewer can show.
@@ -1371,6 +1402,13 @@ impl App {
         }
         if std::fs::symlink_metadata(&file).is_err() {
             return;
+        }
+        let mut v = v;
+        if !v.raw {
+            match self.view_pages(&file, &v.shown, Some(v.dir)) {
+                Err(Some(d)) => v.dir = d,
+                _ => return,
+            }
         }
         if !v.raw && plugin::viewer(&v.name.to_string_lossy()).is_some() {
             return self.render(v.dir, file, v.shown);
@@ -2018,6 +2056,7 @@ impl App {
                     self.view(&p);
                 }
             }
+            Cmd::Edit | Cmd::EditNew if self.panels[self.active].mode == Mode::Info => self.edit_dirinfo(1 - self.active),
             Cmd::Edit => {
                 if let Some(p) = self.file_under_cursor() {
                     self.edit(&p);
@@ -2306,6 +2345,9 @@ impl App {
     }
 
     fn view(&mut self, p: &Path) {
+        if p.is_file() && self.view_pages(p, p, None).is_ok() {
+            return;
+        }
         if p.is_file() && plugin::viewer(&p.file_name().unwrap_or_default().to_string_lossy()).is_some() {
             return match TempDir::new() {
                 Ok(dir) => self.render(dir, p.into(), p.into()),
@@ -2385,6 +2427,18 @@ impl App {
             Ok(v) => self.modals.push(Modal::Edit(Box::new(v))),
             Err(e) => self.error(format!("{}: {e}", p.display())),
         }
+    }
+
+    /// Opens the text that the info panel shows of the directory in the panel `i`, and creates it if there is none.
+    fn edit_dirinfo(&mut self, i: usize) {
+        let old = std::mem::replace(&mut self.active, i);
+        if self.cur().arc.is_some() || self.on_server() {
+            self.open_inside(DIRINFO, true);
+        } else {
+            let p = self.cwd().join(DIRINFO);
+            self.edit(&p);
+        }
+        self.active = old;
     }
 
     fn edit_config(&mut self, names: [&str; 2], template: &str) {
@@ -2493,13 +2547,22 @@ impl App {
     }
 
     fn show_plugins(&mut self) {
-        let mut lines = vec![format!("Directory: {}", plugin::dir().display()), String::new()];
+        // The first directory counts first.
+        let mut lines: Vec<String> = plugin::dirs().iter().map(|d| format!("Directory: {}", d.display())).collect();
+        lines.push(String::new());
+        let head = lines.len();
         for (path, p) in plugin::all() {
             let file = path.file_name().unwrap_or_default().to_string_lossy();
             match p {
                 Ok(p) => {
                     lines.push(format!("{} ({file})", p.name));
-                    for (what, masks) in [("opens", &p.archives), ("shows", &p.views)] {
+                    let none = String::new();
+                    let what = if p.pages == p.views {
+                        [("opens", &p.archives), ("shows", &p.views), ("", &none)]
+                    } else {
+                        [("opens", &p.archives), ("shows the pages of", &p.pages), ("shows the text of", &p.views)]
+                    };
+                    for (what, masks) in what {
                         if !masks.is_empty() {
                             lines.push(format!("    {what} {masks}"));
                         }
@@ -2511,8 +2574,8 @@ impl App {
                 }
             }
         }
-        if lines.len() == 2 {
-            lines.push("There are no plugins. Copy .wasm files to this directory.".into());
+        if lines.len() == head {
+            lines.push("There are no plugins. Copy .wasm files to one of these directories.".into());
         }
         let mut l = ListBox::new("Plugins", lines);
         l.plain = true;
@@ -2747,6 +2810,20 @@ impl App {
                     }
                 }
                 K::F(1) => self.exec(Cmd::Help),
+                K::F(4) if p.doc().is_some() => {
+                    let (file, shown) = (p.doc().map(|d| d.file.clone()).unwrap_or_default(), p.path.clone());
+                    if safe::is(&file) {
+                        return self.view_text(&file);
+                    }
+                    match TempDir::new() {
+                        Ok(dir) => self.render(dir, file, shown),
+                        Err(e) => self.error(e),
+                    }
+                }
+                K::F(6) if p.doc().is_some() => {
+                    let items = vec![Item::Text("Go to page".into()), Item::Input(LineEdit::new(""))];
+                    self.ask("Document", items, &["Go", "Cancel"], Act::Page);
+                }
                 K::F(4) if p.temp.is_none() => {
                     let path = p.path.clone();
                     self.view_inside(&path);
@@ -3297,6 +3374,11 @@ impl App {
                     Err(e) => self.error(e),
                 }
             }
+            Act::Page => {
+                if let (Some(Modal::Picture(p)), Ok(n)) = (self.modals.last_mut(), text.trim().parse::<usize>()) {
+                    p.turn_to(n.saturating_sub(1), 0.0);
+                }
+            }
             Act::ViewSearch => {
                 if let Some(Modal::View(v)) = self.modals.last_mut() {
                     v.needle = text;
@@ -3377,6 +3459,12 @@ impl App {
             return;
         }
         if self.panels[i].mode == Mode::Info {
+            if m == Mouse::Left {
+                self.active = i;
+                if self.info_button.has(x, y) {
+                    self.edit_dirinfo(1 - i);
+                }
+            }
             return;
         }
         match m {
@@ -3385,8 +3473,8 @@ impl App {
                 let k = Key::plain(if up { K::Up } else { K::Down });
                 match self.panels[i].mode {
                     Mode::Quick => {
-                        if let Some(v) = self.peek.as_mut().and_then(|p| p.wheel()) {
-                            (0..3).for_each(|_| { v.key(k); });
+                        if let Some(p) = &mut self.peek {
+                            p.wheel(up);
                         }
                     }
                     Mode::Tree => {
@@ -3472,8 +3560,8 @@ impl App {
                 }
             }
             Modal::Picture(p) => match m {
-                Mouse::WheelUp => p.wheel(true),
-                Mouse::WheelDown => p.wheel(false),
+                Mouse::WheelUp => p.wheel(true, self.size, self.cell),
+                Mouse::WheelDown => p.wheel(false, self.size, self.cell),
                 _ => {}
             },
             Modal::View(v) => match m {
@@ -3602,7 +3690,7 @@ impl App {
     }
 
     fn draw_info(&mut self, b: &mut Buf, a: Rect, src: usize) {
-        panel_box(b, a, "Info", false);
+        panel_box(b, a, "Info", self.active != src);
         let p = &self.panels[src];
         let inner = a.w - 2;
         let mut y = a.y + 1;
@@ -3642,20 +3730,31 @@ impl App {
             put(b, &[("Volume label: ", 0x1B), (&l, 0x1E)]);
         }
         // The text of the "dirinfo" file belongs to the directory, as in the original.
-        let info = std::fs::read(p.location().join("dirinfo")).ok().filter(|d| d.len() < 65536);
+        let there = p.all.iter().any(|e| !e.dir && e.name.eq_ignore_ascii_case(DIRINFO));
+        let mut info = None;
+        if p.arc.is_none() && !(far.is_some() && self.safe_of(src).is_none()) {
+            let mut d = vec![];
+            let r = vfs::source(&p.location().join(DIRINFO)).and_then(|(f, _)| std::io::Read::read_to_end(&mut std::io::Read::take(f, 65536), &mut d));
+            info = r.ok().map(|_| crate::text::text(&d));
+        }
         for x in a.x + 1..a.x + a.w - 1 {
             b.put(x, y, '─', 0x1B);
         }
         y += 1;
-        match info {
-            Some(d) => {
-                for l in String::from_utf8_lossy(&d).lines().take((bottom - y).max(0) as usize) {
-                    b.text(a.x + 2, y, inner - 2, l, 0x1B);
-                    y += 1;
-                }
-            }
-            None => drop(b.text(a.x + 2, y, inner - 2, "No 'dirinfo' file in this directory", 0x1B)),
+        let label = if there || info.is_some() { " Edit dirinfo " } else { " Create dirinfo " };
+        let text = match info {
+            Some(d) => d,
+            None if there => "There is a 'dirinfo' file in this directory".into(),
+            None => "No 'dirinfo' file in this directory".into(),
+        };
+        for l in text.lines().take((bottom - 1 - y).max(0) as usize) {
+            b.text(a.x + 2, y, inner - 2, l, 0x1B);
+            y += 1;
         }
+        self.info_button = Rect::new(a.x + 2, bottom - 1, width(label).min(inner - 2), 1);
+        b.text(a.x + 2, bottom - 1, inner - 2, label, 0x30);
+        let key = if self.active == src { "Tab, F4" } else { "F4" };
+        b.text(a.x + 4 + width(label), bottom - 1, inner - 4 - width(label), key, 0x1B);
     }
 
     fn draw_peek(&mut self, b: &mut Buf, a: Rect, i: usize) {

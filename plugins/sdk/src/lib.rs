@@ -1,5 +1,6 @@
 //! What a plugin of Hortobágy Commander can use. The interface is described in docs/plugins.md.
 
+#[cfg(target_arch = "wasm32")]
 mod host {
     #[link(wasm_import_module = "hc")]
     unsafe extern "C" {
@@ -7,6 +8,21 @@ mod host {
         pub fn read(offset: i64, to: *mut u8, len: usize) -> i32;
         pub fn write(from: *const u8, len: usize);
         pub fn fail(text: *const u8, len: usize) -> !;
+    }
+}
+
+/// The tests of a plugin run without the program, so they can only try what does not need the file.
+#[cfg(not(target_arch = "wasm32"))]
+mod host {
+    pub fn size() -> i64 {
+        0
+    }
+    pub unsafe fn read(_: i64, _: *mut u8, _: usize) -> i32 {
+        0
+    }
+    pub unsafe fn write(_: *const u8, _: usize) {}
+    pub unsafe fn fail(text: *const u8, len: usize) -> ! {
+        panic!("{}", String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(text, len) }))
     }
 }
 
