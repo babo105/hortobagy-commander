@@ -25,6 +25,11 @@ terminals and windows. Its tests press keys and look at that screen (`app_tests.
 After changes in `plugins`, run `scripts/build-plugins.sh` and commit the new `.wasm` files with the sources. The
 maintainer builds them again before merging: nobody can see what is in a binary file.
 
+## New versions of the libraries
+
+Nothing updates them automatically. Dependabot only warns the maintainer about vulnerable ones; the rest are updated by
+hand with `cargo update`, here and in `plugins`, before a release.
+
 ## Pull requests
 
 - One topic in each, with a test if the change can have one.
