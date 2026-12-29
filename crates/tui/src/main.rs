@@ -231,6 +231,7 @@ fn run(app: &mut App) -> io::Result<()> {
     let mut screen = Screen::new()?;
     let mut size = terminal::size()?;
     app.cell = screen.graphics.cell;
+    hc_core::document::ONLY_TEXT.store(matches!(screen.graphics.way, graphics::Way::Blocks(_)), std::sync::atomic::Ordering::Relaxed);
     let mut dirty = true;
     let mut mods = (false, false, false);
     let asks = cfg!(any(windows, target_os = "macos"));

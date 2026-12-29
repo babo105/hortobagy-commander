@@ -23,6 +23,7 @@ mod plugin;
 mod pool;
 pub mod dialog;
 mod diff;
+pub mod document;
 pub mod editor;
 mod remote;
 mod rename;

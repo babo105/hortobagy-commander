@@ -235,8 +235,9 @@ impl Language {
     }
 }
 
-pub fn dir() -> PathBuf {
-    crate::platform::config_dir().join("languages")
+/// The directories of the language files: the one beside the program, and the one of the user.
+pub fn dirs() -> Vec<PathBuf> {
+    crate::platform::data_dirs("languages")
 }
 
 fn load(own: Vec<String>) -> Vec<Language> {
@@ -254,9 +255,10 @@ fn load(own: Vec<String>) -> Vec<Language> {
 fn languages() -> &'static [Language] {
     static ALL: OnceLock<Vec<Language>> = OnceLock::new();
     ALL.get_or_init(|| {
-        let mut files: Vec<PathBuf> = std::fs::read_dir(dir()).into_iter().flatten().flatten().map(|e| e.path()).collect();
-        files.retain(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lang")));
-        files.sort();
+        // The last one wins, so those of the first directory come last.
+        let dirs = dirs();
+        let mut files = crate::platform::files_in(&dirs, "lang");
+        files.sort_by_key(|f| std::cmp::Reverse(dirs.iter().position(|d| f.parent() == Some(d))));
         load(files.iter().filter_map(|p| std::fs::read(p).ok()).map(|b| String::from_utf8_lossy(&b).into_owned()).collect())
     })
 }

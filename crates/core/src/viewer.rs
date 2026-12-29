@@ -49,6 +49,18 @@ struct Line {
 impl Viewer {
     pub fn open(path: &Path) -> io::Result<Viewer> {
         let (file, len) = vfs::source(path)?;
+        Ok(Viewer::new(path, file, len))
+    }
+
+    /// Shows a text under the name of the file that it was made of.
+    pub fn text(path: &Path, text: Vec<u8>) -> Viewer {
+        let len = text.len() as u64;
+        let mut v = Viewer::new(path, Box::new(io::Cursor::new(text)), len);
+        v.source = None;
+        v
+    }
+
+    fn new(path: &Path, file: Source, len: u64) -> Viewer {
         let mut v = Viewer {
             path: path.into(),
             file,
@@ -73,7 +85,7 @@ impl Viewer {
         let first = String::from_utf8_lossy(&head[..head.len().min(200)]).into_owned();
         v.enc = enc;
         v.source = syntax::find(&path.file_name().unwrap_or_default().to_string_lossy(), &first).map(|s| Marks(vec![(0, s)]));
-        Ok(v)
+        v
     }
 
     /// Up to `n` bytes at `off`. A read error shows as the end of the file.

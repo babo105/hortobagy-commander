@@ -1,9 +1,8 @@
 //! Plugins: WebAssembly programs that open more kinds of archives and show more kinds of files.
 //! A plugin sees only the bytes of the one file it is asked about. See docs/plugins.md.
 use crate::brake::Brake;
-use crate::panel;
-use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use crate::{panel, platform, vfs};
+use std::io::{self, Read, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -20,6 +19,8 @@ pub struct Plugin {
     /// Masks of the files that it opens as archives, and of those that it shows.
     pub archives: String,
     pub views: String,
+    /// Those that it draws page by page.
+    pub pages: String,
     module: Module,
 }
 
@@ -27,7 +28,7 @@ pub struct Plugin {
 pub type Loaded = (PathBuf, Result<Arc<Plugin>, String>);
 
 struct Host {
-    file: Option<File>,
+    file: Option<vfs::Source>,
     len: u64,
     out: Vec<u8>,
     failed: Option<String>,
@@ -48,19 +49,18 @@ impl std::fmt::Display for Out {
 }
 impl errors::HostError for Out {}
 
-pub fn dir() -> PathBuf {
+/// The directories of the plugins: the one that came with the program, and the one of the user.
+pub fn dirs() -> Vec<PathBuf> {
     #[cfg(test)]
-    return tests::dir();
+    return vec![tests::dir()];
     #[cfg(not(test))]
-    crate::platform::config_dir().join("plugins")
+    platform::data_dirs("plugins")
 }
 
-/// All plugins, sorted by name. Unchanged files are loaded only once.
+/// All plugins, sorted by name within their directory. Of files with the same name only the first counts. Unchanged files are loaded only once.
 pub fn all() -> Vec<Loaded> {
     static LOADED: Mutex<Vec<(Option<panel::Stamp>, Loaded)>> = Mutex::new(vec![]);
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir()).into_iter().flatten().flatten().map(|e| e.path()).collect();
-    files.retain(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("wasm")) && p.is_file());
-    files.sort();
+    let files = platform::files_in(&dirs(), "wasm");
     let mut known = LOADED.lock().unwrap_or_else(|e| e.into_inner());
     let mut now = vec![];
     for p in files {
@@ -86,13 +86,18 @@ pub fn viewer(name: &str) -> Option<Arc<Plugin>> {
     find(name, |p| &p.views)
 }
 
+/// The plugin that draws the pages of a file with this name.
+pub fn pager(name: &str) -> Option<Arc<Plugin>> {
+    find(name, |p| &p.pages)
+}
+
 fn load(p: &Path) -> Result<Plugin, String> {
     let bytes = std::fs::read(p).map_err(|e| e.to_string())?;
     let mut c = Config::default();
     c.consume_fuel(true).allow_start_fn(false);
     let module = Module::new(&Engine::new(&c), &bytes).map_err(|e| e.to_string())?;
     let name = p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-    let mut p = Plugin { name, archives: String::new(), views: String::new(), module };
+    let mut p = Plugin { name, archives: String::new(), views: String::new(), pages: String::new(), module };
     let mut text = String::new();
     // A plugin that never answers must not stop the program from starting.
     let mut s = p.start(None, Arc::default())?;
@@ -105,10 +110,18 @@ fn load(p: &Path) -> Result<Plugin, String> {
             "name" => p.name = v.chars().filter(|c| !c.is_control()).take(60).collect(),
             "archives" => p.archives = v.into(),
             "views" => p.views = v.into(),
+            "pages" => p.pages = v.into(),
             _ => {}
         }
     }
-    for (masks, f) in [(&p.archives, "hc_list"), (&p.archives, "hc_extract"), (&p.views, "hc_view")] {
+    let needed = [
+        (&p.archives, "hc_list"),
+        (&p.archives, "hc_extract"),
+        (&p.views, "hc_view"),
+        (&p.pages, "hc_pages"),
+        (&p.pages, "hc_page"),
+    ];
+    for (masks, f) in needed {
         if !masks.is_empty() && p.module.get_export(f).is_none() {
             return Err(format!("The function {f} is missing"));
         }
@@ -179,15 +192,12 @@ pub struct Session {
 
 impl Plugin {
     pub fn open(&self, file: &Path, cancel: Arc<Brake>) -> Result<Session, String> {
-        self.start(Some(File::open(file).map_err(|e| e.to_string())?), cancel)
+        self.start(Some(vfs::source(file).map_err(|e| e.to_string())?), cancel)
     }
 
-    fn start(&self, mut file: Option<File>, cancel: Arc<Brake>) -> Result<Session, String> {
+    fn start(&self, file: Option<(vfs::Source, u64)>, cancel: Arc<Brake>) -> Result<Session, String> {
         let engine = self.module.engine();
-        let len = match &mut file {
-            Some(f) => f.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?,
-            None => 0,
-        };
+        let (file, len) = file.map_or((None, 0), |(f, n)| (Some(f), n));
         let limits = StoreLimitsBuilder::new().memory_size(MEMORY).table_elements(1 << 20).memories(1).tables(8).build();
         let mut store = Store::new(engine, Host { file, len, out: vec![], failed: None, limits });
         store.limiter(|h| &mut h.limits);
