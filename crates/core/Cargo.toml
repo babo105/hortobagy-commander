@@ -22,7 +22,7 @@ sevenz-rust2 = { version = "0.30", default-features = false, features = ["aes256
 tar = { version = "0.4", default-features = false }
 unicode-normalization = "0.1"
 unicode-width = "0.2"
-vt100 = "0.16"
+vt100 = "0.18"
 zip = { version = "9", default-features = false, features = ["aes-crypto", "bzip2", "deflate", "deflate64", "lzma"] }
 russh = { version = "0.67", default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "flate2", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-encryption", "key-rsa"] }
 russh-sftp = { version = "4", features = ["raw-string"] }
