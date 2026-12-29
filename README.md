@@ -120,8 +120,8 @@ code was not tested there.
 
 ## Taking part
 
-Bugs and ideas are welcome as [issues](https://github.com/babo105/hortobagy-commander/issues), changes as pull requests:
-see [CONTRIBUTING.md](CONTRIBUTING.md). Please report security problems [privately](SECURITY.md).
+Bugs and ideas are welcome as [issues](https://github.com/babo105/hortobagy-commander/issues). Pull requests can be opened
+by invited collaborators: see [CONTRIBUTING.md](CONTRIBUTING.md). Please report security problems [privately](SECURITY.md).
 
 ## Licence
 
