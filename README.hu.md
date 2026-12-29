@@ -14,7 +14,17 @@ A két program ugyanazt a képernyőt mutatja és ugyanúgy viselkedik, mert min
 
 ## Telepítés
 
-A rendszeredhez való csomag a [kiadások](https://github.com/babo105/hortobagy-commander/releases) között van. A Windowsos
+Windowson wingettel:
+
+    winget install babo105.HortobagyCommander
+
+Macen [Homebrew-val](https://brew.sh):
+
+    brew install babo105/tap/hortobagy-commander
+
+Utána a `hc` a terminálban, a `hc-gui` saját ablakban indítja el. Az új verziót a `winget upgrade` és a `brew upgrade` hozza.
+
+Letölteni is lehet: a rendszeredhez való csomag a [kiadások](https://github.com/babo105/hortobagy-commander/releases) között van. A Windowsos
 programokat az iLocking Kft. írja alá. A `plugins` könyvtár maradjon a programok mellett. A Linuxos csomag az 1.0f
 kiadástól létezik, 64 bites Intel és AMD gépre való, glibc 2.35 vagy újabb kell hozzá (Ubuntu 22.04, Debian 12), és az
 ALSA könyvtára (`libasound2`), az `hc-gui` programnak X11 alatt a `libxkbcommon-x11-0` is.
@@ -130,6 +140,9 @@ A GitHub ekkor lefordítja a Windows, a Mac és a Linux változatot, az első ke
 [aláírás](docs/signing.md) be van állítva,
 és kiadást készít belőlük. Beállított aláírásnál csak a `main` ágon indított gomb működik, a címke nem.
 A tesztek a pull requestben futnak; a kiadás csak akkor ismétli meg őket, ha pontosan ezt a kódot ott még nem tesztelték.
+
+Kiadás után a [Homebrew-tároló](https://github.com/babo105/homebrew-tap) egy napon belül magától frissül. A wingethez pull
+request kell a [winget-pkgs](https://github.com/microsoft/winget-pkgs) repóba az új verzióval, címmel és SHA-256 összeggel.
 
 ## Közreműködés
 
