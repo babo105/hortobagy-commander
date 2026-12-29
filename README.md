@@ -8,6 +8,8 @@ below, and nothing in the way. It runs on Windows, macOS and Linux, in two forms
 - `hc` runs in a terminal;
 - `hc-gui` runs in its own window, with bitmap fonts and the VGA colours.
 
+![Copying files, quick view of a picture, Turbo Pascal, COBOL and a PDF, and opening an encrypted container](docs/images/demo.gif)
+
 | | |
 |---|---|
 | ![Two panels; the right one shows a COBOL source in colours](docs/images/source.png) | ![A photo in the quick view](docs/images/picture.png) |

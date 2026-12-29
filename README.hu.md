@@ -8,7 +8,7 @@ Windowsra, macOS-re és Linuxra készül, két változatban:
 - `hc`: terminálban fut, teljes képernyős karakteres felülettel;
 - `hc-gui`: saját ablakban fut, bitképes betűkkel és a VGA színeivel.
 
-![Két panel, a jobb oldali egy COBOL forrást mutat színezve](docs/images/source.png)
+![Másolás, gyorsnézet képpel, Turbo Pascal- és COBOL-forrással és PDF-fel, majd egy titkosított tároló megnyitása](docs/images/demo.gif)
 
 A két program ugyanazt a képernyőt mutatja és ugyanúgy viselkedik, mert minden a közös magban van.
 

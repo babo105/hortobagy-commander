@@ -8,7 +8,7 @@ use hc_vault::{Info, Reader, Seen, Vault, Writer};
 use std::ffi::OsString;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
 pub const SCHEME: &str = "hcv";
@@ -21,6 +21,8 @@ struct Open {
 }
 
 static OPEN: Mutex<Vec<Open>> = Mutex::new(vec![]);
+/// Held while the background thread holds a container.
+static WRITING: Mutex<()> = Mutex::new(());
 
 pub fn is(p: &Path) -> bool {
     let b = p.as_os_str().as_encoded_bytes();
@@ -76,20 +78,28 @@ pub fn keep(v: Arc<Vault>) -> String {
     name
 }
 
+fn write_all() {
+    // Weak, so that a container can be closed while another one is being written.
+    let all: Vec<Weak<Vault>> = OPEN.lock().unwrap().iter().map(|o| Arc::downgrade(&o.vault)).collect();
+    for v in all {
+        let _writing = WRITING.lock().unwrap();
+        let Some(v) = v.upgrade() else { continue };
+        if let Err(e) = v.tick() {
+            let mut g = OPEN.lock().unwrap();
+            if let Some(o) = g.iter_mut().find(|o| Arc::ptr_eq(&o.vault, &v)) {
+                o.trouble = Some(format!("{}: {e}", o.name));
+            }
+        }
+        // Before the guard, for `close`.
+        drop(v);
+    }
+}
+
 /// Commits the changes a little after they were made, as long as a container is open.
 fn write_back() {
     loop {
         std::thread::sleep(Duration::from_secs(1));
-        let all: Vec<Arc<Vault>> = OPEN.lock().unwrap().iter().map(|o| o.vault.clone()).collect();
-        for v in &all {
-            if let Err(e) = v.tick() {
-                let mut g = OPEN.lock().unwrap();
-                if let Some(o) = g.iter_mut().find(|o| Arc::ptr_eq(&o.vault, v)) {
-                    o.trouble = Some(format!("{}: {e}", o.name));
-                }
-            }
-        }
-        drop(all);
+        write_all();
         if OPEN.lock().unwrap().is_empty() {
             // `keep` starts another thread for the next container.
             return;
@@ -107,6 +117,9 @@ pub fn close(name: &str) -> io::Result<()> {
     let Some(v) = get(name) else { return Ok(()) };
     let r = flush_vault(&v);
     OPEN.lock().unwrap().retain(|o| o.name != name);
+    drop(v);
+    // The background thread may still hold it, and with it the lock on the file.
+    drop(WRITING.lock().unwrap());
     r
 }
 
@@ -260,4 +273,48 @@ pub fn open(p: &Path) -> io::Result<Reader> {
 pub fn create_new(p: &Path) -> io::Result<Writer> {
     let (v, path) = at(p)?;
     Ok(v.create_file(&path)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hc_vault::{Kdf, NewSlot, Password, Unlock};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A closed container can be opened again at once, also while the others are being written.
+    #[test]
+    fn closing_lets_go_of_the_file() {
+        let d = tempfile::tempdir().unwrap();
+        let pass = Password::new("titok", None);
+        let make = |n: &str| {
+            let kdf = Kdf { kib: 64, passes: 1, lanes: 1 };
+            Vault::create(&d.path().join(n), &[(NewSlot::Password(&pass, kdf), "")]).unwrap()
+        };
+        let other = keep(make("closing-other.hcv"));
+        let mut name = keep(make("closing.hcv"));
+        let stop = AtomicBool::new(false);
+        let failed = std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(Ordering::SeqCst) {
+                    write_all();
+                }
+            });
+            let mut failed = None;
+            for i in 0..100 {
+                close(&name).unwrap();
+                match Vault::open(&d.path().join("closing.hcv"), &Unlock::Password(&pass), 1 << 20, true) {
+                    Ok((v, _)) => name = keep(v),
+                    Err(e) => {
+                        failed = Some(format!("{i}: {e}"));
+                        break;
+                    }
+                }
+            }
+            stop.store(true, Ordering::SeqCst);
+            failed
+        });
+        close(&name).unwrap();
+        close(&other).unwrap();
+        assert_eq!(failed, None);
+    }
 }
