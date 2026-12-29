@@ -85,7 +85,7 @@ The Windows programs are signed by iLocking Kft. If Windows SmartScreen still as
 Mac refuses to start the program, allow it under System Settings, Privacy & Security.
 
 The Linux package, new after 1.0e, is for 64-bit Intel and AMD computers with glibc 2.35 or newer (Ubuntu 22.04, Debian 12)
-and needs the ALSA library (`libasound2`).
+and needs the ALSA library (`libasound2`), and `hc-gui` on X11 also `libxkbcommon-x11-0`.
 
 Keep the `plugins` directory beside the programs: the document viewers are in it. It also has two small examples, for Doom
 WAD archives and dBASE tables.

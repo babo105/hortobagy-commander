@@ -17,7 +17,7 @@ A két program ugyanazt a képernyőt mutatja és ugyanúgy viselkedik, mert min
 A rendszeredhez való csomag a [kiadások](https://github.com/babo105/hortobagy-commander/releases) között van. A Windowsos
 programokat az iLocking Kft. írja alá. A `plugins` könyvtár maradjon a programok mellett. A Linuxos csomag az 1.0e utáni
 kiadásoktól létezik, 64 bites Intel és AMD gépre való, glibc 2.35 vagy újabb kell hozzá (Ubuntu 22.04, Debian 12), és az
-ALSA könyvtára (`libasound2`).
+ALSA könyvtára (`libasound2`), az `hc-gui` programnak X11 alatt a `libxkbcommon-x11-0` is.
 
 ## Fordítás
 
