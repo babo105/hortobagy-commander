@@ -82,7 +82,17 @@ The drive menu (Alt-F1, Alt-F2) opens containers in either panel, like a drive.
 
 ## Install
 
-Take the archive for your system from the [Releases page](https://github.com/babo105/hortobagy-commander/releases).
+On Windows, with winget:
+
+    winget install babo105.HortobagyCommander
+
+On a Mac, with [Homebrew](https://brew.sh):
+
+    brew install babo105/tap/hortobagy-commander
+
+Then `hc` starts it in a terminal, and `hc-gui` in its own window. `winget upgrade` and `brew upgrade` bring the new versions.
+
+Or take the archive for your system from the [Releases page](https://github.com/babo105/hortobagy-commander/releases).
 The Windows programs are signed by iLocking Kft. If Windows SmartScreen still asks, choose More info, Run anyway. If a
 Mac refuses to start the program, allow it under System Settings, Privacy & Security.
 
@@ -119,6 +129,9 @@ the Release workflow on the Actions page (Run workflow) or push the tag `v1.0f`.
 Linux, signs those for Windows and Mac if [signing](docs/signing.md) is set up, and publishes them. With signing set
 up, only the button on `main` works. The tests run in the pull request; the release repeats them only if exactly this
 code was not tested there.
+
+After a release, the [Homebrew tap](https://github.com/babo105/homebrew-tap) follows by itself within a day. winget needs a
+pull request to [winget-pkgs](https://github.com/microsoft/winget-pkgs) with the new version, address and SHA-256.
 
 ## Taking part
 
